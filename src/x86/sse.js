@@ -107,6 +107,19 @@ function fpMinMax(a, b, w, max) {
   return (max ? x > y : x < y) ? a : b;
 }
 
+// A 64-bit integer to float32 with one rounding. Number() then fround() would
+// round twice for values above 2^53, so keep 26 significant bits plus a sticky bit first.
+function intToF32(v) {
+  const neg = v < 0n;
+  let m = neg ? -v : v;
+  const bits = m.toString(2).length;
+  if (bits > 53) {
+    const sh = BigInt(bits - 26);
+    m = ((m >> sh) | ((m & ((1n << sh) - 1n)) ? 1n : 0n)) << sh;
+  }
+  return Math.fround(neg ? -Number(m) : Number(m));
+}
+
 function roundEven(x) {
   const r = Math.round(x);
   return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r;
@@ -163,6 +176,136 @@ export function execSSE(cpu, insn) {
   }
 
   switch (op) {
+    case 0x54: case 0x55: case 0x56: case 0x57: { // andps/pd, andnps/pd, orps/pd, xorps/pd
+      if (pfx !== 0 && pfx !== 0x66) return false;
+      if (insn.mod !== 3) cpu.alignCheck(insn);
+      const fn = PACKED_INT[{ 0x54: 0xdb, 0x55: 0xdf, 0x56: 0xeb, 0x57: 0xef }[op]][1];
+      const b = lanes(cpu.readXmmRM(insn), 8), a = lanes(xmmBytes(cpu, reg), 8);
+      store(cpu, reg, a.map((x, i) => fn(x, b[i])), 8);
+      return true;
+    }
+      case 0x10: case 0x11: { // movups/movupd/movss/movsd
+        if (pfx === 0xf3 || pfx === 0xf2) {
+          const n = pfx === 0xf3 ? 4 : 8;
+          if (op === 0x10) {
+            const src = cpu.readXmmRM(insn, n);
+            const d = insn.reg * 16;
+            if (insn.mod === 3) cpu.xmm.set(src.subarray(0, n), d);
+            else { cpu.xmm.fill(0, d, d + 16); cpu.xmm.set(src.subarray(0, n), d); }
+          } else {
+            const s = cpu.xmm.slice(insn.reg * 16, insn.reg * 16 + 16);
+            if (insn.mod === 3) cpu.xmm.set(s.subarray(0, n), insn.rm * 16);
+            else cpu.writeXmmM(insn, s, n);
+          }
+          return true;
+        }
+        if (op === 0x10) cpu.xmm.set(cpu.readXmmRM(insn), insn.reg * 16);
+        else cpu.writeXmmM(insn, cpu.xmm.slice(insn.reg * 16, insn.reg * 16 + 16));
+        return true;
+      }
+      case 0x12: case 0x13: case 0x16: case 0x17: { // movlps/movlpd/movhps/movhpd (memory forms)
+        if (pfx === 0xf2 || pfx === 0xf3 || (insn.mod === 3 && (op & 1))) return false;
+        const hi = op >= 0x16 ? 8 : 0;
+        if (op & 1) { // store 8 bytes
+          const s = cpu.xmm.slice(insn.reg * 16 + hi, insn.reg * 16 + hi + 8);
+          cpu.writeXmmM(insn, s, 8);
+        } else if (insn.mod === 3) { // movhlps / movlhps
+          const s = cpu.xmm.slice(insn.rm * 16, insn.rm * 16 + 16);
+          if (op === 0x12) cpu.xmm.set(s.subarray(8, 16), insn.reg * 16);
+          else cpu.xmm.set(s.subarray(0, 8), insn.reg * 16 + 8);
+        } else {
+          const s = cpu.readXmmRM(insn, 8);
+          cpu.xmm.set(s.subarray(0, 8), insn.reg * 16 + hi);
+        }
+        return true;
+      }
+      case 0x28: case 0x29: { // movaps/movapd
+        if (pfx === 0xf2 || pfx === 0xf3) return false;
+        cpu.alignCheck(insn);
+        if (op === 0x28) cpu.xmm.set(cpu.readXmmRM(insn), insn.reg * 16);
+        else cpu.writeXmmM(insn, cpu.xmm.slice(insn.reg * 16, insn.reg * 16 + 16));
+        return true;
+      }
+      case 0x6e: { // movd/movq xmm, r/m
+        if (pfx !== 0x66) return false;
+        const v = cpu.readRM(insn, insn.rexW ? 8 : 4);
+        const d = insn.reg * 2;
+        cpu.xmm64[d] = v; cpu.xmm64[d + 1] = 0n;
+        return true;
+      }
+      case 0x7e: {
+        if (pfx === 0x66) { // movd/movq r/m, xmm
+          const v = cpu.xmm64[insn.reg * 2];
+          cpu.writeRM(insn, insn.rexW ? 8 : 4, insn.rexW ? v : v & 0xffffffffn);
+          return true;
+        }
+        if (pfx === 0xf3) { // movq xmm, xmm/m64
+          const s = cpu.readXmmRM(insn, 8);
+          const d = insn.reg * 16;
+          cpu.xmm.set(s.subarray(0, 8), d); cpu.xmm.fill(0, d + 8, d + 16);
+          return true;
+        }
+        return false;
+      }
+      case 0xd6: { // movq xmm/m64, xmm
+        if (pfx !== 0x66) return false;
+        const s = cpu.xmm.slice(insn.reg * 16, insn.reg * 16 + 16);
+        if (insn.mod === 3) { cpu.xmm.set(s.subarray(0, 8), insn.rm * 16); cpu.xmm.fill(0, insn.rm * 16 + 8, insn.rm * 16 + 16); }
+        else cpu.writeXmmM(insn, s, 8);
+        return true;
+      }
+      case 0x6f: case 0x7f: { // movdqa / movdqu
+        if (pfx !== 0x66 && pfx !== 0xf3) return false;
+        if (pfx === 0x66) cpu.alignCheck(insn);
+        if (op === 0x6f) cpu.xmm.set(cpu.readXmmRM(insn), insn.reg * 16);
+        else cpu.writeXmmM(insn, cpu.xmm.slice(insn.reg * 16, insn.reg * 16 + 16));
+        return true;
+      }
+      case 0x60: case 0x61: case 0x62: case 0x6c: case 0x68: case 0x69: case 0x6a: case 0x6d: { // punpckl/h
+        if (pfx !== 0x66) return false;
+        if (insn.mod !== 3) cpu.alignCheck(insn);
+        const s = cpu.readXmmRM(insn).slice();
+        const d = cpu.xmm.slice(insn.reg * 16, insn.reg * 16 + 16);
+        const w = { 0x60: 1, 0x61: 2, 0x62: 4, 0x6c: 8, 0x68: 1, 0x69: 2, 0x6a: 4, 0x6d: 8 }[op];
+        const base = op >= 0x68 && op !== 0x6c ? 8 : 0;
+        const out = new Uint8Array(16);
+        for (let i = 0, o = 0; o < 16; i += w) {
+          out.set(d.subarray(base + i, base + i + w), o); o += w;
+          out.set(s.subarray(base + i, base + i + w), o); o += w;
+        }
+        cpu.xmm.set(out, insn.reg * 16);
+        return true;
+      }
+      case 0x73: { // psrlq/psrldq/psllq/pslldq imm
+        if (pfx !== 0x66 || insn.mod !== 3) return false;
+        const n = Number(insn.imm & 0xffn);
+        const d = insn.rm * 16;
+        const r = insn.reg & 7;
+        if (r === 3 || r === 7) {
+          const v = cpu.xmm.slice(d, d + 16);
+          cpu.xmm.fill(0, d, d + 16);
+          if (n < 16) {
+            if (r === 3) cpu.xmm.set(v.subarray(n), d);
+            else cpu.xmm.set(v.subarray(0, 16 - n), d + n);
+          }
+          return true;
+        }
+        if (r === 2 || r === 6) {
+          for (let i = 0; i < 2; i++) {
+            const v = cpu.xmm64[insn.rm * 2 + i];
+            cpu.xmm64[insn.rm * 2 + i] = n > 63 ? 0n : r === 2 ? v >> BigInt(n) : (v << BigInt(n)) & M64;
+          }
+          return true;
+        }
+        return false;
+      }
+      case 0xd7: { // pmovmskb
+        if (pfx !== 0x66 || insn.mod !== 3) return false;
+        let m = 0;
+        for (let i = 0; i < 16; i++) if (cpu.xmm[insn.rm * 16 + i] & 0x80) m |= 1 << i;
+        cpu.setReg(insn.reg, 4, BigInt(m), insn);
+        return true;
+      }
     case 0x14: case 0x15: { // unpcklps/pd, unpckhps/pd
       if (pfx !== 0 && pfx !== 0x66) return false;
       const w = pfx === 0x66 ? 8 : 4;
@@ -178,8 +321,8 @@ export function execSSE(cpu, insn) {
       if (pfx !== 0xf2 && pfx !== 0xf3) return false;
       const v = s(cpu.readRM(insn, insn.rexW ? 8 : 4), insn.rexW ? 64 : 32);
       const w = pfx === 0xf2 ? 8 : 4;
-      // Number(v) rounds to nearest-even for 64-bit values above 2^53, as cvtsi2sd does by default.
-      const x = w === 8 ? Number(v) : Math.fround(Number(v));
+      // Number(v) rounds to nearest-even, as cvtsi2sd does by default.
+      const x = w === 8 ? Number(v) : intToF32(v);
       store(cpu, reg, [fromF(x, w), ...lanes(xmmBytes(cpu, reg), w).slice(1)], w);
       return true;
     }

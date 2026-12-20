@@ -118,8 +118,7 @@ export function decode(bytes, pos, end = bytes.length) {
   };
   const fail = () => {
     insn.invalid = true;
-    insn.len = Math.max(1, pos - start);
-    if (insn.len > limit - start && limit > start) insn.len = limit - start;
+    insn.len = Math.max(1, Math.min(pos, limit) - start);
     return insn;
   };
 

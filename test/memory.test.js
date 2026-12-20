@@ -38,3 +38,14 @@ test('unmapped and protected accesses fault', () => {
   m.map(0x5000, 4096, 0);
   assert.throws(() => m.read8(0x5000), /protected/);
 });
+
+test('widen keeps contents and fills gaps', () => {
+  const m = new Memory();
+  m.map(0x10000, 4096, PROT_READ);
+  m.writeBytes(0x10000, Uint8Array.of(7));
+  m.widen(0x10000, 3 * 4096, PROT_WRITE);
+  assert.equal(m.read8(0x10000), 7);
+  m.write8(0x10000, 8);
+  m.write8(0x12000, 9);
+  assert.ok(m.canAccess(0x10000, 3 * 4096, PROT_WRITE));
+});

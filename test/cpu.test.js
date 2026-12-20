@@ -99,3 +99,23 @@ test('SSE2 integer compare and mask', () => {
   cpu.step(); cpu.step();
   assert.equal(cpu.r[0], 0x5555n);
 });
+
+test('cvtsi2ss from a 64-bit integer rounds once', () => {
+  // 2^60 + 2^36 + 1: rounding to double first lands on a tie and then rounds down; the right answer rounds up.
+  const v = (1n << 60n) + (1n << 36n) + 1n;
+  const mem = new Memory();
+  mem.map(CODE, 4096, PROT_READ | PROT_EXEC);
+  mem.writeBytes(CODE, Uint8Array.of(0xf3, 0x48, 0x0f, 0x2a, 0xc0)); // cvtsi2ss xmm0, rax
+  const cpu = new CPU(mem);
+  cpu.rip = CODE;
+  cpu.r[0] = v;
+  cpu.step();
+  const f = new Float32Array(cpu.xmm.buffer, 0, 1)[0];
+  assert.equal(BigInt(f), (1n << 60n) + (1n << 37n));
+});
+
+test('rep movsb with a 32-bit address size wraps rsi and rdi at 4 GB', () => {
+  const c = run('67 f3 a4', { rcx: 1, rsi: 0x1_0060_0000, rdi: 0x1_0060_0010 });
+  assert.equal(c.r[6], 0x600001n);
+  assert.equal(c.r[7], 0x600011n);
+});

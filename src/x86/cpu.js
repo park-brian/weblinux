@@ -66,10 +66,7 @@ export class CPU {
     this.gsBase = 0n;
     this.xmmBuf = new ArrayBuffer(16 * 16);
     this.xmm = new Uint8Array(this.xmmBuf);
-    this.xmm32 = new Uint32Array(this.xmmBuf);
     this.xmm64 = new BigUint64Array(this.xmmBuf);
-    this.xmmF32 = new Float32Array(this.xmmBuf);
-    this.xmmF64 = new Float64Array(this.xmmBuf);
     this.mxcsr = 0x1f80;
     this.fpuCw = 0x37f;
     this.insnCount = 0;
@@ -300,7 +297,7 @@ export class CPU {
         return r;
       }
       case 2: case 3: { // rcl, rcr: rotate through carry, bits+1 wide
-        const n = count % (size === 1 ? 9 : size === 2 ? 17 : count + 1);
+        const n = size < 4 ? count % (size * 8 + 1) : count; // count is already below bits + 1 for 32 and 64
         r = a; let carry = this.flags & CF ? 1n : 0n;
         for (let i = 0; i < n; i++) {
           if (op === 2) { const out = (r & s) ? 1n : 0n; r = ((r << 1n) | carry) & m; carry = out; }
@@ -351,10 +348,11 @@ export class CPU {
     const size = (op & 1) === 0 ? 1 : insn.opsz;
     const step = BigInt(this.flags & DF ? -size : size);
     const rep = insn.rep;
-    const repCount = insn.adsize ? 0xffffffffn : M64;
-    const adv = (n) => { this.r[n] = (this.r[n] + step) & M64; };
-    const src = () => this.addr((insn.seg === 'fs' ? this.fsBase : insn.seg === 'gs' ? this.gsBase : 0n) + this.r[RSI]);
-    const dst = () => this.addr(this.r[RDI]);
+    // With a 0x67 prefix, rcx, rsi and rdi are used and updated as 32-bit registers.
+    const am = insn.adsize ? 0xffffffffn : M64;
+    const adv = (n) => { this.r[n] = insn.adsize ? (this.r[n] + step) & am : (this.r[n] + step) & M64; };
+    const src = () => this.addr((insn.seg === 'fs' ? this.fsBase : insn.seg === 'gs' ? this.gsBase : 0n) + (this.r[RSI] & am));
+    const dst = () => this.addr(this.r[RDI] & am);
     const once = () => {
       switch (op) {
         case 0xa4: case 0xa5: this.mem.write(dst(), size, this.mem.read(src(), size)); adv(RSI); adv(RDI); return true;
@@ -368,9 +366,9 @@ export class CPU {
     // Run the whole repetition here. Each iteration commits before the next
     // can fault, so a fault part-way leaves rcx/rsi/rdi exact and rip at the
     // instruction, which restarts it, as on hardware.
-    while ((this.r[RCX] & repCount) !== 0n) {
+    while ((this.r[RCX] & am) !== 0n) {
       const kind = once();
-      this.r[RCX] = insn.adsize ? (this.r[RCX] - 1n) & 0xffffffffn : (this.r[RCX] - 1n) & M64;
+      this.r[RCX] = (this.r[RCX] - 1n) & am;
       if (kind === 'cmp') {
         const zf = (this.flags & ZF) !== 0;
         if (rep === 0xf3 && !zf) break;
@@ -380,8 +378,6 @@ export class CPU {
   }
 
   // ---- SSE helpers ----
-
-  xmmOff(n) { return n * 16; }
 
   /** Read the xmm/m128 operand into this.tmp2 and return it. */
   readXmmRM(insn, size = 16) {
@@ -655,48 +651,6 @@ export class CPU {
       case 0x0b: throw new Fault('SIGILL', rip, 'ud2');
       case 0x0d: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e: case 0x1f:
         return; // prefetch, hint nops, endbr64
-      case 0x10: case 0x11: { // movups/movupd/movss/movsd
-        if (pfx === 0xf3 || pfx === 0xf2) {
-          const n = pfx === 0xf3 ? 4 : 8;
-          if (op === 0x10) {
-            const src = this.readXmmRM(insn, n);
-            const d = insn.reg * 16;
-            if (insn.mod === 3) this.xmm.set(src.subarray(0, n), d);
-            else { this.xmm.fill(0, d, d + 16); this.xmm.set(src.subarray(0, n), d); }
-          } else {
-            const s = this.xmm.slice(insn.reg * 16, insn.reg * 16 + 16);
-            if (insn.mod === 3) this.xmm.set(s.subarray(0, n), insn.rm * 16);
-            else this.writeXmmM(insn, s, n);
-          }
-          return;
-        }
-        if (op === 0x10) this.xmm.set(this.readXmmRM(insn), insn.reg * 16);
-        else this.writeXmmM(insn, this.xmm.slice(insn.reg * 16, insn.reg * 16 + 16));
-        return;
-      }
-      case 0x12: case 0x13: case 0x16: case 0x17: { // movlps/movlpd/movhps/movhpd (memory forms)
-        if (pfx === 0xf2 || pfx === 0xf3 || (insn.mod === 3 && (op & 1))) break;
-        const hi = op >= 0x16 ? 8 : 0;
-        if (op & 1) { // store 8 bytes
-          const s = this.xmm.slice(insn.reg * 16 + hi, insn.reg * 16 + hi + 8);
-          this.writeXmmM(insn, s, 8);
-        } else if (insn.mod === 3) { // movhlps / movlhps
-          const s = this.xmm.slice(insn.rm * 16, insn.rm * 16 + 16);
-          if (op === 0x12) this.xmm.set(s.subarray(8, 16), insn.reg * 16);
-          else this.xmm.set(s.subarray(0, 8), insn.reg * 16 + 8);
-        } else {
-          const s = this.readXmmRM(insn, 8);
-          this.xmm.set(s.subarray(0, 8), insn.reg * 16 + hi);
-        }
-        return;
-      }
-      case 0x28: case 0x29: { // movaps/movapd
-        if (pfx === 0xf2 || pfx === 0xf3) break;
-        this.alignCheck(insn);
-        if (op === 0x28) this.xmm.set(this.readXmmRM(insn), insn.reg * 16);
-        else this.writeXmmM(insn, this.xmm.slice(insn.reg * 16, insn.reg * 16 + 16));
-        return;
-      }
       case 0x31: { // rdtsc
         const t = BigInt(this.insnCount);
         this.r[RAX] = t & 0xffffffffn;
@@ -708,114 +662,6 @@ export class CPU {
         const v = this.readRM(insn, sz); // the source is read (and may fault) even if the condition is false
         if (this.cond(op & 15)) this.setReg(insn.reg, sz, v, insn);
         else if (sz === 4) this.setReg(insn.reg, 4, this.r[insn.reg], insn); // 32-bit cmov always zero-extends
-        return;
-      }
-      case 0x54: case 0x55: case 0x56: case 0x57: case 0xdb: case 0xdf: case 0xeb: case 0xef: { // and/andn/or/xor ps/pd, pand/pandn/por/pxor
-        if (pfx === 0xf2 || pfx === 0xf3) break;
-        if (op >= 0xdb && pfx !== 0x66) break; // MMX forms
-        const s = this.readXmmRM(insn);
-        if (pfx === 0x66 && insn.mod !== 3 && op >= 0xdb) this.alignCheck(insn);
-        const d = insn.reg * 16;
-        const kind = { 0x54: 'and', 0xdb: 'and', 0x55: 'andn', 0xdf: 'andn', 0x56: 'or', 0xeb: 'or', 0x57: 'xor', 0xef: 'xor' }[op];
-        for (let i = 0; i < 16; i++) {
-          const a = this.xmm[d + i], b = s[i];
-          this.xmm[d + i] = kind === 'and' ? a & b : kind === 'andn' ? ~a & b : kind === 'or' ? a | b : a ^ b;
-        }
-        return;
-      }
-      case 0x6e: { // movd/movq xmm, r/m
-        if (pfx !== 0x66) break;
-        const v = this.readRM(insn, insn.rexW ? 8 : 4);
-        const d = insn.reg * 2;
-        this.xmm64[d] = v; this.xmm64[d + 1] = 0n;
-        return;
-      }
-      case 0x7e: {
-        if (pfx === 0x66) { // movd/movq r/m, xmm
-          const v = this.xmm64[insn.reg * 2];
-          this.writeRM(insn, insn.rexW ? 8 : 4, insn.rexW ? v : v & 0xffffffffn);
-          return;
-        }
-        if (pfx === 0xf3) { // movq xmm, xmm/m64
-          const s = this.readXmmRM(insn, 8);
-          const d = insn.reg * 16;
-          this.xmm.set(s.subarray(0, 8), d); this.xmm.fill(0, d + 8, d + 16);
-          return;
-        }
-        break;
-      }
-      case 0xd6: { // movq xmm/m64, xmm
-        if (pfx !== 0x66) break;
-        const s = this.xmm.slice(insn.reg * 16, insn.reg * 16 + 16);
-        if (insn.mod === 3) { this.xmm.set(s.subarray(0, 8), insn.rm * 16); this.xmm.fill(0, insn.rm * 16 + 8, insn.rm * 16 + 16); }
-        else this.writeXmmM(insn, s, 8);
-        return;
-      }
-      case 0x6f: case 0x7f: { // movdqa / movdqu
-        if (pfx !== 0x66 && pfx !== 0xf3) break;
-        if (pfx === 0x66) this.alignCheck(insn);
-        if (op === 0x6f) this.xmm.set(this.readXmmRM(insn), insn.reg * 16);
-        else this.writeXmmM(insn, this.xmm.slice(insn.reg * 16, insn.reg * 16 + 16));
-        return;
-      }
-      case 0x60: case 0x61: case 0x62: case 0x6c: case 0x68: case 0x69: case 0x6a: case 0x6d: { // punpckl/h
-        if (pfx !== 0x66) break;
-        if (insn.mod !== 3) this.alignCheck(insn);
-        const s = this.readXmmRM(insn).slice();
-        const d = this.xmm.slice(insn.reg * 16, insn.reg * 16 + 16);
-        const w = { 0x60: 1, 0x61: 2, 0x62: 4, 0x6c: 8, 0x68: 1, 0x69: 2, 0x6a: 4, 0x6d: 8 }[op];
-        const base = op >= 0x68 && op !== 0x6c ? 8 : 0;
-        const out = new Uint8Array(16);
-        for (let i = 0, o = 0; o < 16; i += w) {
-          out.set(d.subarray(base + i, base + i + w), o); o += w;
-          out.set(s.subarray(base + i, base + i + w), o); o += w;
-        }
-        this.xmm.set(out, insn.reg * 16);
-        return;
-      }
-      case 0x70: { // pshufd
-        if (pfx !== 0x66) break;
-        if (insn.mod !== 3) this.alignCheck(insn);
-        const s = new Uint32Array(this.readXmmRM(insn).slice().buffer);
-        const imm = Number(insn.imm & 0xffn);
-        const d = insn.reg * 4;
-        for (let i = 0; i < 4; i++) this.xmm32[d + i] = s[(imm >> (2 * i)) & 3];
-        return;
-      }
-      case 0x73: { // psrlq/psrldq/psllq/pslldq imm
-        if (pfx !== 0x66 || insn.mod !== 3) break;
-        const n = Number(insn.imm & 0xffn);
-        const d = insn.rm * 16;
-        const r = insn.reg & 7;
-        if (r === 3 || r === 7) {
-          const v = this.xmm.slice(d, d + 16);
-          this.xmm.fill(0, d, d + 16);
-          if (n < 16) {
-            if (r === 3) this.xmm.set(v.subarray(n), d);
-            else this.xmm.set(v.subarray(0, 16 - n), d + n);
-          }
-          return;
-        }
-        if (r === 2 || r === 6) {
-          for (let i = 0; i < 2; i++) {
-            const v = this.xmm64[insn.rm * 2 + i];
-            this.xmm64[insn.rm * 2 + i] = n > 63 ? 0n : r === 2 ? v >> BigInt(n) : (v << BigInt(n)) & M64;
-          }
-          return;
-        }
-        break;
-      }
-      case 0x74: case 0x75: case 0x76: { // pcmpeqb/w/d
-        if (pfx !== 0x66) break;
-        if (insn.mod !== 3) this.alignCheck(insn);
-        const s = this.readXmmRM(insn);
-        const w = op === 0x74 ? 1 : op === 0x75 ? 2 : 4;
-        const d = insn.reg * 16;
-        for (let i = 0; i < 16; i += w) {
-          let eq = true;
-          for (let j = 0; j < w; j++) if (this.xmm[d + i + j] !== s[i + j]) eq = false;
-          this.xmm.fill(eq ? 0xff : 0, d + i, d + i + w);
-        }
         return;
       }
       case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
@@ -912,37 +758,6 @@ export class CPU {
         let r = 0n;
         for (let i = 0; i < sz; i++) r = (r << 8n) | ((v >> BigInt(8 * i)) & 0xffn);
         this.setReg(n, sz, r, insn);
-        return;
-      }
-      case 0xd4: case 0xfb: case 0xfe: case 0xfa: case 0xfc: case 0xf8: case 0xfd: case 0xf9: { // padd/psub
-        if (pfx !== 0x66) break;
-        if (insn.mod !== 3) this.alignCheck(insn);
-        const s = this.readXmmRM(insn).slice();
-        const d = insn.reg * 16;
-        const w = { 0xd4: 8, 0xfb: 8, 0xfe: 4, 0xfa: 4, 0xfd: 2, 0xf9: 2, 0xfc: 1, 0xf8: 1 }[op];
-        const sub = op === 0xfb || op === 0xfa || op === 0xf9 || op === 0xf8;
-        const bits = BigInt(w * 8);
-        for (let i = 0; i < 16; i += w) {
-          let a = 0n, b = 0n;
-          for (let j = w - 1; j >= 0; j--) { a = (a << 8n) | BigInt(this.xmm[d + i + j]); b = (b << 8n) | BigInt(s[i + j]); }
-          const r = BigInt.asUintN(Number(bits), sub ? a - b : a + b);
-          for (let j = 0; j < w; j++) this.xmm[d + i + j] = Number((r >> BigInt(8 * j)) & 0xffn);
-        }
-        return;
-      }
-      case 0xd7: { // pmovmskb
-        if (pfx !== 0x66 || insn.mod !== 3) break;
-        let m = 0;
-        for (let i = 0; i < 16; i++) if (this.xmm[insn.rm * 16 + i] & 0x80) m |= 1 << i;
-        this.setReg(insn.reg, 4, BigInt(m), insn);
-        return;
-      }
-      case 0xda: case 0xde: { // pminub / pmaxub
-        if (pfx !== 0x66) break;
-        if (insn.mod !== 3) this.alignCheck(insn);
-        const s = this.readXmmRM(insn);
-        const d = insn.reg * 16;
-        for (let i = 0; i < 16; i++) this.xmm[d + i] = op === 0xda ? Math.min(this.xmm[d + i], s[i]) : Math.max(this.xmm[d + i], s[i]);
         return;
       }
     }

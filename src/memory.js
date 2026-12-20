@@ -96,11 +96,6 @@ export class Memory {
     this.pageData(addr, access);
   }
 
-  protAt(addr) {
-    const v = this.vmaAt(addr);
-    return v ? v.prot : -1;
-  }
-
   // ---- mapping ----
 
   /** Remove [start, end) from the range list, splitting ranges that straddle it. */
@@ -161,35 +156,22 @@ export class Memory {
     return true;
   }
 
-  /** Add permissions to every page in the range (loader: segments sharing a page). */
+  /** Add `prot` to every page in the range, mapping any gaps (loader: segments that share a page). */
   widen(addr, len, prot) {
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
-    for (let a = addr; a < end; a += PAGE_SIZE) {
-      const v = this.vmaAt(a);
-      if (!v) this.insertMerged(a, a + PAGE_SIZE, prot);
-      else if ((v.prot | prot) !== v.prot) {
-        const piece = { ...slice(v, a, a + PAGE_SIZE), prot: v.prot | prot };
-        this.carve(a, a + PAGE_SIZE);
-        this.insert(piece);
-      }
-    }
-    this.coalesce();
-    this.lastPageNo = -1;
-  }
-
-  insertMerged(start, end, prot) {
-    this.carve(start, end);
-    this.insert({ start, end, prot });
-  }
-
-  coalesce() {
-    const out = [];
+    const pieces = [];
+    let a = addr;
     for (const v of this.vmas) {
-      const last = out[out.length - 1];
-      if (last && last.end === v.start && last.prot === v.prot && !last.file && !v.file) last.end = v.end;
-      else out.push({ ...v });
+      if (v.end <= a || v.start >= end) continue;
+      if (v.start > a) pieces.push({ start: a, end: v.start, prot });
+      const e = Math.min(v.end, end);
+      pieces.push({ ...slice(v, Math.max(v.start, a), e), prot: v.prot | prot });
+      a = e;
     }
-    this.vmas = out;
+    if (a < end) pieces.push({ start: a, end, prot });
+    this.carve(addr, end);
+    for (const p of pieces) this.insert(p);
+    this.lastPageNo = -1;
   }
 
   isMapped(addr, len = 1) {
@@ -201,6 +183,23 @@ export class Memory {
       a = v.end;
     }
     return true;
+  }
+
+  /** Whether every byte of the range is mapped with `access` (a PROT_ bit). */
+  canAccess(addr, len, access) {
+    let a = addr;
+    const end = addr + len;
+    while (a < end) {
+      const v = this.vmaAt(a);
+      if (!v || !(v.prot & access)) return false;
+      a = v.end;
+    }
+    return true;
+  }
+
+  /** Whether any page of the range is mapped. */
+  overlaps(addr, len) {
+    return this.vmas.some((v) => v.start < addr + len && v.end > addr);
   }
 
   /** Lowest free, page-aligned range of `len` bytes at or above `hint`. */
@@ -227,6 +226,7 @@ export class Memory {
     let i = 0;
     while (i < bytes.length) {
       const d = this.pageData(addr + i, 0);
+      if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor((addr + i) / PAGE_SIZE));
       const off = (addr + i) & PAGE_MASK;
       const n = Math.min(PAGE_SIZE - off, bytes.length - i);
       d.set(bytes.subarray(i, i + n), off);
@@ -334,16 +334,5 @@ export class Memory {
       case 8: return this.write64(addr, v);
       default: throw new Error(`bad size ${size}`);
     }
-  }
-
-  /** Read 16 bytes into `out` (a Uint8Array view of an XMM register). */
-  read128(addr, out) {
-    for (let i = 0; i < 16; i++) out[i] = this.read8(addr + i);
-  }
-
-  write128(addr, src) {
-    this.page(addr, PROT_WRITE);
-    this.page(addr + 15, PROT_WRITE);
-    for (let i = 0; i < 16; i++) this.write8(addr + i, src[i]);
   }
 }

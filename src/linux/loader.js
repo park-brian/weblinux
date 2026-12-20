@@ -3,7 +3,7 @@
 
 import { parseElf, PT_LOAD, PT_INTERP, PT_PHDR, PF_R, PF_W, PF_X, ET_DYN } from '../elf.js';
 import { PAGE_SIZE, PROT_READ, PROT_WRITE, PROT_EXEC } from '../memory.js';
-import { RSP, RDX } from '../x86/cpu.js';
+import { RSP } from '../x86/cpu.js';
 
 // Where Linux puts things when address randomisation is off.
 export const EXEC_BASE = 0x555555554000;   // ELF_ET_DYN_BASE for PIE executables
@@ -64,7 +64,7 @@ export function loadProgram({ mem, cpu, kernel, bytes, path, argv, env }) {
   }
 
   kernel.brkStart = kernel.brk = exe.end;
-  kernel.exePath = path;
+  kernel.exePath = kernel.realpath(path);
 
   // Program headers: from PT_PHDR if present, else inside the first segment.
   const phdrSeg = exe.elf.segments.find((s) => s.type === PT_PHDR);
@@ -104,7 +104,6 @@ export function loadProgram({ mem, cpu, kernel, bytes, path, argv, env }) {
 
   cpu.r.fill(0n);
   cpu.r[RSP] = BigInt(sp);
-  cpu.r[RDX] = 0n; // no exit handler from the "dynamic linker"
   cpu.rip = entry;
   cpu.flags = 0x202;
   return { entry, sp, exe, interpBase };
