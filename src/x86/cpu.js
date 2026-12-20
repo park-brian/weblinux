@@ -905,7 +905,8 @@ export class CPU {
   fxsave(a) {
     if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
     this.mem.page(a, PROT_WRITE); this.mem.page(a + 511, PROT_WRITE);
-    this.mem.writeBytes(a, this.fxImage());
+    // Bytes 416 to 511 are reserved or free for software: the processor leaves them alone.
+    this.mem.writeBytes(a, this.fxImage().subarray(0, 416));
   }
 
   fxrstor(a) {
