@@ -466,13 +466,23 @@ export class CPU {
     switch (op) {
       case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: {
         const n = (op & 7) | (insn.rexB << 3);
-        if (insn.opsize) throw new Unimplemented(insn, insn.bytes, rip);
+        if (insn.opsize) { // pushw
+          const sp = (this.r[RSP] - 2n) & M64;
+          this.mem.write16(this.addr(sp), Number(this.r[n] & 0xffffn));
+          this.r[RSP] = sp;
+          return;
+        }
         this.push(this.r[n]);
         return;
       }
       case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
         const n = (op & 7) | (insn.rexB << 3);
-        if (insn.opsize) throw new Unimplemented(insn, insn.bytes, rip);
+        if (insn.opsize) { // popw
+          const v = BigInt(this.mem.read16(this.addr(this.r[RSP])));
+          this.r[RSP] = (this.r[RSP] + 2n) & M64;
+          this.r[n] = (this.r[n] & ~0xffffn) | v;
+          return;
+        }
         this.r[n] = this.pop();
         return;
       }
@@ -707,7 +717,11 @@ export class CPU {
       case 0xa3: case 0xab: case 0xb3: case 0xbb: case 0xba: return this.bitTest(insn, rip);
       case 0xa4: case 0xa5: case 0xac: case 0xad: { // shld / shrd
         const count = (op & 1 ? Number(this.r[RCX] & 0xffn) : Number(insn.imm & 0xffn)) & (sz === 8 ? 63 : 31);
-        if (count === 0) return;
+        if (count === 0) {
+          // No flags change, but a 32-bit register destination is still written, clearing its top half.
+          if (sz === 4 && insn.mod === 3) this.setReg(insn.rm, 4, this.getReg(insn.rm, 4, insn), insn);
+          return;
+        }
         const bits = BigInt(sz * 8), m = MASK[sz], c = BigInt(count);
         const a = this.readRM(insn, sz), b = this.getReg(insn.reg, sz, insn);
         let r, cf;
@@ -741,7 +755,40 @@ export class CPU {
         const acc = this.r[RAX] & MASK[size];
         this.alu(7, size, acc, dst);
         if (acc === dst) this.writeRM(insn, size, this.getReg(insn.reg, size, insn));
-        else { this.writeRM(insn, size, dst); this.setReg(RAX, size, dst, insn); }
+        else {
+          // Memory is written back unchanged (a locked read-modify-write); a register is left alone.
+          if (insn.mod !== 3) this.writeRM(insn, size, dst);
+          this.setReg(RAX, size, dst, insn);
+        }
+        return;
+      }
+      case 0xc7: { // cmpxchg8b, cmpxchg16b
+        if ((insn.reg & 7) !== 1 || insn.mod === 3) break;
+        const a = this.ea(insn);
+        if (insn.rexW) {
+          if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned cmpxchg16b');
+          const lo = this.mem.read64(a), hi = this.mem.read64(a + 8);
+          if (lo === this.r[RAX] && hi === this.r[RDX]) {
+            this.mem.page(a, 2); this.mem.page(a + 15, 2);
+            this.mem.write64(a, this.r[RBX]); this.mem.write64(a + 8, this.r[RCX]);
+            this.flags |= ZF;
+          } else {
+            this.mem.page(a, 2); this.mem.page(a + 15, 2);
+            this.r[RAX] = lo; this.r[RDX] = hi;
+            this.flags &= ~ZF;
+          }
+        } else {
+          const v = this.mem.read64(a);
+          const cmp = ((this.r[RDX] & 0xffffffffn) << 32n) | (this.r[RAX] & 0xffffffffn);
+          this.mem.page(a, 2);
+          if (v === cmp) {
+            this.mem.write64(a, ((this.r[RCX] & 0xffffffffn) << 32n) | (this.r[RBX] & 0xffffffffn));
+            this.flags |= ZF;
+          } else {
+            this.r[RAX] = v & 0xffffffffn; this.r[RDX] = v >> 32n;
+            this.flags &= ~ZF;
+          }
+        }
         return;
       }
       case 0xb6: this.setReg(insn.reg, sz, this.readRM(insn, 1), insn); return;

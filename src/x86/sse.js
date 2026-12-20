@@ -7,6 +7,8 @@
 // negative quiet NaN), because programs print the sign of a NaN.
 
 const M64 = 0xffffffffffffffffn;
+import * as ieee from './ieee.js';
+
 const sat = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const s = (v, bits) => BigInt.asIntN(bits, v);
 const u = (v, bits) => BigInt.asUintN(bits, v);
@@ -99,6 +101,37 @@ const FP_OPS = {
   0x5c: (x, y) => x - y,
   0x5e: (x, y) => x / y,
 };
+
+/**
+ * MXCSR's rounding control, flush-to-zero and denormals-are-zero, or null in
+ * the default state, where JavaScript's own arithmetic is exact.
+ */
+function fpMode(cpu) {
+  const mx = cpu.mxcsr;
+  if (!(mx & 0xe040)) return null;
+  return { rc: (mx >> 13) & 3, ftz: (mx & 0x8000) !== 0, daz: (mx & 0x40) !== 0 };
+}
+
+/** With denormals-are-zero, a denormal input reads as zero of the same sign. */
+function daz(b, w, mode) {
+  if (!mode?.daz) return b;
+  const expMask = w === 8 ? 0x7ff0000000000000n : 0x7f800000n;
+  return (b & expMask) === 0n ? b & (w === 8 ? 0x8000000000000000n : 0x80000000n) : b;
+}
+
+const IEEE_OPS = {
+  0x58: (a, b, w, m) => ieee.add(a, b, w, m.rc, m),
+  0x5c: (a, b, w, m) => ieee.add(a, b, w, m.rc, { ...m, sub: true }),
+  0x59: (a, b, w, m) => ieee.mul(a, b, w, m.rc, m),
+  0x5e: (a, b, w, m) => ieee.div(a, b, w, m.rc, m),
+  0x51: (a, b, w, m) => (b >> BigInt(w * 8 - 1) && ieee.unpack(b, w, m.daz).m ? null : ieee.sqrt(b, w, m.rc, m)),
+};
+
+/** An arithmetic lane result under a non-default MXCSR, or null to use the ordinary path. */
+function fpExact(op, a, b, w, mode) {
+  if (!mode || !ieee.isFinite(b, w) || (op !== 0x51 && !ieee.isFinite(a, w))) return null;
+  return IEEE_OPS[op](a, b, w, mode);
+}
 
 function fpMinMax(a, b, w, max) {
   // x86: if either is NaN, or both are zero, the second operand is returned.
@@ -321,9 +354,10 @@ export function execSSE(cpu, insn) {
       if (pfx !== 0xf2 && pfx !== 0xf3) return false;
       const v = s(cpu.readRM(insn, insn.rexW ? 8 : 4), insn.rexW ? 64 : 32);
       const w = pfx === 0xf2 ? 8 : 4;
+      const mode = fpMode(cpu);
       // Number(v) rounds to nearest-even, as cvtsi2sd does by default.
-      const x = w === 8 ? Number(v) : intToF32(v);
-      store(cpu, reg, [fromF(x, w), ...lanes(xmmBytes(cpu, reg), w).slice(1)], w);
+      const bits = mode ? ieee.fromInt(v, w, mode.rc) : fromF(w === 8 ? Number(v) : intToF32(v), w);
+      store(cpu, reg, [bits, ...lanes(xmmBytes(cpu, reg), w).slice(1)], w);
       return true;
     }
     case 0x2c: case 0x2d: { // cvtt / cvt ss|sd -> si
@@ -362,7 +396,11 @@ export function execSSE(cpu, insn) {
       if (!scalar && insn.mod !== 3) cpu.alignCheck(insn);
       const a = lanes(xmmBytes(cpu, reg), w);
       const n = scalar ? 1 : a.length;
+      const mode = fpMode(cpu);
       for (let i = 0; i < n; i++) {
+        const exact = op === 0x5d || op === 0x5f ? null : fpExact(op, a[i], b[i], w, mode);
+        if (exact !== null) { a[i] = exact; continue; }
+        if (mode?.daz) { a[i] = daz(a[i], w, mode); b[i] = daz(b[i], w, mode); }
         if (op === 0x51) {
           const x = toF(b[i], w);
           a[i] = isNaNBits(b[i], w) ? b[i] | QUIET[w] : x < 0 ? DEFAULT_NAN[w] : fromF(Math.sqrt(x), w);
@@ -376,7 +414,10 @@ export function execSSE(cpu, insn) {
       if (pfx === 0xf3 || pfx === 0xf2) {
         const from = pfx === 0xf3 ? 4 : 8, to = pfx === 0xf3 ? 8 : 4;
         const b = lanes(cpu.readXmmRM(insn, from), from)[0];
-        const r = isNaNBits(b, from) ? (from === 4 ? ((b & 0x80000000n) << 32n) | 0x7ff8000000000000n | ((b & 0x3fffffn) << 29n) : ((b >> 32n) & 0x80000000n) | 0x7fc00000n | ((b >> 29n) & 0x3fffffn)) : fromF(toF(b, from), to);
+        const mode = fpMode(cpu);
+        const r = isNaNBits(b, from) ? (from === 4 ? ((b & 0x80000000n) << 32n) | 0x7ff8000000000000n | ((b & 0x3fffffn) << 29n) : ((b >> 32n) & 0x80000000n) | 0x7fc00000n | ((b >> 29n) & 0x3fffffn))
+          : mode && from === 8 && ieee.isFinite(b, 8) ? ieee.narrow(b, mode.rc, mode)
+          : fromF(toF(daz(b, from, mode), from), to);
         const a = lanes(xmmBytes(cpu, reg), to);
         a[0] = r;
         store(cpu, reg, a, to);
@@ -384,7 +425,8 @@ export function execSSE(cpu, insn) {
       }
       const b = cpu.readXmmRM(insn, pfx === 0x66 ? 16 : 8);
       if (pfx === 0x66) { // pd -> ps, upper half zeroed
-        const v = lanes(b, 8).map((x) => fromF(toF(x, 8), 4));
+        const mode = fpMode(cpu);
+        const v = lanes(b, 8).map((x) => (mode && ieee.isFinite(x, 8) ? ieee.narrow(x, mode.rc, mode) : fromF(toF(x, 8), 4)));
         store(cpu, reg, [v[0], v[1], 0n, 0n], 4);
       } else {
         const v = lanes(b, 4).slice(0, 2).map((x) => fromF(toF(x, 4), 8));
@@ -396,7 +438,8 @@ export function execSSE(cpu, insn) {
       if (pfx === 0xf2) return false;
       if (insn.mod !== 3) cpu.alignCheck(insn);
       const b = lanes(cpu.readXmmRM(insn), 4);
-      store(cpu, reg, b.map((x) => (pfx === 0 ? fromF(Math.fround(Number(s(x, 32))), 4) : fToInt(toF(x, 4), 32, pfx === 0xf3, cpu.mxcsr))), 4);
+      const mode = fpMode(cpu);
+      store(cpu, reg, b.map((x) => (pfx === 0 ? (mode ? ieee.fromInt(s(x, 32), 4, mode.rc) : fromF(Math.fround(Number(s(x, 32))), 4)) : fToInt(toF(daz(x, 4, mode), 4), 32, pfx === 0xf3, cpu.mxcsr))), 4);
       return true;
     }
     case 0xe6: { // cvttpd2dq (66), cvtdq2pd (F3), cvtpd2dq (F2)
