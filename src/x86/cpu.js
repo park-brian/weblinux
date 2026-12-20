@@ -10,6 +10,7 @@
 import { decode, MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
 import { Fault, PROT_EXEC, PAGE_SIZE } from '../memory.js';
 import { execSSE } from './sse.js';
+import { X87 } from './x87.js';
 
 export const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, TF = 0x100, IF = 0x200, DF = 0x400, OF = 0x800;
 // Flags user code can change with popf.
@@ -68,7 +69,7 @@ export class CPU {
     this.xmm = new Uint8Array(this.xmmBuf);
     this.xmm64 = new BigUint64Array(this.xmmBuf);
     this.mxcsr = 0x1f80;
-    this.fpuCw = 0x37f;
+    this.x87 = new X87(this);
     this.insnCount = 0;
     /** Called for `syscall`. Returns nothing; must set rax. */
     this.onSyscall = null;
@@ -560,6 +561,9 @@ export class CPU {
         this.r[RBP] = this.pop();
         return;
       case 0xcc: throw new Fault('SIGTRAP', rip, 'int3');
+      case 0x9b: return; // fwait: exceptions never trap, so nothing to wait for
+      case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
+        return this.x87.exec(insn, () => { throw new Unimplemented(insn, insn.bytes, rip); });
       case 0xe8: {
         const t = this.relTarget(insn);
         this.push(BigInt(this.rip));
@@ -805,11 +809,9 @@ export class CPU {
     if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
     const b = new Uint8Array(512);
     const dv = new DataView(b.buffer);
-    dv.setUint16(0, this.fpuCw, true);
-    dv.setUint16(2, this.fpuSw ?? 0, true);
+    this.x87.save(b);
     dv.setUint32(24, this.mxcsr, true);
     dv.setUint32(28, 0xffff, true); // MXCSR_MASK
-    if (this.fpuSave) this.fpuSave(b);
     b.set(this.xmm, 160);
     this.mem.page(a, 2); this.mem.page(a + 511, 2);
     this.mem.writeBytes(a, b);
@@ -818,11 +820,8 @@ export class CPU {
   fxrstor(a) {
     if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxrstor');
     const b = this.mem.readBytes(a, 512);
-    const dv = new DataView(b.buffer);
-    this.fpuCw = dv.getUint16(0, true);
-    this.fpuSw = dv.getUint16(2, true);
-    this.mxcsr = dv.getUint32(24, true);
-    if (this.fpuRestore) this.fpuRestore(b);
+    this.x87.restore(b);
+    this.mxcsr = new DataView(b.buffer).getUint32(24, true);
     this.xmm.set(b.subarray(160, 416));
   }
 

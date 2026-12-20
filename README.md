@@ -16,7 +16,7 @@ prior art.
 | --- | --- |
 | `src/` | The engine. Isomorphic: no Node built-ins, checked by a test |
 | `src/x86/decode.js` | x86-64 decoder: every user-mode encoding, including VEX, EVEX and XOP |
-| `src/x86/cpu.js`, `src/x86/sse.js` | Reference interpreter: integer, SSE and SSE2 |
+| `src/x86/cpu.js`, `src/x86/sse.js`, `src/x86/x87.js` | Reference interpreter: integer, SSE, SSE2 and x87 (exact 80-bit) |
 | `src/memory.js` | Sparse 64-bit guest memory with lazy pages and lazy file mappings |
 | `src/linux/` | System calls, ELF loader (static and dynamic), in-memory filesystem |
 | `tools/` | Node command-line tools: run a program, and the three bulk verifiers |
