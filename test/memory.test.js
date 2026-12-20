@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC } from '../src/memory.js';
-import { WasmMemory, BIAS } from '../src/wasm-memory.js';
+import { WasmMemory, MemoryPool, BIAS } from '../src/wasm-memory.js';
 
 // Every test runs on both back ends, at addresses both can map.
 const B = 0x1000000;
@@ -91,4 +91,62 @@ test('wasm: guest addresses are biased into one WebAssembly memory, which grows'
   assert.equal(new DataView(m.wasm.buffer).getUint32(0x40000000 - BIAS, true), 0xcafef00d);
   assert.throws(() => m.map(0x10000, 4096, PROT_READ), /outside/); // the runtime area
   assert.throws(() => m.map(2 ** 32, 4096, PROT_READ), /outside/);
+});
+
+test('pool: small address spaces share memories in slots at their own addresses', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
+  const a = pool.create(), b = pool.create(), low = pool.create({ low: true });
+  assert.equal(pool.memories, 1);
+  assert.equal(low.layout.floor, BIAS + (2 << 20)); // slot 0 starts at the bottom
+  for (const m of [a, b]) assert.ok(m.layout.floor >= 64 << 20 && m.layout.limit - m.layout.floor === (64 << 20) - (2 << 20));
+  a.map(a.layout.floor, 4096, PROT_READ | PROT_WRITE);
+  b.map(b.layout.floor, 4096, PROT_READ | PROT_WRITE);
+  a.write32(a.layout.floor, 1);
+  b.write32(b.layout.floor, 2);
+  assert.equal(a.read32(a.layout.floor), 1);
+  assert.throws(() => a.map(a.layout.limit, 4096, PROT_READ), /outside/);
+  b.release();
+  const c = pool.create();
+  assert.equal(c.layout.floor, b.layout.floor); // the slot is reused, and was zeroed
+  c.map(c.layout.floor, 4096, PROT_READ);
+  assert.equal(c.read32(c.layout.floor), 0);
+});
+
+test('pool: fork copies into the same slot elsewhere, or shares it and swaps on activate', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20, keep: 0 });
+  const p = pool.create();
+  const at = p.layout.floor;
+  p.map(at, 8192, PROT_READ | PROT_WRITE);
+  p.write32(at, 7);
+  const kids = [];
+  for (let i = 0; i < 5; i++) { const k = p.clone(); k.write32(at + 4096, i); kids.push(k); }
+  assert.equal(pool.memories, 2);
+  assert.equal(kids[0].resident, true);  // the same slot in a second memory
+  assert.equal(kids[1].resident, false); // no memory left: a second tenant of the parent's slot
+  for (const k of kids) assert.equal(k.layout.floor, at);
+  kids.forEach((k, i) => { k.activate(); assert.equal(k.read32(at), 7); assert.equal(k.read32(at + 4096), i); });
+  assert.equal(p.resident, false);
+  p.activate();
+  assert.equal(p.read32(at + 4096), 0);
+  assert.equal(new DataView(p.wasm.buffer).getUint32(at - BIAS, true), 7); // its pages are back in the slot
+  kids[3].write32(at, 9); // writes to a tenant that is not resident go to its own pages
+  assert.equal(p.read32(at), 7);
+  for (const k of kids) k.release();
+  assert.equal(p.space.tenants[p.slot].size, 1);
+});
+
+test('pool: an address space that outgrows its slot moves to a memory of its own', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
+  const m = pool.create();
+  const at = m.layout.floor;
+  m.map(at, 4096, PROT_READ | PROT_WRITE);
+  m.write32(at, 5);
+  assert.ok(m.expand());
+  assert.equal(m.slot, null);
+  assert.ok(m.layout.limit > 1 << 30);
+  assert.equal(m.read32(at), 5);
+  assert.equal(pool.shared[0].tenants.every((t) => !t.size), true);
+  assert.equal(m.expand(), false);
+  const other = pool.create(); // no free memory but a free slot
+  assert.notEqual(other.space, m.space);
 });

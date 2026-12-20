@@ -15,7 +15,7 @@ import { signalName } from './linux/signals.js';
  * @param {number} [opts.maxInstructions] stop with a timeout after this many, over all processes
  * @param {number} [opts.maxOutput] bytes of stdout and stderr together before the run is killed
  * @param {boolean} [opts.trace] record system calls
- * @param {() => import('./memory.js').Memory} [opts.createMemory] the guest memory back end (sparse by default)
+ * @param {(opts: {low?: boolean}) => import('./memory.js').Memory} [opts.createMemory] makes an address space (sparse by default); `low` asks for one that can hold a non-PIE executable
  * @returns {{status: number|null, signal: string|null, stdout: Uint8Array, stderr: Uint8Array,
  *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean}}
  */

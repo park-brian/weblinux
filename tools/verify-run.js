@@ -14,7 +14,8 @@
 //   --jobs N                 parallel workers (default: CPU count)
 //   --filter REGEX           only cases whose name matches
 //   --max-instructions N     interpreter budget per case (default 2e8)
-//   --memory sparse|wasm     guest memory back end (default sparse)
+//   --memory sparse|wasm|pool  guest memory back end (default sparse); pool shares a few
+//                            small WebAssembly memories between processes, to test sharing
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
 //   --json FILE              write every result
@@ -29,7 +30,7 @@ import { spawnSync, fork } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { cpus } from 'node:os';
 import { runProgram } from '../src/run.js';
-import { WasmMemory } from '../src/wasm-memory.js';
+import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
 import { isElf64X86 } from '../src/elf.js';
 import { HostFS } from './lib/hostfs.js';
 
@@ -230,10 +231,11 @@ function worker() {
     if (process.env.VERIFY_RUN_LOG) appendFileSync(process.env.VERIFY_RUN_LOG, `start ${c.name} rss=${(process.memoryUsage().rss / 1e6).toFixed(0)}MB\n`);
     const t0 = performance.now();
     let emu;
+    const pool = memory === 'pool' ? new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20, keep: 1 }) : null;
     try {
       const r = runProgram({
         path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions,
-        createMemory: memory === 'wasm' ? () => new WasmMemory() : undefined,
+        createMemory: pool ? (o) => pool.create(o) : memory === 'wasm' ? () => new WasmMemory() : undefined,
       });
       emu = { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
         unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, timedOut: r.timedOut };

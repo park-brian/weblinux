@@ -132,7 +132,7 @@ export class Kernel {
    * @param {boolean} [opts.trace] record every system call
    * @param {() => number} [opts.now] wall clock in ms
    * @param {number} [opts.seed] for getrandom and AT_RANDOM
-   * @param {() => Memory} [opts.createMemory]
+   * @param {(opts: {low?: boolean}) => Memory} [opts.createMemory]
    */
   constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory() }) {
     this.wallClock = now;
@@ -247,12 +247,18 @@ export class Kernel {
     }
     if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw errno(E.ENOEXEC);
 
-    const mem = this.createMemory();
+    let mem;
+    try {
+      mem = this.createMemory({ low: bytes[16] === 2 }); // ET_EXEC: linked at fixed, low addresses
+    } catch (e) {
+      throw e.errno !== undefined ? errno(e.errno) : e;
+    }
     const cpu = this.newCpu(mem);
     const image = {};
     try {
       loadProgram({ mem, cpu, kernel: this, proc: image, bytes, path, argv, env });
     } catch (e) {
+      mem.release();
       // A malformed file (a fault or a parse error while loading) is not
       // executable; a bug in this code is not hidden behind ENOEXEC.
       if (e instanceof Errno) throw e;
@@ -295,7 +301,9 @@ export class Kernel {
     const tid = this.allocPid();
     let proc;
     let mem;
-    if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else mem = pp.mem.clone();
+    if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else {
+      try { mem = pp.mem.clone(); } catch (e) { throw e.errno !== undefined ? errno(e.errno) : e; }
+    }
     if (flags & CLONE_THREAD) {
       proc = pp;
     } else {
@@ -457,7 +465,14 @@ export class Kernel {
     const cpu = task.cpu;
     const start = cpu.insnCount;
     try {
-      for (let i = 0; i < budget && !this.resched; i++) cpu.step();
+      for (let i = 0; i < budget && !this.resched; i++) {
+        // A task sharing a slot of a WebAssembly memory (wasm-memory.js) gets
+        // its pages put back before it runs on. Not before the first
+        // instruction: a blocked call that is retried and blocks again would
+        // swap for nothing.
+        if (i === 1) task.proc.mem.activate?.();
+        cpu.step();
+      }
     } catch (e) {
       if (!(e instanceof Fault)) throw e;
       this.fault(task, e);
@@ -779,7 +794,7 @@ export class Kernel {
       case 6: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), false);
       case 7: return this.sysPoll(this.argPtr(0), this.argNum(1), this.argInt(2));
       case 8: return this.sysLseek(this.argInt(0), this.argNum(1), this.argInt(2));
-      case 9: return this.sysMmap(this.argNum(0), this.argNum(1), this.argInt(2), this.argInt(3), this.argInt(4), this.argNum(5));
+      case 9: return this.roomy(() => this.sysMmap(this.argNum(0), this.argNum(1), this.argInt(2), this.argInt(3), this.argInt(4), this.argNum(5)));
       case 10: return this.sysMprotect(this.argNum(0), this.argNum(1), this.argInt(2));
       case 11: return this.sysMunmap(this.argNum(0), this.argNum(1));
       case 12: return this.sysBrk(this.argNum(0));
@@ -795,7 +810,7 @@ export class Kernel {
       case 22: return this.sysPipe(this.argPtr(0), 0);
       case 23: return this.sysSelect(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argPtr(3), this.argPtr(4), false);
       case 24: this.resched = true; return 0;
-      case 25: return this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4));
+      case 25: return this.roomy(() => this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4)));
       case 26: case 74: case 75: case 73: case 221: case 162: return 0; // msync, fsync, fdatasync, flock, fadvise64, sync
       case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
       case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
@@ -1747,12 +1762,25 @@ export class Kernel {
 
   // ---- memory ----
 
+  /**
+   * Run a memory syscall; if the address space is out of room and can move to
+   * a larger one (a WebAssembly memory of its own, see wasm-memory.js), move
+   * it and try once more.
+   */
+  roomy(fn) {
+    try { return fn(); } catch (e) {
+      if (e instanceof Errno && e.code === E.ENOMEM && this.mem.expand?.()) return fn();
+      throw e;
+    }
+  }
+
   sysBrk(addr) {
     const p = this.proc;
     if (addr <= p.brkStart) return p.brk;
     const oldTop = Math.ceil(p.brk / PAGE_SIZE) * PAGE_SIZE;
     const newTop = Math.ceil(addr / PAGE_SIZE) * PAGE_SIZE;
     if (newTop > oldTop) {
+      if (newTop > this.mem.layout.limit && !this.mem.expand?.()) return p.brk;
       if (this.mem.overlaps(oldTop, newTop - oldTop)) return p.brk;
       this.mem.map(oldTop, newTop - oldTop, PROT_READ | PROT_WRITE);
     } else if (newTop < oldTop) {
