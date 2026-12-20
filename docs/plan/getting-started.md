@@ -123,15 +123,21 @@ later.
 
 ## Next steps, in order
 
-The full plan is in [plan.md](plan.md). Milestone 1 is done except its final
-check (glibc lockstep with CPUID faulting, x87 vectors); milestone 0's
-experiments and milestone 2's browser shell come next.
+The full plan is in [plan.md](plan.md). Milestone 1 is done, the milestone 0
+experiments are measured in Node and Chromium with their decisions in
+[experiments.md](experiments.md), and the WebAssembly encoder (step 3.1) is
+in. Milestone 2, the shell in a browser tab, starts with the WebAssembly
+memory back end.
 
 ## Not done or not checked
 
 - Firefox and Safari were not tried. Only Chromium ran `src/`.
-- Lockstep was run only on static musl programs. A glibc program would choose
-  AVX code from the real processor's `cpuid`. That could be fixed with CPUID
-  faulting (`arch_prctl(ARCH_SET_CPUID, 0)`) in the stepper, which is step 1.7.
+- Lockstep of glibc programs needs CPUID faulting (`lockstep -c`). Whether
+  GitHub's runners have it is unknown; CI skips that step where they do not.
+- Lockstep of python3 is clean for its first million instructions but slows
+  to a crawl after that: on kernels without soft-dirty tracking the stepper
+  compares all writable memory around every system call.
+- In this container Chromium's WebAssembly trap handler crashes the page on
+  an out-of-bounds access; experiment 5 ran with it turned off.
 - The interactive terminal test needs a static BusyBox at `/usr/bin/busybox`
   and is skipped without one.

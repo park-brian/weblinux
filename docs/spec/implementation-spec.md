@@ -62,9 +62,8 @@ flowchart TB
   page["Page, main thread<br/>terminal and host API"]
   subgraph engine["Engine worker"]
     k["Kernel and interpreter, JavaScript<br/>process table, files, pipes, scheduler"]
-    rt["Runtime memory<br/>CPU state records, permission tables, lookup caches"]
     subgraph proc["For each address space"]
-      gm["Guest memory<br/>up to 4 GB"]
+      gm["Guest memory<br/>up to 4 GB, with a runtime area:<br/>CPU state records, permission table, lookup caches"]
       rg["Region instances<br/>translated code, own function table"]
     end
   end
@@ -75,7 +74,7 @@ flowchart TB
   sf --> engine
 ```
 
-Kernel state is ordinary JavaScript objects. The runtime memory is one small `WebAssembly.Memory` that the kernel views as typed arrays and region modules import, so translated code and JavaScript share the CPU records and caches without copying.
+Kernel state is ordinary JavaScript objects. Each guest memory begins with a runtime area that the kernel never maps for the guest. It holds the CPU state records, the permission table and the lookup caches. The kernel views it as typed arrays, so translated code and JavaScript share them without copying. An earlier version kept these in a separate runtime memory; experiment 8 showed that memory 1 costs Chromium 0.65 ns more per region call than memory 0, so they moved.
 
 ### Why instances are per process
 
@@ -84,11 +83,10 @@ A WebAssembly instance is bound to its memories when it is created and cannot be
 | Object | Count | Bound to | Notes |
 | --- | --- | --- | --- |
 | Kernel and interpreter | 1, JavaScript | Nothing | Reads and writes any guest memory through its `Memory` object |
-| Runtime memory | 1 |  | A fixed-size `WebAssembly.Memory`, never grown, so typed-array views of it stay valid. Holds CPU state records, permission tables, lookup caches and inline caches |
-| Guest memory | 1 per address space |  | Threads and `vfork` children share their parent's |
+| Guest memory | 1 per address space |  | Threads and `vfork` children share their parent's. Its first 2 MB are the runtime area |
 | Function table | 1 per address space |  | Holds translated regions and stubs |
 | Region module | 1 per batch of regions or per sidecar |  | Compiled once per session |
-| Region instance | 1 per region module per address space that uses it | Guest memory, runtime memory, the function table | Created lazily on first use in that process |
+| Region instance | 1 per region module per address space that uses it | Guest memory, the function table | Created lazily on first use in that process |
 
 ### Guest memory back ends
 
@@ -140,7 +138,8 @@ The layout grows upward from low addresses. A conventional layout with the stack
 | Guest range | Use |
 | --- | --- |
 | `0x0` to `0xFFFF` | Never mapped. Access traps |
-| `0x10000` up | Main thread stack, 8 MB by default, with a recorded lower limit |
+| `0x10000` to `0x20FFFF` | Runtime area: CPU state records, permission table, lookup and inline caches. Never mapped for the guest. Unchecked code does not stop a stray guest store from reaching it, which is among unchecked mode's accepted limitations |
+| `0x210000` up | Main thread stack, 8 MB by default, with a recorded lower limit |
 | Above the stack | Reserved, unmapped |
 | Next | Executable, placed at its preferred address if it has one below 4 GB, otherwise by hash |
 | Next | Program break, growing up |
@@ -192,9 +191,11 @@ Reusing a slot has conditions. A region instance is reusable only if its file is
 
 The number of live memories a browser allows is measured in experiment 7 and sets the process limit. Published evidence suggests Chrome may allow on the order of 100 memories of this kind per tab. If the measured limit is that low, the fallback is to place several small processes in one memory at different offsets, which this spec does not yet design.
 
+Result: Chromium 158 allows 124 such memories per page, and the same number with a 256 MB maximum, since each reserves the same guard region. Node allows about 13,000. The pool is therefore 8 slots, and sharing one memory between small processes is designed in milestone 2. Until it exists, `fork` fails with `EAGAIN` at the limit.
+
 ## CPU state and flags
 
-Each address space has one CPU state record at a fixed address in runtime memory. Translated code and the interpreter both read and write it. The address is an immutable global of each region instance. The interpreter's register file is a `BigUint64Array` view of the record, so the interpreter and translated code share registers with no copying. Writes through the view wrap to 64 bits as the hardware does.
+Each task has a CPU state record at a fixed address in its address space's runtime area. Translated code and the interpreter both read and write it. The address is an immutable global of each region instance. The interpreter's register file is a `BigUint64Array` view of the record, so the interpreter and translated code share registers with no copying. Writes through the view wrap to 64 bits as the hardware does.
 
 ### Record layout
 
@@ -357,6 +358,8 @@ The preferred design therefore suspends the host stack instead of unwinding it, 
 
 Unwinding stays as the fallback and remains correct at all times, because no guest state lives on the host stack. It is what happens at the call depth limit, when a suspended task is killed, and for the child of a `fork`, which starts with an empty stack. Experiment 9 measures suspension cost in each engine and decides whether it is used for slice ends, for blocking calls, or for both.
 
+Result: a suspend and resume costs 0.75 to 1.6 µs in Chromium, little more than an empty `await` and small next to a slice, so both slice ends and blocking calls suspend wherever JSPI exists. Node 22 has no JSPI and unwinds.
+
 The depth limit keeps guest recursion from overflowing the browser’s stack, which would lose register values held in locals. At the limit the code falls back to the run loop, which starts again with an empty stack. The limit is set from the measured stack depth of each browser engine. The run loop resets the depth to zero whenever it regains control, since no region frames remain by then. The depth and the slice budget are written to the CPU record before each call and read back after it. The limit is measured in the browser's baseline compiler tier, whose frames are larger, with the largest region frame, and leaves headroom for runtime frames.
 
 ### Cost of a call
@@ -364,6 +367,8 @@ The depth limit keeps guest recursion from overflowing the browser’s stack, wh
 A guest call and return costs, as specified: a store per modified register, the push, depth and budget updates, the call, two loads and two comparisons on return, and a reload per register used afterwards. That is tens of operations where native code has two. Programs that make a call every few dozen instructions, as Python does, will be limited by this sequence more than by anything else in the design.
 
 Experiment 8 therefore measures the whole sequence in four variants: all state in memory as specified; the stack pointer and a few hot registers passed as parameters and results; depth, budget and status held in shared mutable globals instead of memory; and typed function references to skip the signature check on indirect calls. It also measures loads and stores on memory 1 against memory 0 in each engine. If memory 1 is slower, the CPU record moves into a reserved range of the guest memory that the kernel never maps.
+
+Result: in Chromium, memory 1 costs 0.65 ns more per call than memory 0, and passing hot registers as parameters and results is the fastest variant (0.33 ns against 0.76 ns with everything in memory). The CPU record is therefore in the runtime area of guest memory, and regions take the stack pointer and up to three hot registers as parameters and return them with the next address. See [experiments.md](../plan/experiments.md).
 
 ## Region modules
 
@@ -374,7 +379,6 @@ A region module is a WebAssembly module holding translated regions for one file.
 | Kind | Name | Purpose |
 | --- | --- | --- |
 | Import, memory 0 | Guest memory | Index 0, so guest accesses use the shortest encoding |
-| Import, memory 1 | Runtime memory | CPU state record, inline caches |
 | Import, table | Function table | Shared by all region instances of the address space |
 | Import, globals | CPU record address, file load base, slot base, cache area base | All immutable. An instance therefore serves one file mapped at one address. The same file mapped at a different address, or twice, gets another instance, and a region never spans two mappings |
 | Import, functions | Fast system call, indirect lookup, x87 and rounding helpers, bulk copy helpers | JavaScript imports from the kernel and interpreter |
@@ -392,7 +396,7 @@ A region module is a WebAssembly module holding translated regions for one file.
 
 ### Lookup
 
-The run loop and the indirect jump helper find code for an address in three steps: the direct-mapped cache in runtime memory, then the mapping list to find the file and its modules, then each module’s `resolve`. A miss on all three means interpret.
+The run loop and the indirect jump helper find code for an address in three steps: the direct-mapped cache in the runtime area, then the mapping list to find the file and its modules, then each module’s `resolve`. A miss on all three means interpret.
 
 ### Invalidation
 
@@ -645,9 +649,9 @@ The milestones keep the plan's order with one change: the experiments of milesto
 
 | # | Milestone | Scope | Done when | Weeks | Status |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Interpreter and kernel, in Node | Decoder. Integer, SSE2 and x87 interpreter with `fxsave` and `fxrstor`. About 65 system calls. Processes, pipes, signals with floating-point frames and restart rules. Writable in-memory filesystem. Terminal and job control. Lockstep, bulk run and decoder harnesses. Per-instruction vectors | Static BusyBox runs shell pipelines and scripts with output identical to native. The lockstep set shows no divergence | 7 to 10 | Done except the final check: processes, signals, writable filesystem, terminal and per-instruction vectors are in. Glibc lockstep with CPUID faulting remains: under 1 week |
-| 0 | Experiments | Nine experiments, listed below, in Node and Chromium here, and in Firefox and Safari by hand | Each has a number and a decision | 1.5 to 2.5 | Not started |
-| 2 | Shell in a browser tab | WebAssembly memory back end and runtime memory. Run loop with slices and yields in a worker. Host API. A terminal page. Development server. Browser test runner. System call tracing and a crash report format | Interactive session with pipelines, job control and `Ctrl-C` in Chromium. The bulk run cases pass in the browser runner. First-prompt time and download size recorded | 3 to 4 | Not started |
+| 1 | Interpreter and kernel, in Node | Decoder. Integer, SSE2 and x87 interpreter with `fxsave` and `fxrstor`. About 65 system calls. Processes, pipes, signals with floating-point frames and restart rules. Writable in-memory filesystem. Terminal and job control. Lockstep, bulk run and decoder harnesses. Per-instruction vectors | Static BusyBox runs shell pipelines and scripts with output identical to native. The lockstep set shows no divergence | 7 to 10 | Done |
+| 0 | Experiments | Nine experiments, listed below, in Node and Chromium here, and in Firefox and Safari by hand | Each has a number and a decision | 1.5 to 2.5 | Done in Node and Chromium, see experiments.md. Firefox and Safari remain, by hand |
+| 2 | Shell in a browser tab | WebAssembly memory back end with its runtime area. Run loop with slices and yields in a worker. Host API. A terminal page. Development server. Browser test runner. System call tracing and a crash report format | Interactive session with pipelines, job control and `Ctrl-C` in Chromium. The bulk run cases pass in the browser runner. First-prompt time and download size recorded | 3 to 4 | Not started |
 | 3 | Baseline translator | WebAssembly encoder, region module format, lazy instantiation, lookup, invalidation, interpret-one helper, nested dispatcher, translator worker. One block per region. Region against interpreter harness | Every bulk run case passes with translation on, and the region harness is clean. Dynamically linked programs run translated. Code expansion factor measured | 4 to 6 | Not started |
 | 4 | Fast translator | Multi-block regions, passes marked 4, tail-call linking, call mapping with depth limit, inline caches, host stack suspension if experiment 9 selects it, the call sequence experiment 8 selects | gzip and the CoreMark-style loop within 4 times native. In the Python benchmark, under 2 percent of guest instructions are interpreted after warm-up | 6 to 9 | Not started |
 | 5 | Images and prebuilt translations | Image format with packs and bundles, image builder with static discovery, translation cache, warm process slots | The Python benchmark meets its target with image files already in the browser's HTTP cache and no run-time translation. The spawn benchmark meets its target | 4 to 6 | Not started |
