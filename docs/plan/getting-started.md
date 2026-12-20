@@ -94,8 +94,7 @@ The 143 `/usr/bin` programs that differ, by cause:
 
 | Cause | Programs | Fix |
 | --- | --- | --- |
-| x87 not implemented (`fnstcw` is the first x87 instruction they reach) | 39 | Software 80-bit floating point, the next task |
-| Java launchers exit 127: the `$ORIGIN` library path is resolved from `/proc/self/exe`, which should name the symlink's target | 29 | Resolve symlinks for `/proc/self/exe` |
+| x87 not implemented (`fnstcw` or `fnstenv` is the first x87 instruction they reach). Includes the 29 Java launchers, which got this far once `/proc/self/exe` resolved symlinks | 68 | Software 80-bit floating point, the next task |
 | Missing system calls: `pipe2`, `vfork`, `clock_nanosleep`, `socket`, `fstatfs`, `nanosleep` and others | 36 | Kernel work, milestones 2 and 7 |
 | Go and other threaded programs: `clone`, `clone3` | 12 | Threads on one host thread, milestone 6 |
 | The tool's worker was killed for memory while running a large program | 9 | Fewer parallel jobs for large binaries, or a smaller page footprint |
@@ -128,8 +127,6 @@ Another 96 programs passed while calling `statfs`, which returns `ENOSYS`.
 ## Not done or not checked
 
 - Firefox and Safari were not tried. Only Chromium ran `src/`.
-- The kernel copies system call results into read-only pages without checking.
-  Linux would return `EFAULT`.
 - Lockstep was run only on static musl programs. A glibc program would choose
   AVX code from the real processor's `cpuid`. That could be fixed with CPUID
   faulting (`arch_prctl(ARCH_SET_CPUID, 0)`) in the stepper, which this note did not try.

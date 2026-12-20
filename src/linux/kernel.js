@@ -54,10 +54,12 @@ export class Kernel {
     this.cwd = cwd;
     this.now = now;
     this.rng = seed >>> 0 || 1;
+    // Descriptor table: fd -> { d: open file description, cloexec }. Duplicated
+    // descriptors share the description, and so its offset, as on Linux.
     this.fds = new Map([
-      [0, { kind: 'pipe-in', data: stdin, pos: 0, flags: 0 }],
-      [1, { kind: 'pipe-out', fd: 1, flags: 1 }],
-      [2, { kind: 'pipe-out', fd: 2, flags: 1 }],
+      [0, { d: { kind: 'pipe-in', data: stdin, pos: 0, flags: 0 }, cloexec: false }],
+      [1, { d: { kind: 'pipe-out', fd: 1, flags: 1 }, cloexec: false }],
+      [2, { d: { kind: 'pipe-out', fd: 2, flags: 1 }, cloexec: false }],
     ]);
     this.brkStart = 0;
     this.brk = 0;
@@ -102,7 +104,7 @@ export class Kernel {
   }
 
   copyOut(ptr, bytes) {
-    if (!this.mem.isMapped(ptr, bytes.length)) throw errno(E.EFAULT);
+    if (ptr < 0 || !this.mem.canAccess(ptr, bytes.length, PROT_WRITE)) throw errno(E.EFAULT);
     this.mem.writeBytes(ptr, bytes);
   }
 
@@ -110,18 +112,34 @@ export class Kernel {
     if (path === '') throw errno(E.ENOENT);
     let base = this.cwd;
     if (!path.startsWith('/') && dirfd !== AT_FDCWD) {
-      const d = this.fds.get(dirfd);
-      if (!d) throw errno(E.EBADF);
+      const d = this.fd(dirfd);
       if (d.kind !== 'dir') throw errno(E.ENOTDIR);
       base = d.path;
     }
     return normalize(path.startsWith('/') ? path : `${base}/${path}`);
   }
 
-  allocFd(entry, min = 0) {
+  /** Resolve every symbolic link in an absolute path, as /proc/self/exe shows it. */
+  realpath(path, depth = 0) {
+    const parts = normalize(path).split('/').filter(Boolean);
+    let cur = '';
+    for (let i = 0; i < parts.length; i++) {
+      const next = `${cur}/${parts[i]}`;
+      const st = this.fs.stat(next, false);
+      if (st && (st.mode & S_IFMT) === S_IFLNK && depth < 40) {
+        const target = this.fs.readlink(next);
+        const rest = parts.slice(i + 1).join('/');
+        return this.realpath(`${target.startsWith('/') ? target : `${cur}/${target}`}/${rest}`, depth + 1);
+      }
+      cur = next;
+    }
+    return cur || '/';
+  }
+
+  allocFd(desc, min = 0, cloexec = false) {
     let fd = min;
     while (this.fds.has(fd)) fd++;
-    this.fds.set(fd, entry);
+    this.fds.set(fd, { d: desc, cloexec });
     return fd;
   }
 
@@ -221,7 +239,7 @@ export class Kernel {
 
   sysOpen(dirfd, pathPtr, flags) {
     const path = this.resolve(this.str(pathPtr), dirfd);
-    if (path === '/dev/null') return this.allocFd({ kind: 'null', flags });
+    if (path === '/dev/null') return this.allocFd({ kind: 'null', flags }, 0, (flags & O_CLOEXEC) !== 0);
     if (path === '/dev/stdin' || path === '/proc/self/fd/0') return this.sysDup(0);
     if (path === '/dev/stdout' || path === '/proc/self/fd/1') return this.sysDup(1);
     if (path === '/dev/stderr' || path === '/proc/self/fd/2') return this.sysDup(2);
@@ -232,9 +250,9 @@ export class Kernel {
       throw errno(E.EROFS);
     }
     if (!st) throw errno(E.ENOENT);
-    if ((st.mode & S_IFMT) === S_IFDIR) return this.allocFd({ kind: 'dir', path, entries: null, pos: 0, flags });
+    if ((st.mode & S_IFMT) === S_IFDIR) return this.allocFd({ kind: 'dir', path, entries: null, pos: 0, flags }, 0, (flags & O_CLOEXEC) !== 0);
     if (flags & O_DIRECTORY) throw errno(E.ENOTDIR);
-    return this.allocFd({ kind: 'file', path, data: this.fs.readFile(path), pos: 0, flags, st });
+    return this.allocFd({ kind: 'file', path, data: this.fs.readFile(path), pos: 0, flags, st }, 0, (flags & O_CLOEXEC) !== 0);
   }
 
   sysClose(fd) {
@@ -243,15 +261,16 @@ export class Kernel {
   }
 
   fd(n) {
-    const f = this.fds.get(n);
-    if (!f) throw errno(E.EBADF);
-    return f;
+    const slot = this.fds.get(n);
+    if (!slot) throw errno(E.EBADF);
+    return slot.d;
   }
 
   sysRead(fd, buf, len) {
     const f = this.fd(fd);
     if (len < 0) throw errno(E.EINVAL);
-    if (f.kind === 'null' || f.kind === 'pipe-out') return f.kind === 'null' ? 0 : -E.EBADF;
+    if (f.kind === 'null') return 0;
+    if (f.kind === 'pipe-out') throw errno(E.EBADF);
     if (f.kind === 'dir') throw errno(E.EISDIR);
     const n = Math.max(0, Math.min(len, f.data.length - f.pos));
     if (n) this.copyOut(buf, f.data.subarray(f.pos, f.pos + n));
@@ -422,21 +441,22 @@ export class Kernel {
   }
 
   sysDup(fd) {
-    return this.allocFd({ ...this.fd(fd) }, 0);
+    return this.allocFd(this.fd(fd));
   }
 
   sysDup2(fd, to) {
     const f = this.fd(fd);
-    if (fd !== to) this.fds.set(to, { ...f });
+    if (fd !== to) this.fds.set(to, { d: f, cloexec: false });
     return to;
   }
 
   sysFcntl(fd, cmd, arg) {
     const f = this.fd(fd);
+    const slot = this.fds.get(fd);
     switch (cmd) {
-      case 0: case 1030: return this.allocFd({ ...f }, arg); // F_DUPFD, F_DUPFD_CLOEXEC
-      case 1: return f.cloexec ? 1 : 0;
-      case 2: f.cloexec = (arg & 1) !== 0; return 0;
+      case 0: case 1030: return this.allocFd(f, arg, cmd === 1030); // F_DUPFD, F_DUPFD_CLOEXEC
+      case 1: return slot.cloexec ? 1 : 0;
+      case 2: slot.cloexec = (arg & 1) !== 0; return 0;
       case 3: return f.flags & ~O_CLOEXEC;
       case 4: return 0;
       default: throw errno(E.EINVAL);
@@ -494,10 +514,10 @@ export class Kernel {
     let at;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
       if (addr % PAGE_SIZE) throw errno(E.EINVAL);
-      if (flags & MAP_FIXED_NOREPLACE && this.anyMapped(addr, size)) throw errno(E.EEXIST);
+      if (flags & MAP_FIXED_NOREPLACE && this.mem.overlaps(addr, size)) throw errno(E.EEXIST);
       at = addr;
     } else {
-      at = this.mem.findFree(size, addr && addr % PAGE_SIZE === 0 && !this.anyMapped(addr, size) ? addr : this.mmapNext);
+      at = this.mem.findFree(size, addr && addr % PAGE_SIZE === 0 && !this.mem.overlaps(addr, size) ? addr : this.mmapNext);
       if (at < 0) throw errno(E.ENOMEM);
       if (at >= this.mmapNext) this.mmapNext = at + size;
     }
@@ -506,11 +526,6 @@ export class Kernel {
     this.mem.map(at, size, prot, file, off);
     this.cpu?.flushCache();
     return at;
-  }
-
-  anyMapped(addr, len) {
-    for (let a = addr; a < addr + len; a += PAGE_SIZE) if (this.mem.isMapped(a)) return true;
-    return false;
   }
 
   sysMunmap(addr, len) {
