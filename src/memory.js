@@ -1,0 +1,349 @@
+// Guest memory for the reference interpreter.
+//
+// A sparse, paged 64-bit address space with page permissions. Addresses are
+// JavaScript numbers, which hold every canonical user-space address (below
+// 2^47) exactly. This is deliberately the simplest correct model: it lets the
+// interpreter run a process at the same addresses Linux would use, which the
+// lockstep tool needs. The browser runtime will use a WebAssembly memory with
+// the biased 32-bit layout from the spec, behind the same interface.
+
+export const PAGE_SIZE = 4096;
+const PAGE_SHIFT = 12;
+const PAGE_MASK = PAGE_SIZE - 1;
+
+export const PROT_READ = 1;
+export const PROT_WRITE = 2;
+export const PROT_EXEC = 4;
+
+const USER_LIMIT = 2 ** 47;
+
+export class Fault extends Error {
+  /**
+   * @param {string} signal e.g. 'SIGSEGV'
+   * @param {number|null} addr faulting address, if any
+   * @param {string} message
+   */
+  constructor(signal, addr, message) {
+    super(message);
+    this.signal = signal;
+    this.addr = addr;
+  }
+}
+
+/** Part [start, end) of a mapping, keeping its file offset in step. */
+function slice(v, start, end) {
+  const out = { start, end, prot: v.prot };
+  if (v.file) { out.file = v.file; out.offset = v.offset + (start - v.start); }
+  return out;
+}
+
+export class Memory {
+  constructor() {
+    /** Mapped ranges, sorted and non-overlapping: { start, end, prot } with page-aligned bounds. */
+    this.vmas = [];
+    /** Page contents, allocated on first touch. Untouched mapped pages read as zero. */
+    this.data = new Map();
+    this.lastPageNo = -1;
+    this.lastData = null;
+    this.lastProt = 0;
+    /** Called with a page number when a store hits an executable page. */
+    this.onCodeWrite = null;
+    /** Touched pages allowed before the process is killed as out of memory. */
+    this.maxPages = (512 << 20) / PAGE_SIZE;
+  }
+
+  vmaAt(addr) {
+    const v = this.vmas;
+    let lo = 0, hi = v.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (addr < v[mid].start) hi = mid - 1;
+      else if (addr >= v[mid].end) lo = mid + 1;
+      else return v[mid];
+    }
+    return null;
+  }
+
+  /** Page contents for `addr`, checking `access` (a PROT_ bit; 0 skips the check). */
+  pageData(addr, access) {
+    const no = Math.floor(addr / PAGE_SIZE);
+    if (no !== this.lastPageNo) {
+      const vma = this.vmaAt(addr);
+      if (!vma) throw new Fault('SIGSEGV', addr, `unmapped address 0x${addr.toString(16)}`);
+      let d = this.data.get(no);
+      if (!d) {
+        if (this.data.size >= this.maxPages) throw new Fault('SIGKILL', addr, 'out of memory');
+        d = new Uint8Array(PAGE_SIZE);
+        if (vma.file) {
+          // Private file mapping: copy this page from the file on first touch.
+          const off = vma.offset + (no * PAGE_SIZE - vma.start);
+          if (off < vma.file.length) d.set(vma.file.subarray(off, Math.min(off + PAGE_SIZE, vma.file.length)));
+        }
+        this.data.set(no, d);
+      }
+      this.lastPageNo = no;
+      this.lastData = d;
+      this.lastProt = vma.prot;
+    }
+    if (access && (this.lastProt & access) === 0) {
+      throw new Fault('SIGSEGV', addr, `${access === PROT_WRITE ? 'write to' : access === PROT_EXEC ? 'execute at' : 'read of'} protected address 0x${addr.toString(16)}`);
+    }
+    return this.lastData;
+  }
+
+  /** Check access without returning data (used to make multi-byte stores all-or-nothing). */
+  page(addr, access) {
+    this.pageData(addr, access);
+  }
+
+  protAt(addr) {
+    const v = this.vmaAt(addr);
+    return v ? v.prot : -1;
+  }
+
+  // ---- mapping ----
+
+  /** Remove [start, end) from the range list, splitting ranges that straddle it. */
+  carve(start, end) {
+    const out = [];
+    for (const v of this.vmas) {
+      if (v.end <= start || v.start >= end) { out.push(v); continue; }
+      if (v.start < start) out.push(slice(v, v.start, start));
+      if (v.end > end) out.push(slice(v, end, v.end));
+    }
+    this.vmas = out;
+  }
+
+  dropData(start, end) {
+    const first = start / PAGE_SIZE, last = end / PAGE_SIZE;
+    if (last - first < this.data.size) {
+      for (let no = first; no < last; no++) this.data.delete(no);
+    } else {
+      for (const no of this.data.keys()) if (no >= first && no < last) this.data.delete(no);
+    }
+  }
+
+  insert(vma) {
+    const v = this.vmas;
+    let i = 0;
+    while (i < v.length && v[i].start < vma.start) i++;
+    v.splice(i, 0, vma);
+  }
+
+  /**
+   * Map [addr, addr+len), replacing anything there. Pages are zero-filled, or
+   * when `file` is given, copied lazily from file[offset...] (a private mapping).
+   */
+  map(addr, len, prot, file = null, offset = 0) {
+    if (addr % PAGE_SIZE) throw new Error('map: unaligned');
+    const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    this.carve(addr, end);
+    this.dropData(addr, end);
+    this.insert(file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot });
+    this.lastPageNo = -1;
+  }
+
+  unmap(addr, len) {
+    const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    this.carve(addr, end);
+    this.dropData(addr, end);
+    this.lastPageNo = -1;
+  }
+
+  /** Change protection; false if any part of the range is unmapped. */
+  protect(addr, len, prot) {
+    const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    if (!this.isMapped(addr, end - addr)) return false;
+    const touched = this.vmas.filter((v) => v.end > addr && v.start < end);
+    this.carve(addr, end);
+    for (const v of touched) this.insert({ ...slice(v, Math.max(v.start, addr), Math.min(v.end, end)), prot });
+    this.lastPageNo = -1;
+    return true;
+  }
+
+  /** Add permissions to every page in the range (loader: segments sharing a page). */
+  widen(addr, len, prot) {
+    const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    for (let a = addr; a < end; a += PAGE_SIZE) {
+      const v = this.vmaAt(a);
+      if (!v) this.insertMerged(a, a + PAGE_SIZE, prot);
+      else if ((v.prot | prot) !== v.prot) {
+        const piece = { ...slice(v, a, a + PAGE_SIZE), prot: v.prot | prot };
+        this.carve(a, a + PAGE_SIZE);
+        this.insert(piece);
+      }
+    }
+    this.coalesce();
+    this.lastPageNo = -1;
+  }
+
+  insertMerged(start, end, prot) {
+    this.carve(start, end);
+    this.insert({ start, end, prot });
+  }
+
+  coalesce() {
+    const out = [];
+    for (const v of this.vmas) {
+      const last = out[out.length - 1];
+      if (last && last.end === v.start && last.prot === v.prot && !last.file && !v.file) last.end = v.end;
+      else out.push({ ...v });
+    }
+    this.vmas = out;
+  }
+
+  isMapped(addr, len = 1) {
+    let a = Math.floor(addr / PAGE_SIZE) * PAGE_SIZE;
+    const end = addr + len;
+    while (a < end) {
+      const v = this.vmaAt(a);
+      if (!v) return false;
+      a = v.end;
+    }
+    return true;
+  }
+
+  /** Lowest free, page-aligned range of `len` bytes at or above `hint`. */
+  findFree(len, hint) {
+    len = Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    let a = Math.ceil(hint / PAGE_SIZE) * PAGE_SIZE;
+    for (const v of this.vmas) {
+      if (v.end <= a) continue;
+      if (v.start >= a + len) break;
+      a = v.end;
+    }
+    return a + len <= USER_LIMIT ? a : -1;
+  }
+
+  /** Zero a range in place (MADV_DONTNEED). */
+  zero(addr, len) {
+    this.dropData(Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE);
+    this.lastPageNo = -1;
+  }
+
+  // ---- bulk access, ignoring permissions (loader and kernel validate first) ----
+
+  writeBytes(addr, bytes) {
+    let i = 0;
+    while (i < bytes.length) {
+      const d = this.pageData(addr + i, 0);
+      const off = (addr + i) & PAGE_MASK;
+      const n = Math.min(PAGE_SIZE - off, bytes.length - i);
+      d.set(bytes.subarray(i, i + n), off);
+      i += n;
+    }
+  }
+
+  readBytes(addr, len) {
+    const out = new Uint8Array(len);
+    let i = 0;
+    while (i < len) {
+      const d = this.pageData(addr + i, 0);
+      const off = (addr + i) & PAGE_MASK;
+      const n = Math.min(PAGE_SIZE - off, len - i);
+      out.set(d.subarray(off, off + n), i);
+      i += n;
+    }
+    return out;
+  }
+
+  /** Read a NUL-terminated string (bytes, without the NUL). */
+  readCString(addr, max = 4096) {
+    const out = [];
+    for (let i = 0; i < max; i++) {
+      const b = this.read8(addr + i);
+      if (b === 0) break;
+      out.push(b);
+    }
+    return Uint8Array.from(out);
+  }
+
+  // ---- checked scalar access (interpreter) ----
+
+  read8(addr) {
+    return this.pageData(addr, PROT_READ)[addr & PAGE_MASK];
+  }
+
+  read16(addr) {
+    const off = addr & PAGE_MASK;
+    if (off <= PAGE_SIZE - 2) { const d = this.pageData(addr, PROT_READ); return d[off] | (d[off + 1] << 8); }
+    return this.read8(addr) | (this.read8(addr + 1) << 8);
+  }
+
+  read32(addr) {
+    const off = addr & PAGE_MASK;
+    if (off <= PAGE_SIZE - 4) {
+      const d = this.pageData(addr, PROT_READ);
+      return (d[off] | (d[off + 1] << 8) | (d[off + 2] << 16) | (d[off + 3] << 24)) >>> 0;
+    }
+    return (this.read16(addr) | (this.read16(addr + 2) << 16)) >>> 0;
+  }
+
+  read64(addr) {
+    return BigInt(this.read32(addr)) | (BigInt(this.read32(addr + 4)) << 32n);
+  }
+
+  /** Read `size` bytes (1, 2, 4 or 8) as a BigInt. */
+  read(addr, size) {
+    switch (size) {
+      case 1: return BigInt(this.read8(addr));
+      case 2: return BigInt(this.read16(addr));
+      case 4: return BigInt(this.read32(addr));
+      case 8: return this.read64(addr);
+      default: throw new Error(`bad size ${size}`);
+    }
+  }
+
+  write8(addr, v) {
+    const d = this.pageData(addr, PROT_WRITE);
+    if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+    d[addr & PAGE_MASK] = v;
+  }
+
+  write16(addr, v) {
+    this.write8(addr, v & 0xff);
+    this.write8(addr + 1, (v >>> 8) & 0xff);
+  }
+
+  write32(addr, v) {
+    const off = addr & PAGE_MASK;
+    if (off <= PAGE_SIZE - 4) {
+      const d = this.pageData(addr, PROT_WRITE);
+      if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+      d[off] = v; d[off + 1] = v >>> 8; d[off + 2] = v >>> 16; d[off + 3] = v >>> 24;
+      return;
+    }
+    this.write16(addr, v & 0xffff);
+    this.write16(addr + 2, (v >>> 16) & 0xffff);
+  }
+
+  write64(addr, v) {
+    // Check both halves before writing either, so a fault leaves memory unchanged.
+    this.page(addr, PROT_WRITE);
+    this.page(addr + 7, PROT_WRITE);
+    this.write32(addr, Number(v & 0xffffffffn));
+    this.write32(addr + 4, Number((v >> 32n) & 0xffffffffn));
+  }
+
+  /** Write the low `size` bytes of BigInt `v`. */
+  write(addr, size, v) {
+    switch (size) {
+      case 1: return this.write8(addr, Number(v & 0xffn));
+      case 2: this.page(addr + 1, PROT_WRITE); return this.write16(addr, Number(v & 0xffffn));
+      case 4: this.page(addr + 3, PROT_WRITE); return this.write32(addr, Number(v & 0xffffffffn));
+      case 8: return this.write64(addr, v);
+      default: throw new Error(`bad size ${size}`);
+    }
+  }
+
+  /** Read 16 bytes into `out` (a Uint8Array view of an XMM register). */
+  read128(addr, out) {
+    for (let i = 0; i < 16; i++) out[i] = this.read8(addr + i);
+  }
+
+  write128(addr, src) {
+    this.page(addr, PROT_WRITE);
+    this.page(addr + 15, PROT_WRITE);
+    for (let i = 0; i < 16; i++) this.write8(addr + i, src[i]);
+  }
+}
