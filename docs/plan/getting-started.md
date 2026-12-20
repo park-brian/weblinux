@@ -81,10 +81,15 @@ Measured in an Ubuntu 24.04 container on x86-64, after x87 support was added.
   1,054 more were classified as data in code or `objdump` presentation.
 - **Run, BusyBox:** all 272 applets of Ubuntu's static glibc BusyBox print the same
   `--help` output and exit status as native.
-- **Run, `/usr/bin`:** 765 of 871 programs give byte-identical
-  `--version` output and status, statically and dynamically linked, through
-  Ubuntu's own `ld.so` and glibc. No program stops at an unimplemented
-  instruction any more. Clang's `--version` runs 30 million instructions in 5 s.
+- **Run, `/usr/bin`:** 811 of 871 programs give byte-identical
+  `--version` output and status (765 before the multi-process kernel),
+  statically and dynamically linked, through Ubuntu's own `ld.so` and glibc.
+- **Shell and files:** 44 bulk cases, including 15 `busybox sh` scripts with
+  pipelines, subshells, traps and job control, and 8 file scripts in a fresh
+  temporary directory, match native. A scripted interactive `sh -i` session
+  through the terminal passes.
+- **Vectors:** 4,062 per-instruction cases over 677 forms, recorded on the
+  processor, pass in `npm test` without a native machine.
 - **Lockstep:** the static musl test programs `hello`, `arith`, `strings`,
   `float` and `longdouble` match the processor for every instruction (7.7K,
   137K, 43K, 72K and 3.8M instructions), including xmm and x87 registers. `longdouble`
@@ -94,18 +99,14 @@ Measured in an Ubuntu 24.04 container on x86-64, after x87 support was added.
 - **Browser:** `src/index.js` runs the `strings` test program unchanged in
   Chromium, in 32 ms.
 
-The 106 `/usr/bin` programs that differ, by cause:
+The 60 `/usr/bin` programs that differ, by cause:
 
 | Cause | Programs | Fix |
 | --- | --- | --- |
-| Missing system calls: `pipe2`, `vfork`, `clock_nanosleep`, `socket`, `fstatfs`, `times`, `getcpu` and others | 37 | Kernel work, milestones 2 and 7 |
-| Java launchers call the legacy vsyscall page at `0xffffffffff600800` | 29 | Emulate the three vsyscall entries, as Linux does |
-| Go and other threaded programs: `clone`, `clone3` | 12 | Threads on one host thread, milestone 6 |
-| The tool's worker was killed for memory while running a large program | 10 | Fewer parallel jobs for large binaries, or a smaller page footprint |
-| Instruction budget of 100 million reached (ffmpeg, gdb) | 8 | A faster interpreter, or a larger budget |
-| Different output with no missing call or instruction | 10 | Not yet investigated: `lockstep` and the system call trace are the tools for it |
-
-About 130 programs called `statfs`, which returns `ENOSYS`. Most of them still passed.
+| Java launchers now pass the vsyscall page but reach the 100 million instruction budget, as do lldb and two others | 32 | The translator |
+| Threads (`clone` with thread flags, `clone3`), `mlock`, `sched_getaffinity` and sockets | 13 | Milestones 6 and 7 |
+| Programs that print the host processor, which differs by design (llvm `Host CPU`, ripgrep SIMD) | 9 | None: our CPUID table describes a baseline processor |
+| Other (`ps`, `sudo`, `valgrind`, `fuser`, `mkfontscale` writing to the read-only working directory) | 6 | `/proc` files, sockets |
 
 ## x87
 
@@ -122,26 +123,15 @@ later.
 
 ## Next steps, in order
 
-1. **Generated per-instruction tests.** For each opcode form, random operands
-   and flags, run natively once (a small C harness, like the stepper) and saved
-   as test vectors in the repository, so `npm test` and a browser can run them
-   without a native machine. This is the spec's "interpreter, per instruction" row.
-2. **The kernel calls the bulk run names:** `statfs`, `pipe2`, `clock_nanosleep`, the vsyscall page,
-   then `fork`, `execve`, `wait4` and pipes, so that `busybox sh -c` pipelines can
-   be compared too. Add shell-pipeline cases to `test/cases.json`.
-3. **A wider corpus.** Alpine's static and dynamic packages, which use musl
-   and so make no processor-dependent choices. They can be fetched as a
-   minirootfs in CI. The domain was blocked from this container.
-4. **The translator.** A WebAssembly module encoder, single-block regions,
-   then the region pipeline from the spec. It is verified the way the spec
-   says: run a region and the interpreter from the same state and compare. The
-   lockstep tool's snapshot-and-compare loop is reused, with the interpreter in
-   the reference role.
+The full plan is in [plan.md](plan.md). Milestone 1 is done except its final
+check (glibc lockstep with CPUID faulting, x87 vectors); milestone 0's
+experiments and milestone 2's browser shell come next.
 
 ## Not done or not checked
 
 - Firefox and Safari were not tried. Only Chromium ran `src/`.
 - Lockstep was run only on static musl programs. A glibc program would choose
   AVX code from the real processor's `cpuid`. That could be fixed with CPUID
-  faulting (`arch_prctl(ARCH_SET_CPUID, 0)`) in the stepper, which this note did not try.
-- The GitHub Actions workflow passed on its first run: unit tests, run cases, lockstep and the decoder sample on ubuntu-24.04.
+  faulting (`arch_prctl(ARCH_SET_CPUID, 0)`) in the stepper, which is step 1.7.
+- The interactive terminal test needs a static BusyBox at `/usr/bin/busybox`
+  and is skipped without one.
