@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,7 +177,8 @@ int main(void) {
   waitpid(kid, &st, 0);
   printf("killed: %d sig %d\n", WIFSIGNALED(st), WTERMSIG(st));
   kid = fork();
-  if (kid == 0) { signal(SIGSEGV, SIG_DFL); volatile int *q = 0; return *q; }
+  // No core file, wherever this runs: the core flag then means the same everywhere.
+  if (kid == 0) { struct rlimit no = { 0, 0 }; setrlimit(RLIMIT_CORE, &no); signal(SIGSEGV, SIG_DFL); volatile int *q = 0; return *q; }
   waitpid(kid, &st, 0);
   printf("segv: sig %d core %d\n", WTERMSIG(st), WCOREDUMP(st) != 0);
 
