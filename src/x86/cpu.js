@@ -29,6 +29,11 @@ for (let i = 0; i < 256; i++) {
 }
 
 const USER_LIMIT = 0x800000000000n;
+const VSYSCALL = 0xffffffffff600000n;
+// rip values at or above this mark the vsyscall page. No user address is this high.
+const VSYSCALL_RIP = 2 ** 52;
+// gettimeofday, time, getcpu
+const VSYSCALL_NR = { 0x000: 96, 0x400: 201, 0x800: 309 };
 
 export const REG_NAMES = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'];
 export const RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
@@ -75,30 +80,35 @@ export class CPU {
     this.onSyscall = null;
     /** Called for cpuid with (leaf, subleaf); returns [eax, ebx, ecx, edx] or null for the default. */
     this.onCpuid = null;
-    this.cache = new Map();
-    this.cachedPages = new Set();
-    mem.onCodeWrite = (page) => this.invalidatePage(page);
     this.tmp = new Uint8Array(16);
     this.tmp2 = new Uint8Array(16);
   }
 
-  invalidatePage(page) {
-    if (!this.cachedPages.has(page)) return;
-    for (const addr of this.cache.keys()) if (Math.floor(addr / PAGE_SIZE) === page) this.cache.delete(addr);
-    this.cachedPages.delete(page);
+  /** Drop every cached decoding (after the memory changed behind our back). */
+  flushCache() {
+    this.mem.flushCode();
   }
 
-  /** Drop every cached decoding (after munmap or mprotect). */
-  flushCache() {
-    this.cache.clear();
-    this.cachedPages.clear();
+  /** A copy of this CPU's state running on `mem`, for fork and clone. */
+  clone(mem) {
+    const c = new CPU(mem);
+    c.r = this.r.slice();
+    c.rip = this.rip;
+    c.flags = this.flags;
+    c.fsBase = this.fsBase;
+    c.gsBase = this.gsBase;
+    c.loadFxImage(this.fxImage());
+    c.onSyscall = this.onSyscall;
+    c.onCpuid = this.onCpuid;
+    return c;
   }
 
   // ---- fetch and decode ----
 
   fetch(rip) {
-    let insn = this.cache.get(rip);
+    let insn = this.mem.code.get(rip);
     if (insn) return insn;
+    if (rip >= VSYSCALL_RIP) return { map: -1, len: 0, vsyscall: rip - VSYSCALL_RIP };
     const buf = this.tmp;
     let n = 0;
     try {
@@ -112,8 +122,8 @@ export class CPU {
       throw new Fault('SIGILL', rip, `invalid instruction at 0x${rip.toString(16)}`);
     }
     insn.bytes = buf.slice(0, insn.len);
-    this.cache.set(rip, insn);
-    this.cachedPages.add(Math.floor(rip / PAGE_SIZE));
+    this.mem.code.set(rip, insn);
+    this.mem.codePages.add(Math.floor(rip / PAGE_SIZE));
     return insn;
   }
 
@@ -335,7 +345,23 @@ export class CPU {
   // ---- branches ----
 
   jump(target) {
-    this.rip = this.addr(target);
+    target &= M64;
+    if (target >> 12n === VSYSCALL >> 12n) this.rip = VSYSCALL_RIP + Number(target & 0xfffn);
+    else this.rip = this.addr(target);
+  }
+
+  /**
+   * The legacy vsyscall page: three fixed entry points that old binaries and
+   * some Java launchers call. Linux emulates them as a system call followed
+   * by a return, and so do we. The page cannot be mapped (it is far above any
+   * memory the browser can provide), so `jump` sends rip to a marker range.
+   */
+  vsyscall(off, rip) {
+    const nr = VSYSCALL_NR[off];
+    if (nr === undefined) throw new Fault('SIGSEGV', null, `bad vsyscall entry at 0xffffffffff60${off.toString(16).padStart(4, '0')}`);
+    this.r[RAX] = BigInt(nr);
+    this.onSyscall(this);
+    this.jump(this.pop());
   }
 
   relTarget(insn) {
@@ -407,6 +433,7 @@ export class CPU {
 
   exec(insn, rip) {
     if (insn.vex) throw new Unimplemented(insn, insn.bytes, rip);
+    if (insn.map === -1) return this.vsyscall(insn.vsyscall, rip);
     if (insn.map === MAP_1BYTE) return this.exec1(insn, rip);
     if (insn.map === MAP_0F) return this.exec0F(insn, rip);
     if (insn.map === MAP_0F38) return this.exec0F38(insn, rip);
@@ -805,24 +832,31 @@ export class CPU {
   }
 
   // 512-byte FXSAVE area: control and status words, MXCSR, x87 registers, xmm0-15.
-  fxsave(a) {
-    if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
+  fxImage() {
     const b = new Uint8Array(512);
     const dv = new DataView(b.buffer);
     this.x87.save(b);
     dv.setUint32(24, this.mxcsr, true);
     dv.setUint32(28, 0xffff, true); // MXCSR_MASK
     b.set(this.xmm, 160);
+    return b;
+  }
+
+  loadFxImage(b) {
+    this.x87.restore(b);
+    this.mxcsr = new DataView(b.buffer, b.byteOffset).getUint32(24, true) & 0xffff;
+    this.xmm.set(b.subarray(160, 416));
+  }
+
+  fxsave(a) {
+    if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
     this.mem.page(a, 2); this.mem.page(a + 511, 2);
-    this.mem.writeBytes(a, b);
+    this.mem.writeBytes(a, this.fxImage());
   }
 
   fxrstor(a) {
     if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxrstor');
-    const b = this.mem.readBytes(a, 512);
-    this.x87.restore(b);
-    this.mxcsr = new DataView(b.buffer).getUint32(24, true);
-    this.xmm.set(b.subarray(160, 416));
+    this.loadFxImage(this.mem.readBytes(a, 512));
   }
 
   /** cpuid(1).edx, which Linux passes to programs as AT_HWCAP. */

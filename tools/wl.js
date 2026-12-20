@@ -8,6 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { runProgram } from '../src/run.js';
+import { SIGNAL_NUMBERS } from '../src/linux/signals.js';
 import { HostFS } from './lib/hostfs.js';
 
 const args = process.argv.slice(2);
@@ -24,13 +25,13 @@ let stdin = new Uint8Array(0);
 if (!process.stdin.isTTY) { try { stdin = new Uint8Array(readFileSync(0)); } catch { /* no readable stdin */ } }
 const t0 = performance.now();
 const r = runProgram({
-  bytes: new Uint8Array(readFileSync(path)), path, argv: args, stdin, trace,
+  path, argv: args, stdin, trace,
   env: ['PATH=/usr/bin:/bin', 'HOME=/', 'LANG=C'], fs: new HostFS('/'), cwd: process.cwd(),
 });
 const ms = performance.now() - t0;
 process.stdout.write(r.stdout);
 process.stderr.write(r.stderr);
-if (trace) for (const s of r.syscalls) console.error(`${s.name}(${s.args.slice(0, 3).map((a) => '0x' + a.toString(16)).join(', ')}) = ${s.ret}`);
+if (trace) for (const s of r.syscalls) console.error(`[${s.pid}] ${s.name}(${s.args.slice(0, 3).map((a) => '0x' + a.toString(16)).join(', ')}) = ${s.ret}`);
 if (r.error) console.error(`[wl] ${r.signal}: ${r.error}`);
 if (stats || r.error) console.error(`[wl] ${r.instructions.toLocaleString()} instructions in ${ms.toFixed(0)} ms (${(r.instructions / ms / 1000).toFixed(2)} M/s)${Object.keys(r.unknownSyscalls).length ? ', unknown syscalls ' + JSON.stringify(r.unknownSyscalls) : ''}`);
-process.exit(r.status ?? 128 + 1);
+process.exit(r.status ?? 128 + (SIGNAL_NUMBERS[r.signal] ?? 1));

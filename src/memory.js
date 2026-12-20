@@ -46,10 +46,36 @@ export class Memory {
     this.lastPageNo = -1;
     this.lastData = null;
     this.lastProt = 0;
-    /** Called with a page number when a store hits an executable page. */
-    this.onCodeWrite = null;
+    /** Decoded instructions by address, shared by every thread of the address space. */
+    this.code = new Map();
+    this.codePages = new Set();
     /** Touched pages allowed before the process is killed as out of memory. */
     this.maxPages = (512 << 20) / PAGE_SIZE;
+    /** Number of processes and vfork children using this address space. */
+    this.users = 1;
+  }
+
+  /** A private copy for fork. File-backed pages not yet touched stay lazy. */
+  clone() {
+    const m = new this.constructor();
+    m.vmas = this.vmas.map((v) => ({ ...v }));
+    for (const [no, d] of this.data) m.data.set(no, d.slice());
+    m.maxPages = this.maxPages;
+    return m;
+  }
+
+  /** Called when a store hits an executable page: drop decodings from it. */
+  onCodeWrite(page) {
+    if (!this.codePages.has(page)) return;
+    for (const addr of this.code.keys()) if (Math.floor(addr / PAGE_SIZE) === page) this.code.delete(addr);
+    this.codePages.delete(page);
+  }
+
+  /** Drop every cached decoding, after a mapping change. */
+  flushCode() {
+    if (!this.code.size) return;
+    this.code.clear();
+    this.codePages.clear();
   }
 
   vmaAt(addr) {
@@ -136,6 +162,7 @@ export class Memory {
     this.dropData(addr, end);
     this.insert(file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot });
     this.lastPageNo = -1;
+    this.flushCode();
   }
 
   unmap(addr, len) {
@@ -143,6 +170,7 @@ export class Memory {
     this.carve(addr, end);
     this.dropData(addr, end);
     this.lastPageNo = -1;
+    this.flushCode();
   }
 
   /** Change protection; false if any part of the range is unmapped. */
@@ -153,6 +181,7 @@ export class Memory {
     this.carve(addr, end);
     for (const v of touched) this.insert({ ...slice(v, Math.max(v.start, addr), Math.min(v.end, end)), prot });
     this.lastPageNo = -1;
+    this.flushCode();
     return true;
   }
 
@@ -226,7 +255,7 @@ export class Memory {
     let i = 0;
     while (i < bytes.length) {
       const d = this.pageData(addr + i, 0);
-      if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor((addr + i) / PAGE_SIZE));
+      if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor((addr + i) / PAGE_SIZE));
       const off = (addr + i) & PAGE_MASK;
       const n = Math.min(PAGE_SIZE - off, bytes.length - i);
       d.set(bytes.subarray(i, i + n), off);
@@ -296,7 +325,7 @@ export class Memory {
 
   write8(addr, v) {
     const d = this.pageData(addr, PROT_WRITE);
-    if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+    if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
     d[addr & PAGE_MASK] = v;
   }
 
@@ -309,7 +338,7 @@ export class Memory {
     const off = addr & PAGE_MASK;
     if (off <= PAGE_SIZE - 4) {
       const d = this.pageData(addr, PROT_WRITE);
-      if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+      if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
       d[off] = v; d[off + 1] = v >>> 8; d[off + 2] = v >>> 16; d[off + 3] = v >>> 24;
       return;
     }
@@ -329,8 +358,9 @@ export class Memory {
   write(addr, size, v) {
     switch (size) {
       case 1: return this.write8(addr, Number(v & 0xffn));
-      case 2: this.page(addr + 1, PROT_WRITE); return this.write16(addr, Number(v & 0xffffn));
-      case 4: this.page(addr + 3, PROT_WRITE); return this.write32(addr, Number(v & 0xffffffffn));
+      // Check both ends first, so a fault leaves memory unchanged and reports the first byte.
+      case 2: this.page(addr, PROT_WRITE); this.page(addr + 1, PROT_WRITE); return this.write16(addr, Number(v & 0xffffn));
+      case 4: this.page(addr, PROT_WRITE); this.page(addr + 3, PROT_WRITE); return this.write32(addr, Number(v & 0xffffffffn));
       case 8: return this.write64(addr, v);
       default: throw new Error(`bad size ${size}`);
     }

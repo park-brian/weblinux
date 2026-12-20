@@ -4,7 +4,8 @@
 //   node tools/verify-run.js [options] [CASES.json ...]
 //
 // Sources of cases (any mix):
-//   CASES.json               [{ "name", "argv": [path, ...], "stdin"?, "cwd"? }, ...]
+//   CASES.json               [{ "name", "argv": [path, ...], "stdin"?, "cwd"?, "tmpdir"? }, ...]
+//                            (tmpdir: run in a fresh empty directory, for cases that write files)
 //                            (paths starting with ./ or ../ are relative to the file)
 //   --busybox PATH           every applet of a BusyBox binary, run with --help
 //   --dir DIR --args "A B"   every x86-64 ELF executable in DIR, run with the given arguments
@@ -22,7 +23,7 @@
 // unimplemented instruction and unknown system call. Fixing the top line is
 // always the best next step.
 
-import { readFileSync, writeFileSync, appendFileSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, readdirSync, statSync, openSync, readSync, closeSync, mkdtempSync, rmSync } from 'node:fs';
 import { spawnSync, fork } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { cpus } from 'node:os';
@@ -219,7 +220,23 @@ function worker() {
   process.on('message', (msg) => {
     const { c, maxInstructions } = msg;
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
-    const cwd = c.cwd ?? '/tmp';
+    // A case that writes files gets a fresh directory. The interpreter runs
+    // first: it never writes to the host, so the native run then starts from
+    // the same empty directory.
+    const cwd = c.tmpdir ? mkdtempSync('/tmp/verify-run-') : c.cwd ?? '/tmp';
+    if (process.env.VERIFY_RUN_LOG) appendFileSync(process.env.VERIFY_RUN_LOG, `start ${c.name} rss=${(process.memoryUsage().rss / 1e6).toFixed(0)}MB\n`);
+    const t0 = performance.now();
+    let emu;
+    try {
+      const r = runProgram({
+        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions,
+      });
+      emu = { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
+        unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, timedOut: r.timedOut };
+    } catch (e) {
+      emu = { status: null, signal: 'INTERNAL', stdout: '', stderr: '', error: String(e.stack || e), unimplemented: null, unknownSyscalls: {}, instructions: 0, timedOut: false };
+    }
+    emu.ms = performance.now() - t0;
     let native = null;
     if (msg.native) {
       const n = spawnSync(c.argv[0], c.argv.slice(1), {
@@ -228,19 +245,7 @@ function worker() {
       });
       native = { status: n.status, signal: n.signal, stdout: latin1(n.stdout), stderr: latin1(n.stderr) };
     }
-    if (process.env.VERIFY_RUN_LOG) appendFileSync(process.env.VERIFY_RUN_LOG, `start ${c.name} rss=${(process.memoryUsage().rss / 1e6).toFixed(0)}MB\n`);
-    const t0 = performance.now();
-    let emu;
-    try {
-      const r = runProgram({
-        bytes: fs.readFile(c.argv[0]), path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions,
-      });
-      emu = { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
-        unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, timedOut: r.timedOut };
-    } catch (e) {
-      emu = { status: null, signal: 'INTERNAL', stdout: '', stderr: '', error: String(e.stack || e), unimplemented: null, unknownSyscalls: {}, instructions: 0, timedOut: false };
-    }
-    emu.ms = performance.now() - t0;
+    if (c.tmpdir) rmSync(cwd, { recursive: true, force: true });
     process.send({ result: { name: c.name, argv: c.argv, xfail: c.xfail, native, emu }, rss: process.memoryUsage().rss });
   });
 }
