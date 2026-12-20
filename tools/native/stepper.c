@@ -1,6 +1,6 @@
 // Single-step a program natively under ptrace and stream its state.
 //
-//   stepper [-x] [-n MAX_STEPS] PROGRAM [ARGS...]
+//   stepper [-x] [-n MAX_STEPS] [-c CPUID_TABLE] PROGRAM [ARGS...]
 //
 // Used by tools/lockstep.js. Writes a binary stream to stdout, little-endian:
 //
@@ -13,7 +13,15 @@
 //
 // Address randomisation is turned off, and the vDSO is hidden from the
 // program (its auxv entry becomes AT_IGNORE), so neither side runs vDSO code.
-// Pages written by a system call are found with soft-dirty tracking.
+// Pages written by a system call are found with soft-dirty tracking, or by
+// comparing writable memory before and after where the kernel lacks it.
+//
+// With -c, cpuid faults in the program (arch_prctl ARCH_SET_CPUID, set right
+// after exec because exec clears it) and the stepper answers it from the
+// table: records of u32 leaf, subleaf, eax, ebx, ecx, edx. A leaf with no
+// record for the subleaf uses subleaf 0's record; an unknown leaf gives zeros.
+// The program then sees the interpreter's processor, so glibc chooses the
+// same code paths on both sides.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -33,6 +41,8 @@
 static FILE *out;
 static pid_t child;
 static int with_fp = 0;
+static uint32_t (*cpuid_table)[6];
+static size_t cpuid_count;
 
 static void die(const char *m) { perror(m); if (child > 0) kill(child, SIGKILL); exit(2); }
 
@@ -128,40 +138,88 @@ static void regs_record(void) {
   }
 }
 
-static void clear_soft_dirty(void) {
-  char path[64];
-  snprintf(path, sizeof path, "/proc/%d/clear_refs", child);
-  int fd = open(path, O_WRONLY);
-  if (fd < 0 || write(fd, "4", 1) != 1) die("clear_refs (soft-dirty tracking unavailable)");
-  close(fd);
+// Pages a system call writes are found with soft-dirty tracking where the
+// kernel has it, and otherwise by copying every writable page before the call
+// and comparing afterwards.
+static int soft_dirty = -1;
+static struct { uint64_t start, end; char *data; } saved[512];
+static int nsaved;
+
+static int have_soft_dirty(void) {
+  static char page[4096] __attribute__((aligned(4096)));
+  page[0] = 1;
+  int fd = open("/proc/self/clear_refs", O_WRONLY), pm = open("/proc/self/pagemap", O_RDONLY);
+  uint64_t ent = 0;
+  if (fd >= 0 && pm >= 0 && write(fd, "4", 1) == 1) {
+    page[1] = 2;
+    if (pread(pm, &ent, 8, ((uintptr_t)page / 4096) * 8) != 8) ent = 0;
+  }
+  if (fd >= 0) close(fd);
+  if (pm >= 0) close(pm);
+  return (ent >> 55) & 1;
+}
+
+static void before_syscall(void) {
+  if (soft_dirty) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/clear_refs", child);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0 || write(fd, "4", 1) != 1) die("clear_refs");
+    close(fd);
+    return;
+  }
+  for (int i = 0; i < nsaved; i++) free(saved[i].data);
+  region r[512];
+  int n = read_maps(r, 512);
+  nsaved = 0;
+  for (int i = 0; i < n; i++) {
+    if (!(r[i].prot & 2)) continue;
+    size_t len = r[i].end - r[i].start;
+    saved[nsaved].start = r[i].start; saved[nsaved].end = r[i].end;
+    saved[nsaved].data = malloc(len);
+    read_mem(r[i].start, saved[nsaved].data, len);
+    nsaved++;
+  }
 }
 
 static void dirty_pages(void) {
   region r[512];
   int n = read_maps(r, 512);
-  char path[64];
-  snprintf(path, sizeof path, "/proc/%d/pagemap", child);
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) die("pagemap");
+  int fd = -1;
+  if (soft_dirty) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/pagemap", child);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) die("pagemap");
+  }
   // Count first, then write.
   uint32_t count = 0;
+  char page[4096];
   for (int pass = 0; pass < 2; pass++) {
     if (pass == 1) { put("D", 1); put_u32(count); }
     for (int i = 0; i < n; i++) {
       if (!(r[i].prot & 2)) continue;
+      const char *old = NULL;
+      if (!soft_dirty) {
+        for (int j = 0; j < nsaved; j++) if (saved[j].start <= r[i].start && saved[j].end >= r[i].end) old = saved[j].data + (r[i].start - saved[j].start);
+        if (!old) continue; // new mappings arrive whole in the 'M' record
+      }
       for (uint64_t a = r[i].start; a < r[i].end; a += 4096) {
-        uint64_t ent;
-        if (pread(fd, &ent, 8, (a / 4096) * 8) != 8) continue;
-        if (!(ent & (1ULL << 55))) continue;
+        if (soft_dirty) {
+          uint64_t ent;
+          if (pread(fd, &ent, 8, (a / 4096) * 8) != 8 || !(ent & (1ULL << 55))) continue;
+          read_mem(a, page, 4096);
+        } else {
+          read_mem(a, page, 4096);
+          if (!memcmp(page, old + (a - r[i].start), 4096)) continue;
+        }
         if (pass == 0) { count++; continue; }
-        char page[4096];
-        read_mem(a, page, 4096);
         put_u64(a);
         put(page, 4096);
       }
     }
   }
-  close(fd);
+  if (fd >= 0) close(fd);
 }
 
 // Replace AT_SYSINFO_EHDR (33) in the initial auxv with AT_IGNORE (1).
@@ -181,15 +239,75 @@ static void hide_vdso(void) {
   }
 }
 
+
+static void load_cpuid_table(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) die("cpuid table");
+  static uint32_t table[4096][6];
+  cpuid_count = fread(table, 24, 4096, f);
+  fclose(f);
+  cpuid_table = table;
+}
+
+static const uint32_t *cpuid_lookup(uint32_t leaf, uint32_t sub) {
+  static const uint32_t zero[6];
+  const uint32_t *first = zero;
+  for (size_t i = 0; i < cpuid_count; i++) {
+    if (cpuid_table[i][0] != leaf) continue;
+    if (cpuid_table[i][1] == sub) return cpuid_table[i];
+    if (cpuid_table[i][1] == 0) first = cpuid_table[i];
+  }
+  return first;
+}
+
+// Run arch_prctl(ARCH_SET_CPUID, 0) in the stopped child by writing a syscall
+// instruction over the one at rip, stepping it, and putting everything back.
+static void fault_cpuid(void) {
+  struct user_regs_struct saved, regs;
+  ptrace(PTRACE_GETREGS, child, 0, &saved);
+  errno = 0;
+  long word = ptrace(PTRACE_PEEKTEXT, child, saved.rip, 0);
+  if (errno) die("peek");
+  ptrace(PTRACE_POKETEXT, child, saved.rip, (void *)((word & ~0xffffL) | 0x050f));
+  regs = saved;
+  regs.rax = 158; regs.rdi = 0x1012; regs.rsi = 0;
+  ptrace(PTRACE_SETREGS, child, 0, &regs);
+  int status;
+  if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0 || waitpid(child, &status, 0) < 0) die("inject");
+  ptrace(PTRACE_GETREGS, child, 0, &regs);
+  ptrace(PTRACE_POKETEXT, child, saved.rip, (void *)word);
+  ptrace(PTRACE_SETREGS, child, 0, &saved);
+  if ((long)regs.rax < 0) {
+    fprintf(stderr, "stepper: this processor or kernel has no CPUID faulting (arch_prctl: %s)\n", strerror(-(long)regs.rax));
+    kill(child, SIGKILL);
+    exit(3);
+  }
+}
+
+// The child stopped with SIGSEGV: if it was a faulting cpuid, answer it.
+static int emulate_cpuid(void) {
+  struct user_regs_struct regs;
+  ptrace(PTRACE_GETREGS, child, 0, &regs);
+  errno = 0;
+  long word = ptrace(PTRACE_PEEKTEXT, child, regs.rip, 0);
+  if (errno || (word & 0xffff) != 0xa20f) return 0;
+  const uint32_t *e = cpuid_lookup((uint32_t)regs.rax, (uint32_t)regs.rcx);
+  regs.rax = e[2]; regs.rbx = e[3]; regs.rcx = e[4]; regs.rdx = e[5];
+  regs.rip += 2;
+  ptrace(PTRACE_SETREGS, child, 0, &regs);
+  return 1;
+}
+
 int main(int argc, char **argv) {
   long max_steps = 50 * 1000 * 1000;
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; i++) {
     if (!strcmp(argv[i], "-x")) with_fp = 1;
     else if (!strcmp(argv[i], "-n") && i + 1 < argc) max_steps = atol(argv[++i]);
+    else if (!strcmp(argv[i], "-c") && i + 1 < argc) load_cpuid_table(argv[++i]);
     else break;
   }
-  if (i >= argc) { fprintf(stderr, "usage: stepper [-x] [-n MAX_STEPS] PROGRAM [ARGS...]\n"); return 2; }
+  if (i >= argc) { fprintf(stderr, "usage: stepper [-x] [-n MAX_STEPS] [-c CPUID_TABLE] PROGRAM [ARGS...]\n"); return 2; }
   out = stdout;
   static char obuf[1 << 20];
   setvbuf(out, obuf, _IOFBF, sizeof obuf);
@@ -209,6 +327,8 @@ int main(int argc, char **argv) {
   if (waitpid(child, &status, 0) < 0 || !WIFSTOPPED(status)) die("exec stop");
   ptrace(PTRACE_SETOPTIONS, child, 0, PTRACE_O_EXITKILL);
 
+  soft_dirty = have_soft_dirty();
+  if (cpuid_table) fault_cpuid();
   hide_vdso();
   snapshot();
   regs_record();
@@ -220,11 +340,12 @@ int main(int argc, char **argv) {
     errno = 0;
     long word = ptrace(PTRACE_PEEKTEXT, child, regs.rip, 0);
     int is_syscall = errno == 0 && (word & 0xffff) == 0x050f;
-    if (is_syscall) clear_soft_dirty();
+    if (is_syscall) before_syscall();
 
     if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0) die("singlestep");
     if (waitpid(child, &status, 0) < 0) die("wait");
     if (WIFEXITED(status) || WIFSIGNALED(status)) break;
+    if (WSTOPSIG(status) == SIGSEGV && cpuid_table && emulate_cpuid()) { regs_record(); continue; }
     if (WSTOPSIG(status) != SIGTRAP) {
       // The program received a signal (for example SIGSEGV): report and stop.
       break;

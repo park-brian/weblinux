@@ -22,5 +22,10 @@ jobs:
       - name: Lockstep against the processor
         run: |
           for p in hello arith strings float longdouble; do node tools/lockstep.js -x build/programs/$p 1 2 3; done
+      - name: Lockstep of glibc programs with the interpreter's cpuid (where the runner has CPUID faulting)
+        run: |
+          if ! build/stepper -c /dev/null /bin/true > /dev/null; then echo "no CPUID faulting on this runner: skipped"; exit 0; fi
+          for p in hello arith strings float longdouble; do node tools/lockstep.js -x -c build/glibc/$p 1 2 3; done
+          node tools/lockstep.js -x -c /usr/bin/ls -la /etc
       - name: Decoder against objdump (sample of system binaries)
         run: node tools/verify-decode.js /usr/bin/busybox /usr/bin/ls /usr/bin/git /usr/lib/x86_64-linux-gnu/libc.so.6
