@@ -1,8 +1,8 @@
 # Getting started: plain JavaScript and bulk verification
 
 Last revised 2026-12-20. This note records how the engine is being started and
-what was measured. It amends the [implementation spec](https://github.com/park-brian/weblinux/blob/claude/implementation-spec/docs/spec/implementation-spec.md)
- where they differ.
+what was measured. The [implementation spec](../spec/implementation-spec.md) has since
+been revised to match these decisions, and the remaining work is in [plan.md](plan.md).
 
 ## Decisions
 
