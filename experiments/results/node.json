@@ -1,0 +1,95 @@
+{
+ "engine": "node v22.23.5",
+ "results": {
+  "exp1-tailcalls.js": {
+   "directNs": 0.53,
+   "indirectSameNs": 4.74,
+   "indirectCrossInstanceNs": 4.73,
+   "compile": {
+    "functions": 2001,
+    "kb": 300.9,
+    "asyncMs": 4.49,
+    "syncMs": 0.29,
+    "usPerFunction": 0.14
+   }
+  },
+  "exp2-instances.js": {
+   "compileMs": 0.71,
+   "instances": 1000,
+   "instancesError": null,
+   "instantiateAndInitUs": 86.1,
+   "instancesPerSpaceUs": {
+    "100": 840.9,
+    "300": 3070.6,
+    "1000": 13817
+   },
+   "maxTableEntries": 8388608
+  },
+  "exp3-stack.js": {
+   "maxDepthSmallFrame": 17942,
+   "maxDepth16Locals": 5460,
+   "callReturnNs": 2.59,
+   "callReturnCheckedNs": 2.26
+  },
+  "exp4-bigloop.js": {
+   "switch": {
+    "kb": 427,
+    "compileAndInstantiateMs": 1.09,
+    "firstCallNsPerOp": 173.2,
+    "steadyNsPerOp": 129.1,
+    "msUntilSettled": 11.4,
+    "totalMs": 519.4
+   },
+   "threaded": {
+    "kb": 430,
+    "compileAndInstantiateMs": 0.79,
+    "firstCallNsPerOp": 178.9,
+    "steadyNsPerOp": 129.3,
+    "msUntilSettled": 11.7,
+    "totalMs": 519.7
+   }
+  },
+  "exp5-traps.js": {
+   "outOfBounds": "RuntimeError: memory access out of bounds",
+   "stackOverflow": "RangeError: Maximum call stack size exceeded",
+   "helperThrow": "GuestFault: helper fault",
+   "reentryAfterTraps": true,
+   "trapIsRuntimeError": true,
+   "overflowIsRangeError": true,
+   "helperErrorPassesThrough": true,
+   "trapRoundTripUs": 4.58,
+   "helperThrowRoundTripUs": 3.76
+  },
+  "exp6-imports.js": {
+   "wasmToWasmNs": 0.94,
+   "wasmToJsNs": 3.66,
+   "wasmToJsI64Ns": 33.95,
+   "sumNsPerWord": {
+    "wasm": 0.75,
+    "jsBigUint64Array": 9.47,
+    "jsUint32PairsAsNumbers": 2.05,
+    "jsDataViewBigInt": 24.9
+   }
+  },
+  "exp7-memories.js": {
+   "created": 2000,
+   "createMs": 0.0843,
+   "limitError": null,
+   "growMs": 0.013,
+   "touchMsPerMB": 0.326,
+   "zeroMsPerMB": 0.117,
+   "createdAfterRelease": 2000,
+   "explicitGc": true,
+   "created256MB": 2000
+  },
+  "exp8-callseq.js": {
+   "mem0Ns": 2.13,
+   "mem1Ns": 2.29,
+   "globalsNs": 2.07,
+   "paramsNs": 1.82
+  },
+  "exp9-jspi.js": {
+   "available": false
+  }
+ }
+}

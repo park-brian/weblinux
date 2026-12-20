@@ -1,0 +1,109 @@
+{
+ "engine": "158.0.8127.88",
+ "results": {
+  "browser": "158.0.8127.88",
+  "exp1-tailcalls.js": {
+   "directNs": 0.31,
+   "indirectSameNs": 0.83,
+   "indirectCrossInstanceNs": 4.99,
+   "compile": {
+    "functions": 2001,
+    "kb": 300.9,
+    "asyncMs": 1.2,
+    "syncMs": 1,
+    "usPerFunction": 0.5
+   }
+  },
+  "exp2-instances.js": {
+   "compileMs": 0.3,
+   "instances": 124,
+   "instancesError": "RangeError: WebAssembly.Memory(): could not allocate memory",
+   "instantiateAndInitUs": 303.2,
+   "instancesPerSpaceUs": {
+    "100": 53,
+    "300": 53,
+    "1000": 68.2
+   },
+   "maxTableEntries": 8388608
+  },
+  "exp3-stack.js": {
+   "maxDepthSmallFrame": 17840,
+   "maxDepth16Locals": 5428,
+   "callReturnNs": 0.63,
+   "callReturnCheckedNs": 1.02
+  },
+  "exp4-bigloop.js": {
+   "switch": {
+    "kb": 427,
+    "compileAndInstantiateMs": 1.3,
+    "firstCallNsPerOp": 184.6,
+    "steadyNsPerOp": 128.2,
+    "msUntilSettled": 12.1,
+    "totalMs": 543.6
+   },
+   "threaded": {
+    "kb": 430,
+    "compileAndInstantiateMs": 1.2,
+    "firstCallNsPerOp": 196.8,
+    "steadyNsPerOp": 128.2,
+    "msUntilSettled": 12.9,
+    "totalMs": 523.2
+   }
+  },
+  "exp5-traps.js": {
+   "outOfBounds": "RuntimeError: memory access out of bounds",
+   "stackOverflow": "RangeError: Maximum call stack size exceeded",
+   "helperThrow": "GuestFault: helper fault",
+   "reentryAfterTraps": true,
+   "trapIsRuntimeError": true,
+   "overflowIsRangeError": true,
+   "helperErrorPassesThrough": true,
+   "trapRoundTripUs": 3.26,
+   "helperThrowRoundTripUs": 2
+  },
+  "exp6-imports.js": {
+   "wasmToWasmNs": 0.28,
+   "wasmToJsNs": 4.65,
+   "wasmToJsI64Ns": 10.2,
+   "sumNsPerWord": {
+    "wasm": 0.78,
+    "jsBigUint64Array": 3.43,
+    "jsUint32PairsAsNumbers": 1.75,
+    "jsDataViewBigInt": 3.41
+   }
+  },
+  "exp7-memories.js": {
+   "created": 125,
+   "createMs": 0.0864,
+   "limitError": "RangeError: WebAssembly.Memory(): could not allocate memory",
+   "growMs": 0,
+   "touchMsPerMB": 0.331,
+   "zeroMsPerMB": 0.112,
+   "createdAfterRelease": 124,
+   "explicitGc": true,
+   "created256MB": 124
+  },
+  "exp8-callseq.js": {
+   "mem0Ns": 0.76,
+   "mem1Ns": 1.41,
+   "globalsNs": 0.81,
+   "paramsNs": 0.33
+  },
+  "exp9-jspi.js": {
+   "available": true,
+   "awaitOnlyUs": 0.25,
+   "depth1": {
+    "suspendResumeUs": 0.75,
+    "syncCallUs": 0.3
+   },
+   "depth100": {
+    "suspendResumeUs": 0.85,
+    "syncCallUs": 0.1
+   },
+   "depth1000": {
+    "suspendResumeUs": 1.6,
+    "syncCallUs": 0.65
+   }
+  }
+ }
+}

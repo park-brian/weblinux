@@ -6,8 +6,9 @@ dependencies, the same code in Node and the browser.
 
 Status: decoder, reference interpreter, minimal Linux kernel and the
 verification tools. No translator yet. See
-[docs/plan/getting-started.md](docs/plan/getting-started.md) for the plan and
-the measured results, and [docs/research/webvm.md](docs/research/webvm.md) for
+[docs/spec/implementation-spec.md](docs/spec/implementation-spec.md) for the design,
+[docs/plan/plan.md](docs/plan/plan.md) for the steps and their status,
+[docs/plan/getting-started.md](docs/plan/getting-started.md) for the measured results, and [docs/research/webvm.md](docs/research/webvm.md) for
 prior art.
 
 ## Layout

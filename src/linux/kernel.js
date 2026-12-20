@@ -1,24 +1,51 @@
-// A minimal Linux system call layer for one process.
+// The Linux system call layer: processes, threads, files, pipes and signals.
 //
-// Enough for statically and dynamically linked command-line programs that read
-// files, write to stdout and stderr and exit. Files come from a host-provided
-// filesystem object (see memfs.js for the interface), which is read-only for
-// now. There is no fork, no signals delivery and no threads yet: those arrive
-// with the multi-process kernel. Unknown system calls return ENOSYS and are
-// counted, which tells the bulk run tool which call to implement next.
+// One Kernel holds every process. Each process has an address space, a
+// descriptor table, a working directory and signal actions; each task (a
+// thread) has a CPU and a signal mask. The scheduler runs one task at a time
+// for a slice of instructions.
+//
+// A system call that must wait throws BLOCK. The kernel then moves rip back
+// over the `syscall` instruction, leaving rax holding the call number, and
+// the task sleeps until something changes (`changed()`) or its deadline
+// passes. Running the task again repeats the call from its arguments, so
+// every blocking call is written to be restartable, which is also what
+// signal restart needs. State a call must keep across retries, such as a
+// sleep's deadline, lives in `task.call` and is cleared when the call returns.
+//
+// Unknown system calls return ENOSYS and are counted by name, which tells the
+// bulk run tool what to implement next.
 
-import { PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
+import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
+import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
-import { RAX, RDI, RSI, RDX } from '../x86/cpu.js';
+import {
+  BLOCK, Errno, errno, OpenFile, RegularFile, Directory, Device, DEVICES, Source, Sink, Pipe, PipeEnd,
+  S_IFMT, S_IFDIR, S_IFREG, S_IFCHR, S_IFLNK, O_ACCMODE, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL,
+} from './files.js';
+import * as S from './signals.js';
+import { loadProgram } from './loader.js';
+import { Vfs, normalize } from './vfs.js';
+import { Tty, TtyFile } from './tty.js';
+
+export { Errno } from './files.js';
+export const { SIGNAL_NAMES } = S;
 
 const R10 = 10, R8 = 8, R9 = 9;
 const M64 = 0xffffffffffffffffn;
-const AT_FDCWD = -100;
-const O_ACCMODE = 3, O_CREAT = 0o100, O_TRUNC = 0o1000, O_APPEND = 0o2000, O_DIRECTORY = 0o200000, O_CLOEXEC = 0o2000000;
-const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFREG = 0o100000, S_IFCHR = 0o020000, S_IFLNK = 0o120000, S_IFIFO = 0o010000;
-const MAP_SHARED = 1, MAP_PRIVATE = 2, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_FIXED_NOREPLACE = 0x100000;
+const AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH = 0x1000;
+const O_CREAT = 0o100, O_EXCL = 0o200, O_TRUNC = 0o1000, O_APPEND = 0o2000, O_DIRECTORY = 0o200000, O_CLOEXEC = 0o2000000;
+const MAP_SHARED = 1, MAP_FIXED = 0x10, MAP_ANONYMOUS = 0x20, MAP_FIXED_NOREPLACE = 0x100000;
+const CLONE_VM = 0x100, CLONE_FS = 0x200, CLONE_FILES = 0x400, CLONE_SIGHAND = 0x800, CLONE_VFORK = 0x4000,
+  CLONE_PARENT = 0x8000, CLONE_THREAD = 0x10000, CLONE_SETTLS = 0x80000, CLONE_PARENT_SETTID = 0x100000,
+  CLONE_CHILD_CLEARTID = 0x200000, CLONE_CHILD_SETTID = 0x1000000;
+const WNOHANG = 1, WUNTRACED = 2, WEXITED = 4, WCONTINUED = 8, WNOWAIT = 0x1000000;
 const MMAP_BASE = 0x7f0000000000;
+const SYSCALL_INSN = 2;
+const NORETURN = Symbol('noreturn');
+const INIT_PID = 1;
 
+/** Thrown out of the run loop when the whole system must stop. */
 export class Exit {
   constructor(status) { this.status = status; }
 }
@@ -26,56 +53,568 @@ export class Exit {
 export const SYSCALL_NAMES = {
   0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat', 6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap',
   10: 'mprotect', 11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask', 15: 'rt_sigreturn', 16: 'ioctl',
-  17: 'pread64', 18: 'pwrite64', 19: 'readv', 20: 'writev', 21: 'access', 22: 'pipe', 24: 'sched_yield', 28: 'madvise',
-  32: 'dup', 33: 'dup2', 39: 'getpid', 56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 60: 'exit', 61: 'wait4', 62: 'kill', 63: 'uname', 157: 'prctl',
-  72: 'fcntl', 79: 'getcwd', 80: 'chdir', 89: 'readlink', 95: 'umask', 96: 'gettimeofday', 97: 'getrlimit', 99: 'sysinfo',
-  102: 'getuid', 104: 'getgid', 107: 'geteuid', 108: 'getegid', 109: 'setpgid', 110: 'getppid', 111: 'getpgrp', 112: 'setsid',
-  115: 'getgroups', 131: 'sigaltstack', 137: 'statfs', 138: 'fstatfs', 158: 'arch_prctl', 186: 'gettid', 200: 'tkill', 201: 'time', 202: 'futex',
-  204: 'sched_getaffinity', 217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group',
-  234: 'tgkill', 257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 273: 'set_robust_list',
-  293: 'pipe2', 302: 'prlimit64', 318: 'getrandom', 332: 'statx', 334: 'rseq', 435: 'clone3', 439: 'faccessat2',
+  17: 'pread64', 18: 'pwrite64', 19: 'readv', 20: 'writev', 21: 'access', 22: 'pipe', 23: 'select', 24: 'sched_yield',
+  25: 'mremap', 26: 'msync', 27: 'mincore', 28: 'madvise', 32: 'dup', 33: 'dup2', 34: 'pause', 35: 'nanosleep',
+  36: 'getitimer', 37: 'alarm', 38: 'setitimer', 39: 'getpid', 40: 'sendfile', 41: 'socket', 42: 'connect', 56: 'clone',
+  57: 'fork', 58: 'vfork', 59: 'execve', 60: 'exit', 61: 'wait4', 62: 'kill', 63: 'uname', 72: 'fcntl', 73: 'flock',
+  74: 'fsync', 75: 'fdatasync', 77: 'ftruncate', 78: 'getdents', 79: 'getcwd', 80: 'chdir', 81: 'fchdir', 82: 'rename',
+  83: 'mkdir', 84: 'rmdir', 86: 'link', 87: 'unlink', 88: 'symlink', 89: 'readlink', 90: 'chmod', 91: 'fchmod',
+  92: 'chown', 93: 'fchown', 94: 'lchown', 95: 'umask', 96: 'gettimeofday', 97: 'getrlimit', 98: 'getrusage',
+  99: 'sysinfo', 100: 'times', 102: 'getuid', 104: 'getgid', 105: 'setuid', 106: 'setgid', 107: 'geteuid', 108: 'getegid',
+  109: 'setpgid', 110: 'getppid', 111: 'getpgrp', 112: 'setsid', 113: 'setreuid', 114: 'setregid', 115: 'getgroups',
+  116: 'setgroups', 117: 'setresuid', 118: 'getresuid', 119: 'setresgid', 120: 'getresgid', 121: 'getpgid', 124: 'getsid',
+  125: 'capget', 127: 'rt_sigpending', 128: 'rt_sigtimedwait', 129: 'rt_sigqueueinfo', 130: 'rt_sigsuspend',
+  131: 'sigaltstack', 137: 'statfs', 138: 'fstatfs', 140: 'getpriority', 141: 'setpriority', 143: 'sched_getparam',
+  144: 'sched_setscheduler', 145: 'sched_getscheduler', 146: 'sched_get_priority_max', 147: 'sched_get_priority_min',
+  157: 'prctl', 158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 200: 'tkill', 201: 'time', 202: 'futex',
+  203: 'sched_setaffinity', 204: 'sched_getaffinity', 217: 'getdents64', 218: 'set_tid_address', 221: 'fadvise64',
+  228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 234: 'tgkill', 247: 'waitid',
+  257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
+  273: 'set_robust_list', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
+  334: 'rseq', 435: 'clone3', 439: 'faccessat2',
 };
+
+export class Process {
+  constructor(pid, parent) {
+    this.pid = pid;
+    this.parent = parent;
+    this.pgid = parent ? parent.pgid : pid;
+    this.sid = parent ? parent.sid : pid;
+    this.children = new Set();
+    this.tasks = new Set();
+    this.mem = null;
+    /** fd -> { d: OpenFile, cloexec } */
+    this.fds = new Map();
+    this.cwd = '/';
+    this.umask = 0o022;
+    /** Shared by CLONE_SIGHAND: signal -> { handler, flags, restorer, mask } (BigInt fields). */
+    this.actions = new Map();
+    this.pending = 0n;
+    this.exePath = '/';
+    this.comm = 'weblinux';
+    this.brkStart = 0;
+    this.brk = 0;
+    this.mmapNext = MMAP_BASE;
+    this.state = 'live'; // live, zombie, reaped
+    this.wstatus = 0;
+    this.fault = null;
+    this.alarm = null;
+    this.tty = parent ? parent.tty : null; // controlling terminal
+    this.stopped = 0;   // the signal that stopped it, while stopped
+    this.waitStop = 0;  // a stop not yet reported to wait
+    this.waitCont = false;
+  }
+}
+
+export class Task {
+  constructor(tid, proc, cpu) {
+    this.tid = tid;
+    this.proc = proc;
+    this.cpu = cpu;
+    this.sigmask = 0n;
+    this.pending = 0n;
+    this.blocked = null; // { events, deadline }
+    this.call = null;    // state of a blocking call kept across retries
+    this.vforkChild = null;
+    this.clearTid = 0;
+    this.altstack = null;
+    this.dead = false;
+    this.futexWoken = false;
+    this.insns = 0;
+  }
+}
 
 export class Kernel {
   /**
    * @param {object} opts
-   * @param {import('../memory.js').Memory} opts.mem
-   * @param {object} opts.fs filesystem, see memfs.js
+   * @param {object} opts.fs a Vfs, or a read-only filesystem (see memfs.js) to show under a writable one
    * @param {Uint8Array} [opts.stdin]
-   * @param {(fd: number, bytes: Uint8Array) => void} opts.output called for writes to fd 1 and 2
+   * @param {(fd: number, bytes: Uint8Array) => void} opts.output called for writes to the host's fd 1 and 2
    * @param {string} [opts.cwd]
    * @param {boolean} [opts.trace] record every system call
    * @param {() => number} [opts.now] wall clock in ms
+   * @param {number} [opts.seed] for getrandom and AT_RANDOM
+   * @param {() => Memory} [opts.createMemory]
    */
-  constructor({ mem, fs, stdin = new Uint8Array(0), output, cwd = '/', trace = false, now = () => Date.now(), seed = 1 }) {
-    this.mem = mem;
-    this.fs = fs;
-    this.output = output;
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory() }) {
+    this.wallClock = now;
+    this.skew = 0;
+    // Every change to files stays in memory, over whatever filesystem the host gave.
+    this.fs = fs instanceof Vfs ? fs : new Vfs(fs, { now: () => this.now() });
     this.cwd = cwd;
-    this.now = now;
     this.rng = seed >>> 0 || 1;
-    // Descriptor table: fd -> { d: open file description, cloexec }. Duplicated
-    // descriptors share the description, and so its offset, as on Linux.
-    this.fds = new Map([
-      [0, { d: { kind: 'pipe-in', data: stdin, pos: 0, flags: 0 }, cloexec: false }],
-      [1, { d: { kind: 'pipe-out', fd: 1, flags: 1 }, cloexec: false }],
-      [2, { d: { kind: 'pipe-out', fd: 2, flags: 1 }, cloexec: false }],
-    ]);
-    this.brkStart = 0;
-    this.brk = 0;
-    this.mmapNext = MMAP_BASE;
-    this.pid = 1000;
-    this.sigactions = new Map();
-    this.sigmask = 0n;
-    this.exePath = '/';
+    this.createMemory = createMemory;
+    this.console = [new Source(stdin), new Sink(1, output), new Sink(2, output)];
+    this.procs = new Map();
+    this.tasks = [];
+    this.nextPid = 1000;
+    this.nextIno = 1 << 20;
+    this.events = 0;
+    this.task = null;
+    this.resched = false;
+    this.insns = 0;
     this.trace = trace ? [] : null;
     this.unknown = new Map(); // syscall number -> count
-    this.cpu = null;
+    this.futexWaiters = new Map();
+    this.boot = this.now();
   }
 
-  attach(cpu) {
-    this.cpu = cpu;
+  get proc() { return this.task.proc; }
+  get mem() { return this.task.proc.mem; }
+  get cpu() { return this.task.cpu; }
+  get fds() { return this.task.proc.fds; }
+
+  now() { return this.wallClock() + this.skew; }
+
+  /** Something a blocked task may be waiting for has happened. */
+  changed() { this.events++; }
+
+  // ---- processes ----
+
+  /**
+   * Create a process with the host console as fds 0 to 2 and no program.
+   * Used by spawn, and by tests that call system calls directly.
+   */
+  createProcess({ mem = this.createMemory(), parent = null, cwd = this.cwd, tty = null } = {}) {
+    const pid = this.allocPid();
+    const proc = new Process(pid, parent);
+    proc.mem = mem;
+    proc.cwd = cwd;
+    if (tty) {
+      // A new session with the terminal as its controlling terminal and fds 0 to 2.
+      const f = new TtyFile(tty, 2);
+      for (let fd = 0; fd < 3; fd++) this.installFd(proc, fd, f, false);
+      proc.tty = tty;
+      tty.sid = tty.fg = pid;
+    } else for (let fd = 0; fd < 3; fd++) this.installFd(proc, fd, this.console[fd], false);
+    const task = new Task(pid, proc, this.newCpu(mem));
+    proc.tasks.add(task);
+    this.procs.set(pid, proc);
+    this.tasks.push(task);
+    this.task = task;
+    return proc;
+  }
+
+  /** A terminal whose output goes to the host. Feed it keystrokes with `input`. */
+  createTty(output) {
+    this.ttys ??= [];
+    const tty = new Tty(this, output, this.ttys.length);
+    this.ttys.push(tty);
+    return tty;
+  }
+
+  allocPid() {
+    while (this.procs.has(this.nextPid)) this.nextPid++;
+    return this.nextPid++;
+  }
+
+  newCpu(mem) {
+    const cpu = new CPU(mem);
     cpu.onSyscall = (c) => this.syscall(c);
+    return cpu;
+  }
+
+  /** Start a program as a new top-level process. Throws Errno if it cannot be executed. */
+  spawn({ path, argv = [path], env = [], cwd = this.cwd, tty = null }) {
+    const proc = this.createProcess({ cwd, tty });
+    try {
+      this.exec(this.task, path, argv, env);
+    } catch (e) {
+      this.reap(proc);
+      this.tasks = this.tasks.filter((t) => t.proc !== proc);
+      throw e;
+    }
+    return proc;
+  }
+
+  /** Replace the task's process image. Throws Errno, leaving the old image intact, if the file cannot run. */
+  exec(task, path, argv, env, depth = 0) {
+    const proc = task.proc;
+    const abs = this.resolve(path);
+    const st = this.fs.stat(abs, true);
+    if (!st) throw errno(E.ENOENT);
+    if ((st.mode & S_IFMT) === S_IFDIR) throw errno(E.EACCES);
+    if (!(st.mode & 0o111)) throw errno(E.EACCES);
+    const bytes = this.fs.readFile(abs);
+    if (bytes[0] === 0x23 && bytes[1] === 0x21) { // #!
+      if (depth > 4) throw errno(E.ELOOP);
+      let end = bytes.indexOf(10);
+      if (end < 0) end = Math.min(bytes.length, 256);
+      const line = utf8(bytes.subarray(2, end)).trim();
+      const sp = line.search(/[ \t]/);
+      const interp = sp < 0 ? line : line.slice(0, sp);
+      const arg = sp < 0 ? '' : line.slice(sp).trim();
+      if (!interp) throw errno(E.ENOEXEC);
+      return this.exec(task, interp, [interp, ...(arg ? [arg] : []), path, ...argv.slice(1)], env, depth + 1);
+    }
+    if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw errno(E.ENOEXEC);
+
+    const mem = this.createMemory();
+    const cpu = this.newCpu(mem);
+    const image = {};
+    try {
+      loadProgram({ mem, cpu, kernel: this, proc: image, bytes, path, argv, env });
+    } catch (e) {
+      // A malformed file (a fault or a parse error while loading) is not
+      // executable; a bug in this code is not hidden behind ENOEXEC.
+      if (e instanceof Errno) throw e;
+      if (e instanceof Fault || e instanceof RangeError || e.errno !== undefined || e.message === 'not an ELF64 x86-64 file') throw errno(e.errno ?? E.ENOEXEC);
+      throw e;
+    }
+    // Point of no return: other threads end, the old memory goes.
+    for (const t of proc.tasks) if (t !== task) this.endTask(t);
+    this.dropMemory(proc.mem);
+    proc.mem = mem;
+    task.cpu = cpu;
+    proc.brkStart = proc.brk = image.brk;
+    proc.mmapNext = MMAP_BASE;
+    proc.exePath = this.realpath(abs);
+    proc.comm = abs.slice(abs.lastIndexOf('/') + 1).slice(0, 15);
+    for (const [fd, slot] of proc.fds) if (slot.cloexec) this.closeFd(proc, fd);
+    // Caught signals revert to their default; ignored ones stay ignored.
+    const actions = new Map();
+    for (const [sig, a] of proc.actions) if (a.handler === S.SIG_IGN) actions.set(sig, { ...a, flags: 0 });
+    proc.actions = actions;
+    task.altstack = null;
+    task.clearTid = 0;
+    this.finishVfork(task);
+    this.changed();
+  }
+
+  dropMemory(mem) {
+    if (mem && --mem.users === 0) { mem.vmas = []; mem.data.clear(); mem.flushCode(); }
+  }
+
+  finishVfork(task) {
+    if (task.vforkParent) { task.vforkParent.vforkChild = null; task.vforkParent = null; this.changed(); }
+  }
+
+  clone(flags, stack, ptid, ctid, tls) {
+    const parent = this.task, pp = parent.proc;
+    const exitSignal = flags & 0xff;
+    flags &= ~0xff;
+    if (flags & CLONE_THREAD && !(flags & CLONE_VM && flags & CLONE_SIGHAND)) throw errno(E.EINVAL);
+    if (flags & CLONE_SIGHAND && !(flags & CLONE_VM)) throw errno(E.EINVAL);
+    const tid = this.allocPid();
+    let proc;
+    let mem;
+    if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else mem = pp.mem.clone();
+    if (flags & CLONE_THREAD) {
+      proc = pp;
+    } else {
+      proc = new Process(tid, flags & CLONE_PARENT ? pp.parent : pp);
+      proc.parent?.children.add(proc);
+      proc.mem = mem;
+      proc.cwd = pp.cwd;
+      proc.umask = pp.umask;
+      proc.exePath = pp.exePath;
+      proc.comm = pp.comm;
+      proc.brkStart = pp.brkStart;
+      proc.brk = pp.brk;
+      proc.mmapNext = pp.mmapNext;
+      proc.exitSignal = exitSignal;
+      if (flags & CLONE_FILES) proc.fds = pp.fds;
+      else for (const [fd, slot] of pp.fds) this.installFd(proc, fd, slot.d, slot.cloexec);
+      proc.actions = flags & CLONE_SIGHAND ? pp.actions : new Map([...pp.actions].map(([k, v]) => [k, { ...v }]));
+      this.procs.set(tid, proc);
+    }
+    const cpu = parent.cpu.clone(mem);
+    cpu.r[RAX] = 0n;
+    if (stack) cpu.r[RSP] = BigInt.asUintN(64, BigInt(stack));
+    if (flags & CLONE_SETTLS) cpu.fsBase = BigInt.asUintN(64, BigInt(tls));
+    const task = new Task(tid, proc, cpu);
+    task.sigmask = parent.sigmask;
+    if (flags & CLONE_CHILD_CLEARTID) task.clearTid = ctid;
+    proc.tasks.add(task);
+    this.tasks.push(task);
+    if (flags & CLONE_PARENT_SETTID) this.copyOut(ptid, u32le(tid));
+    if (flags & CLONE_CHILD_SETTID) { this.task = task; try { this.copyOut(ctid, u32le(tid)); } finally { this.task = parent; } }
+    if (flags & CLONE_VFORK) {
+      parent.vforkChild = task;
+      task.vforkParent = parent;
+      this.resched = true;
+    }
+    this.changed();
+    return tid;
+  }
+
+  /** End one task. The process ends with its last task. */
+  endTask(task) {
+    if (task.dead) return;
+    task.dead = true;
+    this.futexUnwait(task);
+    task.proc.tasks.delete(task);
+    this.tasks = this.tasks.filter((t) => t !== task);
+    if (task.clearTid && task.proc.mem) {
+      try { task.proc.mem.write32(task.clearTid, 0); } catch { /* unmapped: ignore, as Linux does */ }
+      this.futexWake(task.proc.mem, task.clearTid, 1);
+    }
+    this.finishVfork(task);
+    if (task === this.task) this.resched = true;
+    this.changed();
+  }
+
+  /** End every task of a process with a wait status. */
+  exitProcess(proc, wstatus) {
+    if (proc.state !== 'live') return;
+    for (const t of [...proc.tasks]) this.endTask(t);
+    proc.state = 'zombie';
+    proc.wstatus = wstatus;
+    for (const fd of [...proc.fds.keys()]) this.closeFd(proc, fd);
+    this.dropMemory(proc.mem);
+    proc.alarm = null;
+    if (proc.tty && proc.tty.sid === proc.pid) {
+      // The controlling process is gone: the terminal hangs up its foreground job.
+      const tty = proc.tty;
+      tty.signalGroup(S.SIGHUP);
+      tty.sid = tty.fg = 0;
+    }
+    for (const c of proc.children) {
+      c.parent = null;
+      c.adopted = true;
+      if (c.state === 'zombie') this.reap(c);
+    }
+    proc.children.clear();
+    const parent = proc.parent;
+    if (parent && parent.state === 'live') {
+      const act = parent.actions.get(S.SIGCHLD);
+      if (act && (act.handler === S.SIG_IGN || act.flags & S.SA_NOCLDWAIT)) this.reap(proc);
+      if (proc.exitSignal !== 0) this.sendProcess(parent, proc.exitSignal ?? S.SIGCHLD, S.siginfo(S.SIGCHLD, wstatus & 0x7f ? S.CLD_KILLED : S.CLD_EXITED, { pid: proc.pid, status: wstatus & 0x7f || wstatus >> 8 }));
+    } else if (!parent) {
+      // Orphans are adopted by an init that reaps at once. Top-level
+      // processes are kept so their host can read the status.
+      if (proc.adopted) this.reap(proc);
+    }
+    this.changed();
+  }
+
+  stopProcess(proc, sig) {
+    if (proc.stopped || proc.state !== 'live') return;
+    proc.stopped = sig;
+    proc.waitStop = sig;
+    proc.waitCont = false;
+    for (const t of proc.tasks) if (t === this.task) this.resched = true;
+    const parent = proc.parent;
+    if (parent && parent.state === 'live' && !(this.action(parent, S.SIGCHLD).flags & S.SA_NOCLDSTOP)) {
+      this.sendProcess(parent, S.SIGCHLD, S.siginfo(S.SIGCHLD, 5 /* CLD_STOPPED */, { pid: proc.pid, status: sig }));
+    }
+    this.changed();
+  }
+
+  continueProcess(proc) {
+    proc.stopped = 0;
+    proc.waitStop = 0;
+    proc.waitCont = true;
+    const parent = proc.parent;
+    if (parent && parent.state === 'live' && !(this.action(parent, S.SIGCHLD).flags & S.SA_NOCLDSTOP)) {
+      this.sendProcess(parent, S.SIGCHLD, S.siginfo(S.SIGCHLD, 6 /* CLD_CONTINUED */, { pid: proc.pid, status: S.SIGCONT }));
+    }
+    this.changed();
+  }
+
+  reap(proc) {
+    proc.state = 'reaped';
+    proc.parent?.children.delete(proc);
+    if (!proc.topLevel) this.procs.delete(proc.pid);
+  }
+
+  // ---- the scheduler ----
+
+  /**
+   * Run until every task has ended, or the instruction budget is spent.
+   * Sleeps take no real time: when every task waits for a deadline, the
+   * clock jumps to it.
+   * @returns {{timedOut: boolean, deadlock: boolean, done?: boolean, idle?: boolean, deadline?: number}}
+   */
+  run({ maxInstructions = Infinity, slice = 50000, realTime = false } = {}) {
+    while (this.tasks.length) {
+      let ran = false;
+      const events = this.events;
+      this.fireTimers();
+      for (const task of [...this.tasks]) {
+        if (task.dead || task.vforkChild || task.proc.stopped) continue;
+        if (this.deliverable(task)) this.deliverSignal(task);
+        if (task.dead || task.proc.stopped) continue;
+        if (task.blocked) {
+          const b = task.blocked;
+          if (b.events === this.events && !(b.deadline <= this.now())) continue;
+          task.blocked = null;
+        }
+        ran = true;
+        this.runSlice(task, slice);
+        if (this.insns >= maxInstructions) return { timedOut: true, deadlock: false };
+      }
+      if (!ran && this.events === events) {
+        const next = this.nextDeadline();
+        // Everything waits. With a real clock the host calls again at the
+        // deadline or on input; otherwise time jumps to the deadline.
+        if (realTime || next === Infinity) return { timedOut: false, deadlock: next === Infinity, idle: true, deadline: next };
+        if (next > this.now()) this.skew += next - this.now();
+      }
+    }
+    return { timedOut: false, deadlock: false, done: true };
+  }
+
+  runSlice(task, budget) {
+    this.task = task;
+    this.resched = false;
+    const cpu = task.cpu;
+    const start = cpu.insnCount;
+    try {
+      for (let i = 0; i < budget && !this.resched; i++) cpu.step();
+    } catch (e) {
+      if (!(e instanceof Fault)) throw e;
+      this.fault(task, e);
+    } finally {
+      const n = task.cpu.insnCount - start;
+      if (task.cpu === cpu) { this.insns += n; task.insns += n; }
+    }
+  }
+
+  nextDeadline() {
+    let t = Infinity;
+    for (const task of this.tasks) if (task.blocked && task.blocked.deadline !== undefined) t = Math.min(t, task.blocked.deadline);
+    for (const p of this.procs.values()) if (p.alarm) t = Math.min(t, p.alarm.at);
+    return t;
+  }
+
+  fireTimers() {
+    const now = this.now();
+    for (const p of this.procs.values()) {
+      if (!p.alarm || p.alarm.at > now) continue;
+      const a = p.alarm;
+      p.alarm = a.interval ? { at: a.at + a.interval, interval: a.interval } : null;
+      this.sendProcess(p, S.SIGALRM, S.siginfo(S.SIGALRM, S.SI_KERNEL));
+    }
+  }
+
+  /** Block the current call until something changes or `deadline` passes. */
+  block(deadline) {
+    this.blockDeadline = deadline;
+    throw BLOCK;
+  }
+
+  /** An absolute deadline for a blocking call, fixed on its first attempt. */
+  deadline(ms) {
+    const c = (this.task.call ??= {});
+    if (c.deadline === undefined) c.deadline = this.now() + ms;
+    return c.deadline;
+  }
+
+  // ---- signals ----
+
+  action(proc, sig) {
+    return proc.actions.get(sig) ?? { handler: S.SIG_DFL, flags: 0, restorer: 0n, mask: 0n };
+  }
+
+  ignored(proc, sig) {
+    const a = this.action(proc, sig);
+    return a.handler === S.SIG_IGN || (a.handler === S.SIG_DFL && S.defaultAction(sig) === 'ignore');
+  }
+
+  sendProcess(proc, sig, info) {
+    if (proc.state !== 'live' || !sig) return;
+    if (sig === S.SIGKILL) { this.exitProcess(proc, S.SIGKILL); return; }
+    const STOPS = S.bit(S.SIGSTOP) | S.bit(S.SIGTSTP) | S.bit(S.SIGTTIN) | S.bit(S.SIGTTOU);
+    if (sig === S.SIGCONT) {
+      proc.pending &= ~STOPS;
+      for (const t of proc.tasks) t.pending &= ~STOPS;
+      if (proc.stopped) this.continueProcess(proc);
+    } else if (STOPS & S.bit(sig)) {
+      proc.pending &= ~S.bit(S.SIGCONT);
+      if (sig === S.SIGSTOP) { this.stopProcess(proc, sig); return; }
+    }
+    if (this.ignored(proc, sig) && ![...proc.tasks].some((t) => t.sigmask & S.bit(sig))) return;
+    proc.pending |= S.bit(sig);
+    (proc.siginfo ??= new Map()).set(sig, info ?? S.siginfo(sig, S.SI_USER, { pid: this.task?.proc.pid ?? 0 }));
+    this.changed();
+  }
+
+  signalTask(task, sig, info) {
+    if (task.dead) return;
+    if (sig === S.SIGKILL) { this.exitProcess(task.proc, S.SIGKILL); return; }
+    if (this.ignored(task.proc, sig) && !(task.sigmask & S.bit(sig))) return;
+    task.pending |= S.bit(sig);
+    (task.siginfo ??= new Map()).set(sig, info ?? S.siginfo(sig, S.SI_TKILL, { pid: this.task?.proc.pid ?? 0 }));
+    this.changed();
+  }
+
+  deliverable(task) {
+    const set = (task.pending | task.proc.pending) & ~(task.sigmask & ~S.UNBLOCKABLE);
+    return set;
+  }
+
+  /** Deliver the lowest-numbered deliverable signal to a task about to run. */
+  deliverSignal(task) {
+    const set = this.deliverable(task);
+    let sig = 1;
+    while (!(set & S.bit(sig))) sig++;
+    const fromTask = (task.pending & S.bit(sig)) !== 0n;
+    const owner = fromTask ? task : task.proc;
+    owner.pending &= ~S.bit(sig);
+    const info = owner.siginfo?.get(sig) ?? S.siginfo(sig, S.SI_USER);
+    owner.siginfo?.delete(sig);
+    this.dispatchSignal(task, sig, { bytes: info });
+  }
+
+  dispatchSignal(task, sig, info) {
+    const proc = task.proc;
+    const act = this.action(proc, sig);
+    if (act.handler === S.SIG_IGN) return;
+    if (act.handler === S.SIG_DFL) {
+      const kind = S.defaultAction(sig);
+      if (kind === 'ignore') return;
+      if (kind === 'stop') { this.stopProcess(proc, sig); return; }
+      this.exitProcess(proc, sig); // no core dumps, as with a core size limit of 0
+      return;
+    }
+    const cpu = task.cpu;
+    // The mask to restore at sigreturn: the one a sigsuspend, ppoll or
+    // pselect6 replaced, if the signal interrupts one.
+    const saved = task.call?.savedMask ?? task.sigmask;
+    // A task interrupted inside a blocking call: restart it or make it fail with EINTR.
+    if (task.blocked) {
+      const nr = Number(cpu.r[RAX]);
+      task.blocked = null;
+      this.futexUnwait(task);
+      if (!(act.flags & S.SA_RESTART) || S.NEVER_RESTART.has(nr) || task.call?.savedMask !== undefined) {
+        cpu.r[RAX] = BigInt.asUintN(64, BigInt(-E.EINTR));
+        cpu.rip += SYSCALL_INSN;
+        const rem = task.call?.rem;
+        if (rem) { try { task.proc.mem.writeBytes(rem, this.timespec(Math.max(0, task.call.deadline - this.now()))); } catch { /* unwritable: ignore */ } }
+      }
+      task.call = null;
+    }
+    try {
+      S.pushFrame(task, sig, act, info, saved);
+    } catch (e) {
+      if (!(e instanceof Fault)) throw e;
+      this.exitProcess(proc, S.SIGSEGV);
+      return;
+    }
+    task.sigmask = (saved | act.mask | (act.flags & S.SA_NODEFER ? 0n : S.bit(sig))) & ~S.UNBLOCKABLE;
+    if (act.flags & S.SA_RESETHAND) proc.actions.set(sig, { handler: S.SIG_DFL, flags: 0, restorer: 0n, mask: 0n });
+  }
+
+  /** A processor fault in a task: deliver it, or end the process. */
+  fault(task, e) {
+    const sig = S.SIGNAL_NUMBERS[e.signal] ?? S.SIGSEGV;
+    const proc = task.proc;
+    if (sig === S.SIGKILL || sig === S.SIGXFSZ && e.message.startsWith('output limit')) {
+      proc.fault = e;
+      this.exitProcess(proc, sig);
+      return;
+    }
+    const act = this.action(proc, sig);
+    const blocked = (task.sigmask & S.bit(sig)) !== 0n;
+    if (act.handler === S.SIG_DFL || act.handler === S.SIG_IGN || blocked) {
+      proc.fault = e;
+      this.exitProcess(proc, sig);
+      return;
+    }
+    const code = sig === S.SIGSEGV ? (e.message.includes('protected') ? S.SEGV_ACCERR : S.SEGV_MAPERR) : sig === S.SIGFPE ? S.FPE_INTDIV : sig === S.SIGILL ? S.ILL_ILLOPN : S.SI_KERNEL;
+    const trapno = { [S.SIGSEGV]: 14, [S.SIGFPE]: 0, [S.SIGILL]: 6, [S.SIGBUS]: 17, [S.SIGTRAP]: 3 }[sig];
+    this.dispatchSignal(task, sig, { bytes: S.siginfo(sig, code, { addr: e.addr ?? 0 }), addr: e.addr ?? 0, trapno });
   }
 
   // ---- helpers ----
@@ -88,14 +627,18 @@ export class Kernel {
   argNum(i) { return Number(BigInt.asIntN(64, this.arg(i))); }
   argPtr(i) { const v = this.arg(i); return v >= 0x800000000000n ? -1 : Number(v); }
 
-  str(ptr) {
+  /** A NUL-terminated string: a path (PATH_MAX) unless `max` says otherwise. */
+  str(ptr, max = 4096, tooLong = E.ENAMETOOLONG) {
     if (ptr <= 0) throw errno(E.EFAULT);
-    return utf8(this.copyIn(ptr, null));
+    let b;
+    try { b = this.mem.readCString(ptr, max); } catch (e) { if (e instanceof Fault) throw errno(E.EFAULT); throw e; }
+    if (b === null) throw errno(tooLong);
+    return utf8(b);
   }
 
   copyIn(ptr, len) {
+    if (ptr < 0) throw errno(E.EFAULT);
     try {
-      if (len === null) return this.mem.readCString(ptr, 4096);
       return this.mem.readBytes(ptr, len);
     } catch (e) {
       if (e instanceof Fault) throw errno(E.EFAULT);
@@ -108,15 +651,44 @@ export class Kernel {
     this.mem.writeBytes(ptr, bytes);
   }
 
+  readU64(ptr) { return new DataView(this.copyIn(ptr, 8).buffer).getBigUint64(0, true); }
+
+  /** A NULL-terminated array of string pointers, as execve takes. */
+  strArray(ptr) {
+    const out = [];
+    if (ptr <= 0) return out;
+    for (let i = 0; ; i++) {
+      const p = this.readU64(ptr + i * 8);
+      if (!p) return out;
+      if (i > 65536) throw errno(E.E2BIG);
+      out.push(this.str(Number(p), 131072, E.E2BIG)); // MAX_ARG_STRLEN
+    }
+  }
+
+  readTimespec(ptr) {
+    const b = new DataView(this.copyIn(ptr, 16).buffer);
+    const sec = Number(b.getBigInt64(0, true)), nsec = Number(b.getBigInt64(8, true));
+    if (sec < 0 || nsec < 0 || nsec >= 1e9) throw errno(E.EINVAL);
+    return sec * 1000 + nsec / 1e6;
+  }
+
+  timespec(ms) {
+    return concat(u64le(BigInt(Math.floor(ms / 1000))), u64le(BigInt(Math.floor((ms % 1000) * 1e6))));
+  }
+
   resolve(path, dirfd = AT_FDCWD) {
     if (path === '') throw errno(E.ENOENT);
-    let base = this.cwd;
+    let base = this.task ? this.proc.cwd : this.cwd;
     if (!path.startsWith('/') && dirfd !== AT_FDCWD) {
       const d = this.fd(dirfd);
-      if (d.kind !== 'dir') throw errno(E.ENOTDIR);
+      if (!(d instanceof Directory)) throw errno(E.ENOTDIR);
       base = d.path;
     }
-    return normalize(path.startsWith('/') ? path : `${base}/${path}`);
+    const p = normalize(path.startsWith('/') ? path : `${base}/${path}`);
+    // The one /proc entry programs rely on before /proc exists: BusyBox
+    // re-executes itself through it to run applets.
+    if (p === '/proc/self/exe' && this.task) return this.proc.exePath;
+    return p;
   }
 
   /** Resolve every symbolic link in an absolute path, as /proc/self/exe shows it. */
@@ -136,11 +708,27 @@ export class Kernel {
     return cur || '/';
   }
 
+  installFd(proc, fd, d, cloexec) {
+    const old = proc.fds.get(fd);
+    d.refs++;
+    proc.fds.set(fd, { d, cloexec });
+    if (old && --old.d.refs === 0) old.d.release(this);
+  }
+
   allocFd(desc, min = 0, cloexec = false) {
     let fd = min;
     while (this.fds.has(fd)) fd++;
-    this.fds.set(fd, { d: desc, cloexec });
+    if (fd >= 1024) throw errno(E.EMFILE);
+    this.installFd(this.proc, fd, desc, cloexec);
     return fd;
+  }
+
+  closeFd(proc, fd) {
+    const slot = proc.fds.get(fd);
+    if (!slot) return false;
+    proc.fds.delete(fd);
+    if (--slot.d.refs === 0) slot.d.release(this);
+    return true;
   }
 
   random32() {
@@ -151,114 +739,516 @@ export class Kernel {
     return x;
   }
 
+  randomBytes(n) {
+    const b = new Uint8Array(n);
+    for (let i = 0; i < n; i++) b[i] = this.random32() & 0xff;
+    return b;
+  }
+
   // ---- dispatch ----
 
   syscall(cpu) {
+    const task = this.task;
     const nr = Number(cpu.r[RAX]);
     let ret;
+    const args = this.trace && [0, 1, 2, 3, 4, 5].map((i) => this.arg(i));
+    this.blockDeadline = undefined;
     try {
       ret = this.dispatch(nr);
     } catch (e) {
+      if (e === BLOCK) {
+        cpu.rip -= SYSCALL_INSN;
+        task.blocked = { events: this.events, deadline: this.blockDeadline };
+        this.resched = true;
+        return;
+      }
       if (e instanceof Errno) ret = -e.code;
       else throw e;
     }
-    if (this.trace) this.trace.push({ nr, name: SYSCALL_NAMES[nr] ?? `syscall_${nr}`, args: [0, 1, 2, 3, 4, 5].map((i) => this.arg(i)), ret });
-    cpu.r[RAX] = BigInt.asUintN(64, BigInt(ret));
+    if (task.cpu === cpu) task.call = null;
+    if (this.trace) this.trace.push({ pid: task.tid, nr, name: SYSCALL_NAMES[nr] ?? `syscall_${nr}`, args, ret: ret === NORETURN ? 0 : ret });
+    if (ret !== NORETURN && task.cpu === cpu) cpu.r[RAX] = BigInt.asUintN(64, BigInt(ret));
+    // Signals the call raised, such as SIGPIPE, are delivered before the next instruction.
+    if (this.deliverable(task)) this.resched = true;
   }
 
   dispatch(nr) {
     switch (nr) {
       case 0: return this.sysRead(this.argInt(0), this.argPtr(1), this.argNum(2));
       case 1: return this.sysWrite(this.argInt(0), this.argPtr(1), this.argNum(2));
-      case 2: return this.sysOpen(AT_FDCWD, this.argPtr(0), this.argInt(1));
+      case 2: return this.sysOpen(AT_FDCWD, this.argPtr(0), this.argInt(1), this.argInt(2));
       case 3: return this.sysClose(this.argInt(0));
       case 4: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), true);
       case 5: return this.sysFstat(this.argInt(0), this.argPtr(1));
       case 6: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), false);
+      case 7: return this.sysPoll(this.argPtr(0), this.argNum(1), this.argInt(2));
       case 8: return this.sysLseek(this.argInt(0), this.argNum(1), this.argInt(2));
       case 9: return this.sysMmap(this.argNum(0), this.argNum(1), this.argInt(2), this.argInt(3), this.argInt(4), this.argNum(5));
       case 10: return this.sysMprotect(this.argNum(0), this.argNum(1), this.argInt(2));
       case 11: return this.sysMunmap(this.argNum(0), this.argNum(1));
       case 12: return this.sysBrk(this.argNum(0));
-      case 13: return this.sysSigaction(this.argInt(0), this.argPtr(1), this.argPtr(2));
+      case 13: return this.sysSigaction(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argNum(3));
       case 14: return this.sysSigprocmask(this.argInt(0), this.argPtr(1), this.argPtr(2));
+      case 15: return this.sysSigreturn();
       case 16: return this.sysIoctl(this.argInt(0), this.argNum(1) >>> 0, this.argPtr(2));
       case 17: return this.sysPread(this.argInt(0), this.argPtr(1), this.argNum(2), this.argNum(3));
+      case 18: return this.sysPwrite(this.argInt(0), this.argPtr(1), this.argNum(2), this.argNum(3));
       case 19: return this.sysReadv(this.argInt(0), this.argPtr(1), this.argInt(2));
       case 20: return this.sysWritev(this.argInt(0), this.argPtr(1), this.argInt(2));
       case 21: return this.sysAccess(AT_FDCWD, this.argPtr(0), this.argInt(1));
-      case 24: return 0;
+      case 22: return this.sysPipe(this.argPtr(0), 0);
+      case 23: return this.sysSelect(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argPtr(3), this.argPtr(4), false);
+      case 24: this.resched = true; return 0;
+      case 25: return this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4));
+      case 26: case 74: case 75: case 73: case 221: case 162: return 0; // msync, fsync, fdatasync, flock, fadvise64, sync
+      case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
+      case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
+      case 82: return this.sysRename(AT_FDCWD, this.argPtr(0), AT_FDCWD, this.argPtr(1), 0);
+      case 264: return this.sysRename(this.argInt(0), this.argPtr(1), this.argInt(2), this.argPtr(3), 0);
+      case 316: return this.sysRename(this.argInt(0), this.argPtr(1), this.argInt(2), this.argPtr(3), this.argInt(4));
+      case 83: return this.sysMkdir(AT_FDCWD, this.argPtr(0), this.argInt(1));
+      case 258: return this.sysMkdir(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 84: return this.sysUnlink(AT_FDCWD, this.argPtr(0), 0x200);
+      case 87: return this.sysUnlink(AT_FDCWD, this.argPtr(0), 0);
+      case 263: return this.sysUnlink(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 86: return this.sysLink(AT_FDCWD, this.argPtr(0), AT_FDCWD, this.argPtr(1), 0);
+      case 265: return this.sysLink(this.argInt(0), this.argPtr(1), this.argInt(2), this.argPtr(3), this.argInt(4));
+      case 88: return this.sysSymlink(this.argPtr(0), AT_FDCWD, this.argPtr(1));
+      case 266: return this.sysSymlink(this.argPtr(0), this.argInt(1), this.argPtr(2));
+      case 133: return this.sysMknod(AT_FDCWD, this.argPtr(0), this.argInt(1), this.argNum(2));
+      case 259: return this.sysMknod(this.argInt(0), this.argPtr(1), this.argInt(2), this.argNum(3));
+      case 90: return this.sysChmod(this.pathNode(AT_FDCWD, this.argPtr(0), true), this.argInt(1));
+      case 91: return this.sysChmod(this.fdNode(this.argInt(0)), this.argInt(1));
+      case 268: return this.sysChmod(this.pathNode(this.argInt(0), this.argPtr(1), true), this.argInt(2));
+      case 92: return this.sysChown(this.pathNode(AT_FDCWD, this.argPtr(0), true), this.argInt(1), this.argInt(2));
+      case 93: return this.sysChown(this.fdNode(this.argInt(0)), this.argInt(1), this.argInt(2));
+      case 94: return this.sysChown(this.pathNode(AT_FDCWD, this.argPtr(0), false), this.argInt(1), this.argInt(2));
+      case 260: return this.sysChown(this.pathNode(this.argInt(0), this.argPtr(1), !(this.argInt(4) & AT_SYMLINK_NOFOLLOW), this.argInt(4)), this.argInt(2), this.argInt(3));
+      case 280: return this.sysUtimensat(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argInt(3));
+      case 132: case 235: return this.sysUtimes(this.argPtr(0), this.argPtr(1), nr === 132);
       case 28: return this.sysMadvise(this.argNum(0), this.argNum(1), this.argInt(2));
       case 32: return this.sysDup(this.argInt(0));
-      case 33: return this.sysDup2(this.argInt(0), this.argInt(1));
-      case 39: return this.pid;
-      case 60: case 231: throw new Exit(this.argInt(0) & 0xff);
-      case 62: case 200: case 234: return this.sysKill(nr === 234 ? this.argInt(2) : this.argInt(1));
+      case 33: return this.sysDup3(this.argInt(0), this.argInt(1), 0, true);
+      case 34: return this.block();
+      case 35: return this.sysNanosleep(this.argPtr(0), this.argPtr(1), false);
+      case 36: return this.sysGetitimer(this.argInt(0), this.argPtr(1));
+      case 37: return this.sysAlarm(this.argNum(0) >>> 0);
+      case 38: return this.sysSetitimer(this.argInt(0), this.argPtr(1), this.argPtr(2));
+      case 39: return this.proc.pid;
+      case 40: return this.sysSendfile(this.argInt(0), this.argInt(1), this.argPtr(2), this.argNum(3));
+      case 41: return -E.EAFNOSUPPORT;
+      case 56: return this.clone(this.argNum(0), this.argNum(1), this.argPtr(2), this.argPtr(3), this.argNum(4));
+      case 57: return this.clone(S.SIGCHLD, 0, 0, 0, 0);
+      case 58: return this.clone(CLONE_VM | CLONE_VFORK | S.SIGCHLD, 0, 0, 0, 0);
+      case 59: return this.sysExecve(this.argPtr(0), this.argPtr(1), this.argPtr(2));
+      case 60: return this.sysExit(this.argInt(0));
+      case 231: this.exitProcess(this.proc, (this.argInt(0) & 0xff) << 8); return NORETURN;
+      case 61: return this.sysWait4(this.argInt(0), this.argPtr(1), this.argInt(2), this.argPtr(3));
+      case 62: return this.sysKill(this.argInt(0), this.argInt(1));
       case 63: return this.sysUname(this.argPtr(0));
       case 72: return this.sysFcntl(this.argInt(0), this.argInt(1), this.argNum(2));
+      case 78: return -E.ENOSYS;
       case 79: return this.sysGetcwd(this.argPtr(0), this.argNum(1));
       case 80: return this.sysChdir(this.str(this.argPtr(0)));
+      case 81: { const d = this.fd(this.argInt(0)); if (!(d instanceof Directory)) throw errno(E.ENOTDIR); this.proc.cwd = d.path; return 0; }
       case 89: return this.sysReadlink(AT_FDCWD, this.argPtr(0), this.argPtr(1), this.argNum(2));
-      case 95: return 0o022;
+      case 95: { const old = this.proc.umask; this.proc.umask = this.argInt(0) & 0o777; return old; }
       case 96: return this.sysGettimeofday(this.argPtr(0));
       case 97: return this.sysPrlimit(this.argInt(0), null, this.argPtr(1));
+      case 98: return this.sysGetrusage(this.argInt(0), this.argPtr(1));
+      case 99: return this.sysSysinfo(this.argPtr(0));
+      case 100: return this.sysTimes(this.argPtr(0));
       case 102: case 104: case 107: case 108: return 0;
-      case 110: return 1;
-      case 111: return this.pid;
-      case 131: return 0;
+      case 105: case 106: case 113: case 114: case 116: case 117: case 119: return 0; // set*id: everyone is root
+      case 118: case 120: for (let i = 0; i < 3; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
+      case 115: return 0; // getgroups: none
+      case 109: return this.sysSetpgid(this.argInt(0), this.argInt(1));
+      case 110: return this.proc.parent?.pid ?? INIT_PID;
+      case 111: return this.proc.pgid;
+      case 112: return this.sysSetsid();
+      case 121: return this.procById(this.argInt(0)).pgid;
+      case 124: return this.procById(this.argInt(0)).sid;
+      case 125: return this.sysCapget(this.argPtr(1));
+      case 127: this.copyOut(this.argPtr(0), u64le((this.task.pending | this.proc.pending) & this.task.sigmask)); return 0;
+      case 128: return this.sysSigtimedwait(this.argPtr(0), this.argPtr(1), this.argPtr(2));
+      case 130: return this.sysSigsuspend(this.argPtr(0));
+      case 131: return this.sysSigaltstack(this.argPtr(0), this.argPtr(1));
+      case 137: this.statPath(this.str(this.argPtr(0)), true); return this.sysStatfs(this.argPtr(1));
+      case 138: this.fd(this.argInt(0)); return this.sysStatfs(this.argPtr(1));
+      case 140: return 20; // getpriority: nice 0, as the kernel encodes it
+      case 141: case 144: case 160: case 203: return 0;
+      case 143: this.copyOut(this.argPtr(1), u32le(0)); return 0;
+      case 145: case 146: case 147: return 0;
+      case 157: return this.sysPrctl(this.argInt(0), this.argPtr(1));
       case 158: return this.sysArchPrctl(this.argInt(0), this.arg(1));
-      case 186: return this.pid;
+      case 186: return this.task.tid;
+      case 200: return this.sysTgkill(-1, this.argInt(0), this.argInt(1));
       case 201: { const t = Math.floor(this.now() / 1000); const p = this.argPtr(0); if (p > 0) this.copyOut(p, u64le(BigInt(t))); return t; }
-      case 202: return this.sysFutex();
+      case 202: return this.sysFutex(this.argPtr(0), this.argInt(1), this.argInt(2) >>> 0, this.argPtr(3), this.argPtr(4), this.argInt(5) >>> 0);
+      case 204: return this.sysSchedGetaffinity(this.argNum(1), this.argPtr(2));
       case 217: return this.sysGetdents64(this.argInt(0), this.argPtr(1), this.argNum(2));
-      case 218: return this.pid;
+      case 218: this.task.clearTid = this.argPtr(0); return this.task.tid;
       case 228: return this.sysClockGettime(this.argInt(0), this.argPtr(1));
       case 229: { const p = this.argPtr(1); if (p > 0) this.copyOut(p, concat(u64le(0n), u64le(1n))); return 0; }
-      case 257: return this.sysOpen(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 230: return this.sysClockNanosleep(this.argInt(0), this.argInt(1), this.argPtr(2), this.argPtr(3));
+      case 234: return this.sysTgkill(this.argInt(0), this.argInt(1), this.argInt(2));
+      case 247: return this.sysWaitid(this.argInt(0), this.argInt(1), this.argPtr(2), this.argInt(3));
+      case 257: return this.sysOpen(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3));
       case 262: return this.sysFstatat(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argInt(3));
       case 267: return this.sysReadlink(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argNum(3));
       case 269: case 439: return this.sysAccess(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 270: return this.sysSelect(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argPtr(3), this.argPtr(4), true, this.argPtr(5));
+      case 271: return this.sysPpoll(this.argPtr(0), this.argNum(1), this.argPtr(2), this.argPtr(3));
       case 273: return 0;
+      case 292: return this.sysDup3(this.argInt(0), this.argInt(1), this.argInt(2), false);
+      case 293: return this.sysPipe(this.argPtr(0), this.argInt(1));
       case 302: return this.sysPrlimit(this.argInt(1), this.argPtr(2), this.argPtr(3));
-      case 318: return this.sysGetrandom(this.argPtr(0), this.argNum(1));
-      case 99: return this.sysSysinfo(this.argPtr(0));
-      case 204: { // sched_getaffinity: one CPU
-        const len = this.argNum(1), p = this.argPtr(2);
-        if (len < 8) throw errno(E.EINVAL);
-        this.copyOut(p, u64le(1n));
-        return 8;
-      }
-      case 157: return this.sysPrctl(this.argInt(0), this.argPtr(1));
-      case 332: case 334: return -E.ENOSYS; // statx, rseq: callers fall back
+      case 309: for (let i = 0; i < 2; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
+      case 318: { const n = this.argNum(1); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
+      case 332: case 334: case 435: return -E.ENOSYS; // statx, rseq, clone3: callers fall back
     }
     this.unknown.set(nr, (this.unknown.get(nr) ?? 0) + 1);
     return -E.ENOSYS;
   }
 
-  // ---- files ----
+  // ---- process calls ----
 
-  sysOpen(dirfd, pathPtr, flags) {
-    const path = this.resolve(this.str(pathPtr), dirfd);
-    if (path === '/dev/null') return this.allocFd({ kind: 'null', flags }, 0, (flags & O_CLOEXEC) !== 0);
-    if (path === '/dev/stdin' || path === '/proc/self/fd/0') return this.sysDup(0);
-    if (path === '/dev/stdout' || path === '/proc/self/fd/1') return this.sysDup(1);
-    if (path === '/dev/stderr' || path === '/proc/self/fd/2') return this.sysDup(2);
-    const st = this.fs.stat(path, true);
-    if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC | O_APPEND)) {
-      if (!st && !(flags & O_CREAT)) throw errno(E.ENOENT);
-      if (st && (st.mode & S_IFMT) === S_IFDIR) throw errno(E.EISDIR);
-      throw errno(E.EROFS);
-    }
-    if (!st) throw errno(E.ENOENT);
-    if ((st.mode & S_IFMT) === S_IFDIR) return this.allocFd({ kind: 'dir', path, entries: null, pos: 0, flags }, 0, (flags & O_CLOEXEC) !== 0);
-    if (flags & O_DIRECTORY) throw errno(E.ENOTDIR);
-    return this.allocFd({ kind: 'file', path, data: this.fs.readFile(path), pos: 0, flags, st }, 0, (flags & O_CLOEXEC) !== 0);
+  procById(pid) {
+    if (pid === 0) return this.proc;
+    const p = this.procs.get(pid);
+    if (!p || p.state !== 'live') throw errno(E.ESRCH);
+    return p;
   }
 
-  sysClose(fd) {
-    if (!this.fds.delete(fd)) throw errno(E.EBADF);
+  sysExecve(pathPtr, argvPtr, envPtr) {
+    const path = this.str(pathPtr);
+    const argv = this.strArray(argvPtr);
+    const env = this.strArray(envPtr);
+    this.exec(this.task, path, argv, env);
+    this.resched = true;
+    return NORETURN;
+  }
+
+  sysExit(code) {
+    const proc = this.proc;
+    if (proc.tasks.size === 1) this.exitProcess(proc, (code & 0xff) << 8);
+    else this.endTask(this.task);
+    return NORETURN;
+  }
+
+  childMatches(c, pid) {
+    if (pid > 0) return c.pid === pid;
+    if (pid === -1) return true;
+    return c.pgid === (pid === 0 ? this.proc.pgid : -pid);
+  }
+
+  sysWait4(pid, statusPtr, options, rusage) {
+    const kids = [...this.proc.children].filter((c) => this.childMatches(c, pid));
+    if (!kids.length) throw errno(E.ECHILD);
+    const z = kids.find((c) => c.state === 'zombie');
+    if (!z) {
+      const st = options & WUNTRACED && kids.find((c) => c.waitStop);
+      if (st) { if (statusPtr > 0) this.copyOut(statusPtr, u32le((st.waitStop << 8) | 0x7f)); st.waitStop = 0; return st.pid; }
+      const ct = options & WCONTINUED && kids.find((c) => c.waitCont);
+      if (ct) { if (statusPtr > 0) this.copyOut(statusPtr, u32le(0xffff)); ct.waitCont = false; return ct.pid; }
+      if (options & WNOHANG) return 0;
+      return this.block();
+    }
+    if (statusPtr > 0) this.copyOut(statusPtr, u32le(z.wstatus));
+    if (rusage > 0) this.copyOut(rusage, new Uint8Array(144));
+    this.reap(z);
+    return z.pid;
+  }
+
+  sysWaitid(idtype, id, infop, options) {
+    const P_ALL = 0, P_PID = 1, P_PGID = 2;
+    const pid = idtype === P_ALL ? -1 : idtype === P_PID ? id : idtype === P_PGID ? -id : NaN;
+    const WSTOPPED = 2;
+    if (Number.isNaN(pid) || !(options & (WEXITED | WSTOPPED | WCONTINUED))) throw errno(E.EINVAL);
+    const kids = [...this.proc.children].filter((c) => this.childMatches(c, pid));
+    if (!kids.length) throw errno(E.ECHILD);
+    const z = options & WEXITED && kids.find((c) => c.state === 'zombie');
+    if (!z) {
+      const st = options & WSTOPPED && kids.find((c) => c.waitStop);
+      if (st) { if (infop > 0) this.copyOut(infop, S.siginfo(S.SIGCHLD, 5, { pid: st.pid, status: st.waitStop })); if (!(options & WNOWAIT)) st.waitStop = 0; return 0; }
+      const ct = options & WCONTINUED && kids.find((c) => c.waitCont);
+      if (ct) { if (infop > 0) this.copyOut(infop, S.siginfo(S.SIGCHLD, 6, { pid: ct.pid, status: S.SIGCONT })); if (!(options & WNOWAIT)) ct.waitCont = false; return 0; }
+      if (options & WNOHANG) { if (infop > 0) this.copyOut(infop, new Uint8Array(128)); return 0; }
+      return this.block();
+    }
+    const killed = (z.wstatus & 0x7f) !== 0;
+    if (infop > 0) this.copyOut(infop, S.siginfo(S.SIGCHLD, killed ? (z.wstatus & 0x80 ? S.CLD_DUMPED : S.CLD_KILLED) : S.CLD_EXITED, { pid: z.pid, status: killed ? z.wstatus & 0x7f : z.wstatus >> 8 }));
+    if (!(options & WNOWAIT)) this.reap(z);
     return 0;
   }
+
+  sysSetpgid(pid, pgid) {
+    const p = pid === 0 ? this.proc : this.procs.get(pid);
+    if (!p || (p !== this.proc && p.parent !== this.proc)) throw errno(E.ESRCH);
+    if (pgid < 0) throw errno(E.EINVAL);
+    if (p.sid === p.pid || p.sid !== this.proc.sid) throw errno(E.EPERM);
+    p.pgid = pgid || p.pid;
+    return 0;
+  }
+
+  sysSetsid() {
+    const p = this.proc;
+    for (const q of this.procs.values()) if (q.state === 'live' && q.pgid === p.pid) throw errno(E.EPERM);
+    p.sid = p.pgid = p.pid;
+    p.tty = null;
+    return p.sid;
+  }
+
+  sysKill(pid, sig) {
+    if (sig < 0 || sig > 64) throw errno(E.EINVAL);
+    let targets;
+    if (pid > 0) targets = [this.procs.get(pid)].filter((p) => p && p.state === 'live');
+    else if (pid === -1) targets = [...this.procs.values()].filter((p) => p.state === 'live' && p !== this.proc);
+    else { const g = pid === 0 ? this.proc.pgid : -pid; targets = [...this.procs.values()].filter((p) => p.state === 'live' && p.pgid === g); }
+    if (!targets.length) throw errno(E.ESRCH);
+    if (sig === 0) return 0;
+    for (const p of targets) this.sendProcess(p, sig, S.siginfo(sig, S.SI_USER, { pid: this.proc.pid }));
+    if (targets.includes(this.proc)) this.resched = true;
+    return 0;
+  }
+
+  sysTgkill(tgid, tid, sig) {
+    if (sig < 0 || sig > 64) throw errno(E.EINVAL);
+    const task = this.tasks.find((t) => t.tid === tid && (tgid === -1 || t.proc.pid === tgid));
+    if (!task) throw errno(E.ESRCH);
+    if (sig === 0) return 0;
+    this.signalTask(task, sig, S.siginfo(sig, S.SI_TKILL, { pid: this.proc.pid }));
+    if (task === this.task) this.resched = true;
+    return 0;
+  }
+
+  sysSigaction(sig, act, oldact, size) {
+    if (sig < 1 || sig > 64 || size !== 8) throw errno(E.EINVAL);
+    if (act > 0 && (sig === S.SIGKILL || sig === S.SIGSTOP)) throw errno(E.EINVAL);
+    const old = this.action(this.proc, sig);
+    let next = null;
+    if (act > 0) {
+      const dv = new DataView(this.copyIn(act, 32).buffer);
+      next = { handler: dv.getBigUint64(0, true), flags: Number(dv.getBigUint64(8, true) & 0xffffffffn), restorer: dv.getBigUint64(16, true), mask: dv.getBigUint64(24, true) & ~S.UNBLOCKABLE };
+    }
+    if (oldact > 0) this.copyOut(oldact, concat(u64le(old.handler), u64le(BigInt(old.flags >>> 0)), u64le(old.restorer), u64le(old.mask)));
+    if (next) {
+      this.proc.actions.set(sig, next);
+      // Setting a signal to be ignored discards it if pending.
+      if (this.ignored(this.proc, sig)) {
+        this.proc.pending &= ~S.bit(sig);
+        for (const t of this.proc.tasks) t.pending &= ~S.bit(sig);
+      }
+    }
+    return 0;
+  }
+
+  sysSigprocmask(how, set, oldset) {
+    const t = this.task;
+    const old = t.sigmask;
+    if (set > 0) {
+      const v = this.readU64(set);
+      if (how === 0) t.sigmask |= v;
+      else if (how === 1) t.sigmask &= ~v;
+      else if (how === 2) t.sigmask = v;
+      else throw errno(E.EINVAL);
+    }
+    t.sigmask &= ~S.UNBLOCKABLE;
+    if (oldset > 0) this.copyOut(oldset, u64le(old));
+    this.resched = true; // a signal may have become deliverable
+    return 0;
+  }
+
+  sysSigreturn() {
+    const task = this.task;
+    let r;
+    try { r = S.popFrame(task); } catch (e) {
+      if (!(e instanceof Fault)) throw e;
+      this.exitProcess(task.proc, S.SIGSEGV);
+      return NORETURN;
+    }
+    task.sigmask = r.mask & ~S.UNBLOCKABLE;
+    this.resched = true;
+    return NORETURN;
+  }
+
+  sysSigsuspend(maskPtr) {
+    const t = this.task;
+    const c = (t.call ??= {});
+    if (c.savedMask === undefined) {
+      c.savedMask = t.sigmask;
+      t.sigmask = this.readU64(maskPtr) & ~S.UNBLOCKABLE;
+    }
+    return this.block();
+  }
+
+  sysSigtimedwait(setPtr, infoPtr, tsPtr) {
+    const t = this.task;
+    const set = this.readU64(setPtr);
+    const ready = (t.pending | t.proc.pending) & set;
+    if (ready) {
+      let sig = 1;
+      while (!(ready & S.bit(sig))) sig++;
+      const owner = t.pending & S.bit(sig) ? t : t.proc;
+      owner.pending &= ~S.bit(sig);
+      const info = owner.siginfo?.get(sig) ?? S.siginfo(sig, S.SI_USER);
+      owner.siginfo?.delete(sig);
+      if (infoPtr > 0) this.copyOut(infoPtr, info);
+      return sig;
+    }
+    const until = tsPtr > 0 ? this.deadline(this.readTimespec(tsPtr)) : undefined;
+    if (until !== undefined && this.now() >= until) throw errno(E.EAGAIN);
+    return this.block(until);
+  }
+
+  sysSigaltstack(ssPtr, oldPtr) {
+    const t = this.task;
+    if (oldPtr > 0) {
+      const a = t.altstack;
+      const sp = Number(this.cpu.r[RSP]);
+      const on = a && sp > a.sp && sp <= a.sp + a.size;
+      this.copyOut(oldPtr, concat(u64le(BigInt(a?.sp ?? 0)), u32le(a ? (on ? S.SS_ONSTACK : a.flags) : S.SS_DISABLE), u32le(0), u64le(BigInt(a?.size ?? 0))));
+    }
+    if (ssPtr > 0) {
+      const dv = new DataView(this.copyIn(ssPtr, 24).buffer);
+      const flags = dv.getInt32(8, true);
+      if (flags & ~(S.SS_DISABLE | (1 << 31))) throw errno(E.EINVAL);
+      const size = Number(dv.getBigUint64(16, true));
+      if (!(flags & S.SS_DISABLE) && size < 2048) throw errno(E.ENOMEM);
+      t.altstack = flags & S.SS_DISABLE ? null : { sp: Number(dv.getBigUint64(0, true)), size, flags: 0 };
+    }
+    return 0;
+  }
+
+  sysAlarm(secs) {
+    const p = this.proc;
+    const left = p.alarm ? Math.max(1, Math.ceil((p.alarm.at - this.now()) / 1000)) : 0;
+    p.alarm = secs ? { at: this.now() + secs * 1000, interval: 0 } : null;
+    return left;
+  }
+
+  sysSetitimer(which, newPtr, oldPtr) {
+    if (which !== 0) throw errno(E.EINVAL); // ITIMER_REAL only
+    if (oldPtr > 0) this.sysGetitimer(which, oldPtr);
+    if (newPtr > 0) {
+      const dv = new DataView(this.copyIn(newPtr, 32).buffer);
+      const tv = (o) => Number(dv.getBigInt64(o, true)) * 1000 + Number(dv.getBigInt64(o + 8, true)) / 1000;
+      const interval = tv(0), value = tv(16);
+      this.proc.alarm = value ? { at: this.now() + value, interval } : null;
+    }
+    return 0;
+  }
+
+  sysGetitimer(which, ptr) {
+    if (which !== 0) throw errno(E.EINVAL);
+    const a = this.proc.alarm;
+    const tv = (ms) => concat(u64le(BigInt(Math.floor(ms / 1000))), u64le(BigInt(Math.floor((ms % 1000) * 1000))));
+    this.copyOut(ptr, concat(tv(a?.interval ?? 0), tv(a ? Math.max(0, a.at - this.now()) : 0)));
+    return 0;
+  }
+
+  sysNanosleep(reqPtr, remPtr) {
+    const until = this.deadline(this.readTimespec(reqPtr));
+    if (this.now() < until) {
+      if (remPtr > 0) this.task.call.rem = remPtr;
+      return this.block(until);
+    }
+    return 0;
+  }
+
+  sysClockNanosleep(clock, flags, reqPtr, remPtr) {
+    const TIMER_ABSTIME = 1;
+    if (clock < 0 || clock > 11) throw errno(E.EINVAL);
+    if (flags & TIMER_ABSTIME) {
+      const at = this.readTimespec(reqPtr);
+      const base = this.clockNow(clock);
+      return base < at ? this.block(this.now() + (at - base)) : 0;
+    }
+    return this.sysNanosleep(reqPtr, remPtr);
+  }
+
+  sysFutex(uaddr, op, val, timeout, uaddr2, val3) {
+    const FUTEX_WAIT = 0, FUTEX_WAKE = 1, FUTEX_REQUEUE = 3, FUTEX_CMP_REQUEUE = 4, FUTEX_WAKE_OP = 5, FUTEX_WAIT_BITSET = 9, FUTEX_WAKE_BITSET = 10;
+    const cmd = op & 0x7f;
+    const mem = this.mem;
+    const read = (a) => { try { return mem.read32(a) >>> 0; } catch { throw errno(E.EFAULT); } };
+    switch (cmd) {
+      case FUTEX_WAIT: case FUTEX_WAIT_BITSET: {
+        const t = this.task;
+        if (t.futexWoken) { this.futexUnwait(t); return 0; }
+        let until;
+        if (timeout > 0) {
+          const ms = this.readTimespec(timeout);
+          if (cmd === FUTEX_WAIT_BITSET) {
+            // Absolute, on the monotonic clock unless FUTEX_CLOCK_REALTIME.
+            until = this.deadline(ms - this.clockNow(op & 256 ? 0 : 1));
+          } else until = this.deadline(ms);
+        }
+        if (!t.call?.waiting) {
+          if (read(uaddr) !== val) throw errno(E.EAGAIN);
+          (t.call ??= {}).waiting = true;
+          const key = uaddr;
+          if (!this.futexWaiters.has(mem)) this.futexWaiters.set(mem, new Map());
+          const m = this.futexWaiters.get(mem);
+          if (!m.has(key)) m.set(key, []);
+          m.get(key).push(t);
+          t.futexKey = [mem, key];
+        }
+        if (until !== undefined && this.now() >= until) { this.futexUnwait(t); throw errno(E.ETIMEDOUT); }
+        return this.block(until);
+      }
+      case FUTEX_WAKE: case FUTEX_WAKE_BITSET: return this.futexWake(mem, uaddr, val);
+      case FUTEX_REQUEUE: case FUTEX_CMP_REQUEUE: {
+        if (cmd === FUTEX_CMP_REQUEUE && read(uaddr) !== val3) throw errno(E.EAGAIN);
+        const n = this.futexWake(mem, uaddr, val);
+        const m = this.futexWaiters.get(mem);
+        const rest = m?.get(uaddr) ?? [];
+        const moved = rest.splice(0, timeout >>> 0); // val2 is passed in the timeout argument
+        if (moved.length) {
+          if (!m.has(uaddr2)) m.set(uaddr2, []);
+          for (const t of moved) { t.futexKey = [mem, uaddr2]; m.get(uaddr2).push(t); }
+        }
+        return n + moved.length;
+      }
+      case FUTEX_WAKE_OP: {
+        const oparg = (val3 >> 12) & 0xfff, cmparg = val3 & 0xfff, opc = (val3 >> 28) & 7, cmpc = (val3 >> 24) & 15;
+        const arg = (val3 >> 28) & 8 ? 1 << oparg : oparg;
+        const old = read(uaddr2);
+        const nv = [arg, old + arg, old | arg, old & ~arg, old ^ arg][opc];
+        mem.write32(uaddr2, nv >>> 0);
+        let n = this.futexWake(mem, uaddr, val);
+        const c = [old === cmparg, old !== cmparg, old < cmparg, old <= cmparg, old > cmparg, old >= cmparg][cmpc];
+        if (c) n += this.futexWake(mem, uaddr2, timeout >>> 0);
+        return n;
+      }
+      default: throw errno(E.ENOSYS);
+    }
+  }
+
+  futexWake(mem, addr, n) {
+    const list = this.futexWaiters.get(mem)?.get(addr);
+    if (!list) return 0;
+    let woken = 0;
+    while (list.length && woken < n) {
+      const t = list.shift();
+      t.futexWoken = true;
+      t.futexKey = null;
+      woken++;
+    }
+    if (woken) this.changed();
+    return woken;
+  }
+
+  futexUnwait(t) {
+    t.futexWoken = false;
+    if (!t.futexKey) return;
+    const [mem, key] = t.futexKey;
+    const list = this.futexWaiters.get(mem)?.get(key);
+    if (list) { const i = list.indexOf(t); if (i >= 0) list.splice(i, 1); }
+    t.futexKey = null;
+  }
+
+  // ---- files ----
 
   fd(n) {
     const slot = this.fds.get(n);
@@ -266,75 +1256,143 @@ export class Kernel {
     return slot.d;
   }
 
+  /** The inode at a path, after the kernel's own devices. */
+  lookup(path, follow = true) {
+    return this.fs.get(path, follow);
+  }
+
+  statPath(path, follow) {
+    const p = this.resolve(path);
+    const dev = devName(p);
+    if (dev) return { mode: S_IFCHR | 0o666, size: 0, rdev: DEVICES[dev], ino: DEVICES[dev] };
+    return this.lookup(p, follow).stat();
+  }
+
+  sysOpen(dirfd, pathPtr, flags, mode) {
+    const path = this.resolve(this.str(pathPtr), dirfd);
+    const cloexec = (flags & O_CLOEXEC) !== 0;
+    const fl = flags & ~(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC);
+    const dev = devName(path);
+    if (dev) return this.allocFd(new Device(dev, fl, this), 0, cloexec);
+    const self = /^\/(?:proc\/self\/fd|dev\/fd)\/(\d+)$/.exec(path) ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
+    if (self) return this.allocFd(this.fd(Number(self[1])), 0, cloexec);
+    if (path === '/dev/tty') {
+      if (!this.proc.tty) throw errno(E.ENXIO);
+      return this.allocFd(new TtyFile(this.proc.tty, fl), 0, cloexec);
+    }
+    const pts = /^\/dev\/pts\/(\d+)$/.exec(path);
+    if (pts && this.ttys?.[Number(pts[1])]) {
+      const tty = this.ttys[Number(pts[1])];
+      // A session leader without a terminal acquires the one it opens.
+      if (!(flags & 0o400 /* O_NOCTTY */) && this.proc.sid === this.proc.pid && !this.proc.tty && !tty.sid) { tty.sid = this.proc.sid; tty.fg = this.proc.pgid; this.proc.tty = tty; }
+      return this.allocFd(new TtyFile(tty, fl), 0, cloexec);
+    }
+    const r = this.fs.walk(path, !(flags & O_EXCL && flags & O_CREAT) && !(flags & 0o400000 /* O_NOFOLLOW */));
+    let node = r.node;
+    if (node && flags & O_CREAT && flags & O_EXCL) throw errno(E.EEXIST);
+    if (!node) {
+      if (!(flags & O_CREAT)) throw errno(E.ENOENT);
+      if (!r.parent) throw errno(E.ENOENT);
+      node = this.fs.create(path, mode & ~this.proc.umask);
+    } else if (node.isLink) throw errno(E.ELOOP);
+    const acc = flags & O_ACCMODE;
+    if (node.isDir) {
+      if (acc !== 0 || flags & O_CREAT) throw errno(E.EISDIR);
+      return this.allocFd(new Directory(path, node, fl), 0, cloexec);
+    }
+    if (flags & O_DIRECTORY) throw errno(E.ENOTDIR);
+    if (!node.isFile) throw errno(E.ENXIO); // fifos and device nodes from the image: not yet
+    if (flags & O_TRUNC && acc !== 0) node.truncate(0);
+    return this.allocFd(new RegularFile(path, node, fl), 0, cloexec);
+  }
+
+  sysClose(fd) {
+    if (!this.closeFd(this.proc, fd)) throw errno(E.EBADF);
+    return 0;
+  }
+
   sysRead(fd, buf, len) {
     const f = this.fd(fd);
     if (len < 0) throw errno(E.EINVAL);
-    if (f.kind === 'null') return 0;
-    if (f.kind === 'pipe-out') throw errno(E.EBADF);
-    if (f.kind === 'dir') throw errno(E.EISDIR);
-    const n = Math.max(0, Math.min(len, f.data.length - f.pos));
-    if (n) this.copyOut(buf, f.data.subarray(f.pos, f.pos + n));
-    f.pos += n;
-    return n;
+    if (!f.readable) throw errno(E.EBADF);
+    if (len && !this.mem.canAccess(buf, Math.min(len, PAGE_SIZE), PROT_WRITE)) throw errno(E.EFAULT);
+    const data = f.read(this, len);
+    if (data.length) this.copyOut(buf, data);
+    return data.length;
   }
 
   sysPread(fd, buf, len, off) {
     const f = this.fd(fd);
-    if (f.kind !== 'file') throw errno(E.ESPIPE);
-    const n = Math.max(0, Math.min(len, f.data.length - off));
-    if (n) this.copyOut(buf, f.data.subarray(off, off + n));
-    return n;
+    if (!(f instanceof RegularFile)) throw errno(f instanceof Directory ? E.EISDIR : E.ESPIPE);
+    if (off < 0 || len < 0) throw errno(E.EINVAL);
+    if (!f.readable) throw errno(E.EBADF);
+    const data = f.pread(len, off);
+    if (data.length) this.copyOut(buf, data);
+    return data.length;
+  }
+
+  sysPwrite(fd, buf, len, off) {
+    const f = this.fd(fd);
+    if (!(f instanceof RegularFile)) throw errno(E.ESPIPE);
+    if (off < 0 || len < 0) throw errno(E.EINVAL);
+    if (!f.writable) throw errno(E.EBADF);
+    return f.pwrite(this.copyIn(buf, len), off);
   }
 
   sysWrite(fd, buf, len) {
     const f = this.fd(fd);
-    if (f.kind === 'null') return len;
-    if (f.kind !== 'pipe-out') throw errno(E.EBADF);
-    const bytes = this.copyIn(buf, len);
-    this.output(f.fd, bytes);
-    return len;
+    if (!f.writable) throw errno(E.EBADF);
+    if (len < 0) throw errno(E.EINVAL);
+    return f.write(this, this.copyIn(buf, len));
   }
 
   iovecs(iov, cnt) {
     if (cnt < 0 || cnt > 1024) throw errno(E.EINVAL);
     const out = [];
     for (let i = 0; i < cnt; i++) {
-      const b = this.copyIn(iov + i * 16, 16);
-      const dv = new DataView(b.buffer);
+      const dv = new DataView(this.copyIn(iov + i * 16, 16).buffer);
       out.push([Number(dv.getBigUint64(0, true)), Number(dv.getBigUint64(8, true))]);
     }
     return out;
   }
 
   sysReadv(fd, iov, cnt) {
-    let total = 0;
-    for (const [base, len] of this.iovecs(iov, cnt)) {
-      const n = this.sysRead(fd, base, len);
-      total += n;
-      if (n < len) break;
+    const vecs = this.iovecs(iov, cnt);
+    const f = this.fd(fd);
+    if (!f.readable) throw errno(E.EBADF);
+    const data = f.read(this, vecs.reduce((s, [, l]) => s + l, 0));
+    let o = 0;
+    for (const [base, len] of vecs) {
+      if (o >= data.length) break;
+      const n = Math.min(len, data.length - o);
+      this.copyOut(base, data.subarray(o, o + n));
+      o += n;
     }
-    return total;
+    return data.length;
   }
 
   sysWritev(fd, iov, cnt) {
     const f = this.fd(fd);
-    if (f.kind === 'null') return this.iovecs(iov, cnt).reduce((s, [, l]) => s + l, 0);
-    if (f.kind !== 'pipe-out') throw errno(E.EBADF);
+    if (!f.writable) throw errno(E.EBADF);
     const parts = this.iovecs(iov, cnt).map(([b, l]) => (l ? this.copyIn(b, l) : new Uint8Array(0)));
-    const bytes = concat(...parts);
-    if (bytes.length) this.output(f.fd, bytes);
-    return bytes.length;
+    return f.write(this, concat(...parts));
+  }
+
+  sysSendfile(outFd, inFd, offPtr, count) {
+    const out = this.fd(outFd), inp = this.fd(inFd);
+    if (!out.writable || !inp.readable) throw errno(E.EBADF);
+    let data;
+    if (offPtr > 0) {
+      if (!(inp instanceof RegularFile)) throw errno(E.ESPIPE);
+      const off = Number(this.readU64(offPtr));
+      data = inp.pread(Math.min(count, 1 << 20), off);
+      this.copyOut(offPtr, u64le(BigInt(off + data.length)));
+    } else data = inp.read(this, Math.min(count, 1 << 20));
+    return data.length ? out.write(this, data) : 0;
   }
 
   sysLseek(fd, off, whence) {
-    const f = this.fd(fd);
-    if (f.kind === 'pipe-in' || f.kind === 'pipe-out') throw errno(E.ESPIPE);
-    if (f.kind === 'null') return 0;
-    if (f.kind === 'dir') { if (off === 0 && whence === 0) { f.pos = 0; return 0; } throw errno(E.EINVAL); }
-    const base = whence === 0 ? 0 : whence === 1 ? f.pos : whence === 2 ? f.data.length : NaN;
-    if (Number.isNaN(base) || base + off < 0) throw errno(E.EINVAL);
-    f.pos = base + off;
-    return f.pos;
+    return this.fd(fd).seek(off, whence);
   }
 
   statBytes(st) {
@@ -355,74 +1413,78 @@ export class Kernel {
     return b;
   }
 
-  fdStat(f) {
-    switch (f.kind) {
-      case 'pipe-in': case 'pipe-out': return { mode: S_IFIFO | 0o600, size: 0, ino: 10 + (f.fd ?? 0) };
-      case 'null': return { mode: S_IFCHR | 0o666, size: 0, rdev: 0x103 };
-      case 'dir': return this.fs.stat(f.path, true);
-      default: return f.st;
-    }
-  }
-
   sysFstat(fd, buf) {
-    this.copyOut(buf, this.statBytes(this.fdStat(this.fd(fd))));
+    this.copyOut(buf, this.statBytes(this.fd(fd).stat()));
     return 0;
   }
 
   sysStat(path, buf, follow) {
-    if (path === '') throw errno(E.ENOENT);
-    const p = this.resolve(path);
-    const st = p === '/dev/null' ? { mode: S_IFCHR | 0o666, size: 0, rdev: 0x103 } : this.fs.stat(p, follow);
-    if (!st) throw errno(E.ENOENT);
-    this.copyOut(buf, this.statBytes(st));
+    this.copyOut(buf, this.statBytes(this.statPath(path, follow)));
     return 0;
   }
 
   sysFstatat(dirfd, pathPtr, buf, flags) {
-    const AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH = 0x1000;
     const path = this.str(pathPtr);
     if (path === '' && flags & AT_EMPTY_PATH) {
-      if (dirfd === AT_FDCWD) return this.sysStat(this.cwd, buf, true);
+      if (dirfd === AT_FDCWD) return this.sysStat(this.proc.cwd, buf, true);
       return this.sysFstat(dirfd, buf);
     }
-    const p = this.resolve(path, dirfd);
-    return this.sysStat(p, buf, !(flags & AT_SYMLINK_NOFOLLOW));
+    return this.sysStat(this.resolve(path, dirfd), buf, !(flags & AT_SYMLINK_NOFOLLOW));
+  }
+
+  sysStatfs(buf) {
+    const b = new Uint8Array(120);
+    const dv = new DataView(b.buffer);
+    dv.setBigUint64(0, 0xef53n, true);       // f_type: ext4
+    dv.setBigUint64(8, 4096n, true);         // f_bsize
+    dv.setBigUint64(16, 1n << 20n, true);    // f_blocks: 4 GB
+    dv.setBigUint64(24, 1n << 19n, true);    // f_bfree
+    dv.setBigUint64(32, 1n << 19n, true);    // f_bavail
+    dv.setBigUint64(40, 1n << 18n, true);    // f_files
+    dv.setBigUint64(48, 1n << 17n, true);    // f_ffree
+    dv.setBigUint64(64, 255n, true);         // f_namelen
+    dv.setBigUint64(72, 4096n, true);        // f_frsize
+    this.copyOut(buf, b);
+    return 0;
   }
 
   sysAccess(dirfd, pathPtr, mode) {
     const p = this.resolve(this.str(pathPtr), dirfd);
-    const st = this.fs.stat(p, true);
-    if (!st) throw errno(E.ENOENT);
-    if (mode & 2) throw errno(E.EROFS);
-    if (mode & 1 && !(st.mode & 0o111)) throw errno(E.EACCES);
+    if (devName(p)) return 0;
+    const st = this.lookup(p).stat();
+    // Everyone is root: only execute permission can be refused.
+    if (mode & 1 && (st.mode & S_IFMT) !== S_IFDIR && !(st.mode & 0o111)) throw errno(E.EACCES);
     return 0;
   }
 
   sysReadlink(dirfd, pathPtr, buf, len) {
     const path = this.str(pathPtr);
+    if (len <= 0) throw errno(E.EINVAL);
     let target;
-    if (path === '/proc/self/exe') target = this.exePath;
-    else {
-      const p = this.resolve(path, dirfd);
-      const st = this.fs.stat(p, false);
-      if (!st) throw errno(E.ENOENT);
-      if ((st.mode & S_IFMT) !== S_IFLNK) throw errno(E.EINVAL);
-      target = this.fs.readlink(p);
+    const fdm = /^\/proc\/self\/fd\/(\d+)$/.exec(path);
+    if (path === '/proc/self/exe') target = this.proc.exePath;
+    else if (fdm) {
+      const f = this.fd(Number(fdm[1]));
+      target = f.path ?? (f instanceof PipeEnd ? `pipe:[${f.pipe.ino}]` : f instanceof Device ? `/dev/${f.name}` : '/dev/pts/0');
+    } else {
+      const node = this.lookup(this.resolve(path, dirfd), false);
+      if (!node.isLink) throw errno(E.EINVAL);
+      target = node.target;
     }
-    const bytes = new TextEncoder().encode(target).subarray(0, len);
+    const bytes = encoder.encode(target).subarray(0, len);
     this.copyOut(buf, bytes);
     return bytes.length;
   }
 
   sysGetdents64(fd, buf, len) {
     const f = this.fd(fd);
-    if (f.kind !== 'dir') throw errno(E.ENOTDIR);
-    if (!f.entries) f.entries = [{ name: '.', type: 4 }, { name: '..', type: 4 }, ...this.fs.readdir(f.path)];
+    if (!(f instanceof Directory)) throw errno(E.ENOTDIR);
+    if (!f.entries) f.entries = [{ name: '.', type: 4, ino: f.node.ino }, { name: '..', type: 4 }, ...this.fs.list(f.node)];
     const out = [];
     let used = 0;
     while (f.pos < f.entries.length) {
       const e = f.entries[f.pos];
-      const name = new TextEncoder().encode(e.name);
+      const name = encoder.encode(e.name);
       const reclen = (19 + name.length + 1 + 7) & ~7;
       if (used + reclen > len) { if (!used) throw errno(E.EINVAL); break; }
       const rec = new Uint8Array(reclen);
@@ -440,14 +1502,137 @@ export class Kernel {
     return used;
   }
 
+  /** The inode a path names, relative to a directory descriptor; an empty path names the descriptor itself with AT_EMPTY_PATH. */
+  pathNode(dirfd, pathPtr, follow, flags = 0) {
+    const path = pathPtr > 0 ? this.str(pathPtr) : '';
+    if (path === '' && (flags & AT_EMPTY_PATH || pathPtr <= 0)) return dirfd === AT_FDCWD ? this.lookup(this.proc.cwd) : this.fdNode(dirfd);
+    return this.lookup(this.resolve(path, dirfd), follow);
+  }
+
+  fdNode(fd) {
+    const f = this.fd(fd);
+    if (!f.node) throw errno(E.EINVAL);
+    return f.node;
+  }
+
+  sysTruncate(node, len) {
+    if (len < 0) throw errno(E.EINVAL);
+    if (node.isDir) throw errno(E.EISDIR);
+    if (!node.isFile) throw errno(E.EINVAL);
+    node.truncate(len);
+    return 0;
+  }
+
+  sysMkdir(dirfd, pathPtr, mode) {
+    this.fs.mkdir(this.resolve(this.str(pathPtr), dirfd), mode & ~this.proc.umask & 0o7777);
+    return 0;
+  }
+
+  sysMknod(dirfd, pathPtr, mode, dev) {
+    const type = mode & S_IFMT;
+    if (type && type !== S_IFREG && type !== 0o010000) throw errno(E.EPERM); // regular files and fifos only
+    this.fs.mknod(this.resolve(this.str(pathPtr), dirfd), (type || S_IFREG) | (mode & ~this.proc.umask & 0o7777), 0);
+    return 0;
+  }
+
+  sysUnlink(dirfd, pathPtr, flags) {
+    const AT_REMOVEDIR = 0x200;
+    const path = this.resolve(this.str(pathPtr), dirfd);
+    if (flags & AT_REMOVEDIR) this.fs.rmdir(path);
+    else this.fs.unlink(path);
+    return 0;
+  }
+
+  sysRename(olddir, oldPtr, newdir, newPtr, flags) {
+    const RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2;
+    if (flags & ~RENAME_NOREPLACE) throw errno(flags & RENAME_EXCHANGE ? E.EINVAL : E.EINVAL);
+    const from = this.resolve(this.str(oldPtr), olddir), to = this.resolve(this.str(newPtr), newdir);
+    if (flags & RENAME_NOREPLACE && this.fs.walk(to, false).node) throw errno(E.EEXIST);
+    this.fs.rename(from, to);
+    return 0;
+  }
+
+  sysLink(olddir, oldPtr, newdir, newPtr, flags) {
+    const AT_SYMLINK_FOLLOW = 0x400;
+    const from = this.resolve(this.str(oldPtr), olddir);
+    this.fs.link(flags & AT_SYMLINK_FOLLOW ? this.realpath(from) : from, this.resolve(this.str(newPtr), newdir));
+    return 0;
+  }
+
+  sysSymlink(targetPtr, dirfd, pathPtr) {
+    const target = this.str(targetPtr);
+    if (!target) throw errno(E.ENOENT);
+    this.fs.symlink(target, this.resolve(this.str(pathPtr), dirfd));
+    return 0;
+  }
+
+  sysChmod(node, mode) {
+    node.mode = (node.mode & S_IFMT) | (mode & 0o7777);
+    node.ctimeMs = this.now();
+    return 0;
+  }
+
+  sysChown(node, uid, gid) {
+    if (uid !== -1) node.uid = uid >>> 0;
+    if (gid !== -1) node.gid = gid >>> 0;
+    node.ctimeMs = this.now();
+    return 0;
+  }
+
+  sysUtimensat(dirfd, pathPtr, timesPtr, flags) {
+    const UTIME_NOW = (1 << 30) - 1, UTIME_OMIT = (1 << 30) - 2;
+    const node = this.pathNode(dirfd, pathPtr, !(flags & AT_SYMLINK_NOFOLLOW), pathPtr > 0 ? flags : AT_EMPTY_PATH);
+    const now = this.now();
+    let at = now, mt = now;
+    if (timesPtr > 0) {
+      const dv = new DataView(this.copyIn(timesPtr, 32).buffer);
+      const t = (o) => { const ns = Number(dv.getBigInt64(o + 8, true)); return ns === UTIME_NOW ? now : ns === UTIME_OMIT ? null : Number(dv.getBigInt64(o, true)) * 1000 + ns / 1e6; };
+      at = t(0); mt = t(16);
+    }
+    if (at !== null) node.atimeMs = at;
+    if (mt !== null) node.mtimeMs = mt;
+    node.ctimeMs = now;
+    return 0;
+  }
+
+  sysUtimes(pathPtr, timesPtr, utime) {
+    const node = this.pathNode(AT_FDCWD, pathPtr, true);
+    const now = this.now();
+    let at = now, mt = now;
+    if (timesPtr > 0) {
+      const dv = new DataView(this.copyIn(timesPtr, utime ? 16 : 32).buffer);
+      if (utime) { at = Number(dv.getBigInt64(0, true)) * 1000; mt = Number(dv.getBigInt64(8, true)) * 1000; }
+      else { at = Number(dv.getBigInt64(0, true)) * 1000 + Number(dv.getBigInt64(8, true)) / 1000; mt = Number(dv.getBigInt64(16, true)) * 1000 + Number(dv.getBigInt64(24, true)) / 1000; }
+    }
+    node.atimeMs = at; node.mtimeMs = mt; node.ctimeMs = now;
+    return 0;
+  }
+
   sysDup(fd) {
     return this.allocFd(this.fd(fd));
   }
 
-  sysDup2(fd, to) {
+  sysDup3(fd, to, flags, dup2) {
     const f = this.fd(fd);
-    if (fd !== to) this.fds.set(to, { d: f, cloexec: false });
+    if (fd === to) { if (dup2) return to; throw errno(E.EINVAL); }
+    if (to < 0 || to >= 1024 || flags & ~O_CLOEXEC) throw errno(E.EBADF);
+    this.installFd(this.proc, to, f, (flags & O_CLOEXEC) !== 0);
     return to;
+  }
+
+  sysPipe(ptr, flags) {
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK | 0o40000)) throw errno(E.EINVAL);
+    const pipe = new Pipe(this.nextIno++);
+    const cloexec = (flags & O_CLOEXEC) !== 0;
+    const r = this.allocFd(new PipeEnd(pipe, false, flags & O_NONBLOCK), 0, cloexec);
+    const w = this.allocFd(new PipeEnd(pipe, true, flags & O_NONBLOCK), 0, cloexec);
+    try {
+      this.copyOut(ptr, concat(u32le(r), u32le(w)));
+    } catch (e) {
+      this.closeFd(this.proc, r); this.closeFd(this.proc, w);
+      throw e;
+    }
+    return 0;
   }
 
   sysFcntl(fd, cmd, arg) {
@@ -457,20 +1642,101 @@ export class Kernel {
       case 0: case 1030: return this.allocFd(f, arg, cmd === 1030); // F_DUPFD, F_DUPFD_CLOEXEC
       case 1: return slot.cloexec ? 1 : 0;
       case 2: slot.cloexec = (arg & 1) !== 0; return 0;
-      case 3: return f.flags & ~O_CLOEXEC;
-      case 4: return 0;
+      case 3: return f.flags;
+      case 4: { const CHANGEABLE = O_APPEND | O_NONBLOCK; f.flags = (f.flags & ~CHANGEABLE) | (arg & CHANGEABLE); return 0; }
+      case 5: case 6: case 7: return 0; // locks always succeed
+      case 1031: return 65536; // F_GETPIPE_SZ
       default: throw errno(E.EINVAL);
     }
   }
 
-  sysIoctl(fd, req) {
-    this.fd(fd);
-    // No terminal yet: every descriptor is a pipe, file or /dev/null.
-    return -E.ENOTTY;
+  sysIoctl(fd, req, arg) {
+    const f = this.fd(fd);
+    const FIONREAD = 0x541b, FIONBIO = 0x5421, FIOCLEX = 0x5451, FIONCLEX = 0x5450;
+    switch (req) {
+      case FIONBIO: { const on = new DataView(this.copyIn(arg, 4).buffer).getInt32(0, true); f.flags = on ? f.flags | O_NONBLOCK : f.flags & ~O_NONBLOCK; return 0; }
+      case FIOCLEX: case FIONCLEX: this.fds.get(fd).cloexec = req === FIOCLEX; return 0;
+    }
+    if (f.ioctl) return f.ioctl(this, req, arg);
+    if (req === FIONREAD && (f instanceof PipeEnd || f instanceof RegularFile)) {
+      this.copyOut(arg, u32le(f instanceof PipeEnd ? f.pipe.size : Math.max(0, f.node.size - f.pos)));
+      return 0;
+    }
+    throw errno(E.ENOTTY);
+  }
+
+  pollOne(fd, events) {
+    const slot = this.fds.get(fd);
+    if (!slot) return POLLNVAL;
+    return slot.d.poll() & (events | POLLERR | POLLHUP);
+  }
+
+  sysPoll(fdsPtr, n, timeout) {
+    return this.doPoll(fdsPtr, n, timeout < 0 ? undefined : timeout);
+  }
+
+  sysPpoll(fdsPtr, n, tsPtr, maskPtr) {
+    return this.doPoll(fdsPtr, n, tsPtr > 0 ? this.readTimespec(tsPtr) : undefined, maskPtr);
+  }
+
+  doPoll(fdsPtr, n, timeout, maskPtr = 0) {
+    if (n < 0 || n > 1024) throw errno(E.EINVAL);
+    const b = this.copyIn(fdsPtr, n * 8);
+    const dv = new DataView(b.buffer);
+    let ready = 0;
+    for (let i = 0; i < n; i++) {
+      const fd = dv.getInt32(i * 8, true);
+      const rev = fd < 0 ? 0 : this.pollOne(fd, dv.getInt16(i * 8 + 4, true));
+      dv.setInt16(i * 8 + 6, rev, true);
+      if (rev) ready++;
+    }
+    if (ready || timeout === 0) { this.copyOut(fdsPtr, b); return ready; }
+    this.tempMask(maskPtr);
+    const until = timeout === undefined ? undefined : this.deadline(timeout);
+    if (until !== undefined && this.now() >= until) { this.copyOut(fdsPtr, b); return 0; }
+    return this.block(until);
+  }
+
+  /** ppoll and pselect6 run with a temporary signal mask, restored after any handler. */
+  tempMask(maskPtr) {
+    if (maskPtr <= 0) return;
+    const t = this.task;
+    const c = (t.call ??= {});
+    if (c.savedMask === undefined) { c.savedMask = t.sigmask; t.sigmask = this.readU64(maskPtr) & ~S.UNBLOCKABLE; }
+  }
+
+  sysSelect(n, rPtr, wPtr, ePtr, tPtr, pselect, sigPtr = 0) {
+    if (n < 0 || n > 1024) throw errno(E.EINVAL);
+    const bytes = Math.ceil(n / 64) * 8;
+    const sets = [rPtr, wPtr, ePtr].map((p) => (p > 0 ? this.copyIn(p, bytes) : null));
+    const out = sets.map((s) => (s ? new Uint8Array(s.length) : null));
+    let ready = 0;
+    for (let fd = 0; fd < n; fd++) {
+      const want = sets.map((s) => s && (s[fd >> 3] >> (fd & 7)) & 1);
+      if (!want.some(Boolean)) continue;
+      const rev = this.pollOne(fd, POLLIN | POLLOUT);
+      if (rev & POLLNVAL) throw errno(E.EBADF);
+      const got = [rev & (POLLIN | POLLHUP | POLLERR), rev & (POLLOUT | POLLERR), 0];
+      for (let i = 0; i < 3; i++) if (want[i] && got[i]) { out[i][fd >> 3] |= 1 << (fd & 7); ready++; }
+    }
+    let timeout;
+    if (tPtr > 0) {
+      const dv = new DataView(this.copyIn(tPtr, 16).buffer);
+      timeout = Number(dv.getBigInt64(0, true)) * 1000 + Number(dv.getBigInt64(8, true)) / (pselect ? 1e6 : 1e3);
+    }
+    const finish = () => { [rPtr, wPtr, ePtr].forEach((p, i) => { if (p > 0) this.copyOut(p, out[i]); }); return ready; };
+    if (ready || timeout === 0) return finish();
+    if (pselect && sigPtr > 0) {
+      const dv = new DataView(this.copyIn(sigPtr, 16).buffer);
+      this.tempMask(Number(dv.getBigUint64(0, true)));
+    }
+    const until = timeout === undefined ? undefined : this.deadline(timeout);
+    if (until !== undefined && this.now() >= until) return finish();
+    return this.block(until);
   }
 
   sysGetcwd(buf, len) {
-    const b = new TextEncoder().encode(this.cwd + '\0');
+    const b = encoder.encode(this.proc.cwd + '\0');
     if (b.length > len) throw errno(E.ERANGE);
     this.copyOut(buf, b);
     return b.length;
@@ -478,27 +1744,26 @@ export class Kernel {
 
   sysChdir(path) {
     const p = this.resolve(path);
-    const st = this.fs.stat(p, true);
-    if (!st) throw errno(E.ENOENT);
-    if ((st.mode & S_IFMT) !== S_IFDIR) throw errno(E.ENOTDIR);
-    this.cwd = p;
+    if (!this.lookup(p).isDir) throw errno(E.ENOTDIR);
+    this.proc.cwd = this.realpath(p);
     return 0;
   }
 
   // ---- memory ----
 
   sysBrk(addr) {
-    if (addr <= this.brkStart) return this.brk;
-    const oldTop = Math.ceil(this.brk / PAGE_SIZE) * PAGE_SIZE;
+    const p = this.proc;
+    if (addr <= p.brkStart) return p.brk;
+    const oldTop = Math.ceil(p.brk / PAGE_SIZE) * PAGE_SIZE;
     const newTop = Math.ceil(addr / PAGE_SIZE) * PAGE_SIZE;
     if (newTop > oldTop) {
-      for (let a = oldTop; a < newTop; a += PAGE_SIZE) if (this.mem.isMapped(a)) return this.brk;
+      if (this.mem.overlaps(oldTop, newTop - oldTop)) return p.brk;
       this.mem.map(oldTop, newTop - oldTop, PROT_READ | PROT_WRITE);
     } else if (newTop < oldTop) {
       this.mem.unmap(newTop, oldTop - newTop);
     }
-    this.brk = addr;
-    return this.brk;
+    p.brk = addr;
+    return p.brk;
   }
 
   sysMmap(addr, len, prot, flags, fd, off) {
@@ -507,38 +1772,64 @@ export class Kernel {
     let file = null;
     if (!(flags & MAP_ANONYMOUS)) {
       const f = this.fd(fd);
-      if (f.kind !== 'file') throw errno(E.EACCES);
-      if ((flags & 3) === MAP_SHARED && prot & PROT_WRITE) throw errno(E.EACCES); // read-only filesystem
-      file = f.data;
+      if (!(f instanceof RegularFile)) throw errno(f instanceof Device ? E.ENODEV : E.EACCES);
+      if ((flags & 3) === MAP_SHARED && prot & PROT_WRITE && !f.writable) throw errno(E.EACCES);
+      // A snapshot: shared writable mappings are not written back (an accepted limitation).
+      file = f.node.contents();
     }
+    const p = this.proc;
     let at;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
       if (addr % PAGE_SIZE) throw errno(E.EINVAL);
       if (flags & MAP_FIXED_NOREPLACE && this.mem.overlaps(addr, size)) throw errno(E.EEXIST);
       at = addr;
     } else {
-      at = this.mem.findFree(size, addr && addr % PAGE_SIZE === 0 && !this.mem.overlaps(addr, size) ? addr : this.mmapNext);
+      at = this.mem.findFree(size, addr && addr % PAGE_SIZE === 0 && !this.mem.overlaps(addr, size) ? addr : p.mmapNext);
       if (at < 0) throw errno(E.ENOMEM);
-      if (at >= this.mmapNext) this.mmapNext = at + size;
+      if (at >= p.mmapNext) p.mmapNext = at + size;
     }
     // File pages are copied on first touch, so mapping a large library costs
     // only the pages the program uses.
     this.mem.map(at, size, prot, file, off);
-    this.cpu?.flushCache();
     return at;
   }
 
   sysMunmap(addr, len) {
     if (addr % PAGE_SIZE || len <= 0) throw errno(E.EINVAL);
     this.mem.unmap(addr, len);
-    this.cpu?.flushCache();
     return 0;
+  }
+
+  sysMremap(addr, oldLen, newLen, flags, newAddr) {
+    const MREMAP_MAYMOVE = 1, MREMAP_FIXED = 2;
+    if (addr % PAGE_SIZE || newLen <= 0 || flags & ~3 || (flags & MREMAP_FIXED && !(flags & MREMAP_MAYMOVE))) throw errno(E.EINVAL);
+    const mem = this.mem;
+    const oldSize = Math.ceil(oldLen / PAGE_SIZE) * PAGE_SIZE, newSize = Math.ceil(newLen / PAGE_SIZE) * PAGE_SIZE;
+    const vma = mem.vmaAt(addr);
+    if (!vma || !mem.isMapped(addr, oldSize)) throw errno(E.EFAULT);
+    if (!(flags & MREMAP_FIXED)) {
+      if (newSize <= oldSize) { if (newSize < oldSize) mem.unmap(addr + newSize, oldSize - newSize); return addr; }
+      if (!mem.overlaps(addr + oldSize, newSize - oldSize)) {
+        mem.widen(addr + oldSize, newSize - oldSize, vma.prot);
+        return addr;
+      }
+      if (!(flags & MREMAP_MAYMOVE)) throw errno(E.ENOMEM);
+    }
+    const at = flags & MREMAP_FIXED ? newAddr : mem.findFree(newSize, this.proc.mmapNext);
+    if (at < 0) throw errno(E.ENOMEM);
+    if (!(flags & MREMAP_FIXED) && at >= this.proc.mmapNext) this.proc.mmapNext = at + newSize;
+    const keep = Math.min(oldSize, newSize);
+    const pages = [];
+    for (let a = 0; a < keep; a += PAGE_SIZE) pages.push(mem.pageData(addr + a, 0).slice());
+    mem.map(at, newSize, vma.prot);
+    pages.forEach((d, i) => mem.data.set((at + i * PAGE_SIZE) / PAGE_SIZE, d));
+    mem.unmap(addr, oldSize);
+    return at;
   }
 
   sysMprotect(addr, len, prot) {
     if (addr % PAGE_SIZE) throw errno(E.EINVAL);
     if (!this.mem.protect(addr, Math.ceil(len / PAGE_SIZE) * PAGE_SIZE, prot)) throw errno(E.ENOMEM);
-    this.cpu?.flushCache();
     return 0;
   }
 
@@ -548,7 +1839,7 @@ export class Kernel {
     return 0;
   }
 
-  // ---- process ----
+  // ---- information ----
 
   sysArchPrctl(code, addr) {
     const ARCH_SET_GS = 0x1001, ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003, ARCH_GET_GS = 0x1004;
@@ -561,54 +1852,32 @@ export class Kernel {
     }
   }
 
-  sysSigaction(sig, act, oldact) {
-    if (sig < 1 || sig > 64 || sig === 9 || sig === 19) throw errno(E.EINVAL);
-    if (oldact > 0) this.copyOut(oldact, this.sigactions.get(sig) ?? new Uint8Array(32));
-    if (act > 0) this.sigactions.set(sig, this.copyIn(act, 32));
-    return 0;
-  }
-
-  sysSigprocmask(how, set, oldset) {
-    if (oldset > 0) this.copyOut(oldset, u64le(this.sigmask));
-    if (set > 0) {
-      const v = new DataView(this.copyIn(set, 8).buffer).getBigUint64(0, true);
-      if (how === 0) this.sigmask |= v;
-      else if (how === 1) this.sigmask &= ~v;
-      else if (how === 2) this.sigmask = v;
-      else throw errno(E.EINVAL);
-    }
-    return 0;
-  }
-
-  sysKill(sig) {
-    if (sig === 0) return 0;
-    // No handlers run yet: a signal sent to ourselves terminates with it.
-    throw new Fault(SIGNAL_NAMES[sig] ?? `SIG${sig}`, null, `killed by signal ${sig}`);
-  }
-
-  sysFutex() {
-    // Single-threaded: a wait would never be woken, a wake has no waiters.
-    const op = this.argInt(1) & 0x7f;
-    if (op === 1) return 0; // FUTEX_WAKE
-    return -E.EAGAIN;
-  }
-
   sysPrctl(option, arg) {
-    const PR_SET_NAME = 15, PR_GET_NAME = 16;
-    if (option === PR_SET_NAME) { this.comm = this.copyIn(arg, null).subarray(0, 15); return 0; }
-    if (option === PR_GET_NAME) { const b = new Uint8Array(16); b.set(this.comm ?? new TextEncoder().encode('weblinux')); this.copyOut(arg, b); return 0; }
-    throw errno(E.EINVAL);
+    const PR_SET_PDEATHSIG = 1, PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16;
+    switch (option) {
+      case PR_SET_NAME: this.proc.comm = utf8(this.copyIn(arg, 16)).split('\0')[0].slice(0, 15); return 0;
+      case PR_GET_NAME: { const b = new Uint8Array(16); b.set(encoder.encode(this.proc.comm).subarray(0, 15)); this.copyOut(arg, b); return 0; }
+      case PR_SET_PDEATHSIG: case PR_SET_DUMPABLE: return 0;
+      case PR_GET_DUMPABLE: return 1;
+      default: throw errno(E.EINVAL);
+    }
+  }
+
+  sysCapget(dataPtr) {
+    if (dataPtr > 0) this.copyOut(dataPtr, new Uint8Array(24));
+    return 0;
   }
 
   sysUname(buf) {
     const fields = ['Linux', 'weblinux', '6.1.0', '#1 SMP weblinux', 'x86_64', '(none)'];
     const b = new Uint8Array(65 * 6);
-    fields.forEach((s, i) => b.set(new TextEncoder().encode(s), i * 65));
+    fields.forEach((s, i) => b.set(encoder.encode(s), i * 65));
     this.copyOut(buf, b);
     return 0;
   }
 
   sysPrlimit(resource, newp, oldp) {
+    if (resource < 0 || resource > 15) throw errno(E.EINVAL);
     if (oldp > 0) {
       const RLIMIT_STACK = 3, RLIMIT_NOFILE = 7;
       let cur = M64, max = M64;
@@ -617,6 +1886,28 @@ export class Kernel {
       this.copyOut(oldp, concat(u64le(cur), u64le(max)));
     }
     return 0;
+  }
+
+  sysGetrusage(who, ptr) {
+    const b = new Uint8Array(144);
+    const dv = new DataView(b.buffer);
+    // User time from the instruction count, at a nominal 100 million per second.
+    const insns = who === 0 ? [...this.proc.tasks].reduce((s, t) => s + t.insns, 0) : who === 1 ? this.task.insns : 0;
+    const us = Math.floor(insns / 100);
+    dv.setBigInt64(0, BigInt(Math.floor(us / 1e6)), true);
+    dv.setBigInt64(8, BigInt(us % 1e6), true);
+    dv.setBigInt64(32, 4096n, true); // ru_maxrss in KB
+    this.copyOut(ptr, b);
+    return 0;
+  }
+
+  sysTimes(ptr) {
+    const ticks = Math.floor((this.now() - this.boot) / 10) + 1;
+    if (ptr > 0) {
+      const insns = [...this.proc.tasks].reduce((s, t) => s + t.insns, 0);
+      this.copyOut(ptr, concat(u64le(BigInt(Math.floor(insns / 1e6))), u64le(0n), u64le(0n), u64le(0n)));
+    }
+    return ticks;
   }
 
   sysGettimeofday(tv) {
@@ -629,51 +1920,54 @@ export class Kernel {
 
   sysClockGettime(clock, tp) {
     if (clock < 0 || clock > 11) throw errno(E.EINVAL);
-    const ms = this.now();
-    this.copyOut(tp, concat(u64le(BigInt(Math.floor(ms / 1000))), u64le(BigInt(Math.floor((ms % 1000) * 1e6)))));
+    // Monotonic and boot-time clocks count from boot; process and thread CPU
+    // clocks from the instruction count; the rest are the wall clock.
+    this.copyOut(tp, this.timespec(this.clockNow(clock)));
     return 0;
   }
 
-  sysGetrandom(buf, len) {
-    const b = new Uint8Array(len);
-    for (let i = 0; i < len; i++) b[i] = this.random32() & 0xff;
-    this.copyOut(buf, b);
-    return len;
+  /** A clock's reading in ms. Monotonic and boot-time clocks start 1 s after boot. */
+  clockNow(clock) {
+    if (clock === 1 || clock === 4 || clock === 7) return this.now() - this.boot + 1000;
+    if (clock === 2 || clock === 3) return this.task.insns / 1e5;
+    return this.now();
+  }
+
+  sysSchedGetaffinity(len, p) {
+    if (len < 8) throw errno(E.EINVAL);
+    this.copyOut(p, u64le(1n)); // one CPU
+    return 8;
   }
 
   sysSysinfo(buf) {
     const b = new Uint8Array(112);
     const dv = new DataView(b.buffer);
-    dv.setBigUint64(0, 1000n, true);            // uptime
+    dv.setBigUint64(0, BigInt(Math.floor((this.now() - this.boot) / 1000) + 1), true); // uptime
     dv.setBigUint64(32, 2n << 30n, true);       // totalram
     dv.setBigUint64(40, 1n << 30n, true);       // freeram
-    dv.setUint16(80, 1, true);                  // procs
+    dv.setUint16(80, this.tasks.length, true);  // procs
     dv.setUint32(104, 1, true);                 // mem_unit
     this.copyOut(buf, b);
     return 0;
   }
 }
 
-export const SIGNAL_NAMES = { 1: 'SIGHUP', 2: 'SIGINT', 3: 'SIGQUIT', 4: 'SIGILL', 5: 'SIGTRAP', 6: 'SIGABRT', 7: 'SIGBUS', 8: 'SIGFPE', 9: 'SIGKILL', 11: 'SIGSEGV', 13: 'SIGPIPE', 14: 'SIGALRM', 15: 'SIGTERM' };
-
-class Errno extends Error {
-  constructor(code) { super(`errno ${code}`); this.code = code; }
+/** The device a path names, if it is one of ours. */
+function devName(path) {
+  const m = /^\/dev\/(null|zero|full|random|urandom)$/.exec(path);
+  return m ? m[1] : null;
 }
-function errno(code) { return new Errno(code); }
 
-export function normalize(path) {
-  const out = [];
-  for (const part of path.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') out.pop();
-    else out.push(part);
-  }
-  return '/' + out.join('/');
-}
 
 function u64le(v) {
   const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, v), true);
+  new DataView(b.buffer).setBigUint64(0, BigInt.asUintN(64, BigInt(v)), true);
+  return b;
+}
+
+function u32le(v) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v >>> 0, true);
   return b;
 }
 
@@ -685,5 +1979,5 @@ function concat(...parts) {
   return out;
 }
 
-const decoder = new TextDecoder();
+const decoder = new TextDecoder(), encoder = new TextEncoder();
 function utf8(bytes) { return decoder.decode(bytes); }

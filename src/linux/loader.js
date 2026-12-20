@@ -44,27 +44,27 @@ export function mapElf(mem, bytes, base) {
  * @param {object} p
  * @param {import('../memory.js').Memory} p.mem
  * @param {import('../x86/cpu.js').CPU} p.cpu
- * @param {import('./kernel.js').Kernel} p.kernel
+ * @param {import('./kernel.js').Kernel} p.kernel for the filesystem and random bytes
+ * @param {object} [p.proc] receives `brk`, the end of the executable
  * @param {Uint8Array} p.bytes executable
  * @param {string} p.path path of the executable, for AT_EXECFN and /proc/self/exe
  * @param {string[]} p.argv
  * @param {string[]} p.env
  */
-export function loadProgram({ mem, cpu, kernel, bytes, path, argv, env }) {
+export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) {
   const exe = mapElf(mem, bytes, EXEC_BASE);
   let entry = Number(exe.elf.header.entry) + exe.base;
   let interpBase = 0;
   if (exe.elf.interp) {
     const interpPath = exe.elf.interp;
     const st = kernel.fs.stat(interpPath, true);
-    if (!st) throw new Error(`interpreter ${interpPath} not found`);
+    if (!st) throw Object.assign(new Error(`interpreter ${interpPath} not found`), { errno: 2 });
     const interp = mapElf(mem, kernel.fs.readFile(interpPath), INTERP_BASE);
     interpBase = interp.base;
     entry = Number(interp.elf.header.entry) + interp.base;
   }
 
-  kernel.brkStart = kernel.brk = exe.end;
-  kernel.exePath = kernel.realpath(path);
+  if (proc) proc.brk = exe.end;
 
   // Program headers: from PT_PHDR if present, else inside the first segment.
   const phdrSeg = exe.elf.segments.find((s) => s.type === PT_PHDR);

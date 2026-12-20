@@ -8,7 +8,7 @@
 // missing one.
 
 import { decode, MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
-import { Fault, PROT_EXEC, PAGE_SIZE } from '../memory.js';
+import { Fault, PROT_EXEC, PROT_WRITE, PAGE_SIZE } from '../memory.js';
 import { execSSE } from './sse.js';
 import { X87 } from './x87.js';
 
@@ -29,6 +29,11 @@ for (let i = 0; i < 256; i++) {
 }
 
 const USER_LIMIT = 0x800000000000n;
+const VSYSCALL = 0xffffffffff600000n;
+// rip values at or above this mark the vsyscall page. No user address is this high.
+const VSYSCALL_RIP = 2 ** 52;
+// gettimeofday, time, getcpu
+const VSYSCALL_NR = { 0x000: 96, 0x400: 201, 0x800: 309 };
 
 export const REG_NAMES = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'];
 export const RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
@@ -75,30 +80,35 @@ export class CPU {
     this.onSyscall = null;
     /** Called for cpuid with (leaf, subleaf); returns [eax, ebx, ecx, edx] or null for the default. */
     this.onCpuid = null;
-    this.cache = new Map();
-    this.cachedPages = new Set();
-    mem.onCodeWrite = (page) => this.invalidatePage(page);
     this.tmp = new Uint8Array(16);
     this.tmp2 = new Uint8Array(16);
   }
 
-  invalidatePage(page) {
-    if (!this.cachedPages.has(page)) return;
-    for (const addr of this.cache.keys()) if (Math.floor(addr / PAGE_SIZE) === page) this.cache.delete(addr);
-    this.cachedPages.delete(page);
+  /** Drop every cached decoding (after the memory changed behind our back). */
+  flushCache() {
+    this.mem.flushCode();
   }
 
-  /** Drop every cached decoding (after munmap or mprotect). */
-  flushCache() {
-    this.cache.clear();
-    this.cachedPages.clear();
+  /** A copy of this CPU's state running on `mem`, for fork and clone. */
+  clone(mem) {
+    const c = new CPU(mem);
+    c.r = this.r.slice();
+    c.rip = this.rip;
+    c.flags = this.flags;
+    c.fsBase = this.fsBase;
+    c.gsBase = this.gsBase;
+    c.loadFxImage(this.fxImage());
+    c.onSyscall = this.onSyscall;
+    c.onCpuid = this.onCpuid;
+    return c;
   }
 
   // ---- fetch and decode ----
 
   fetch(rip) {
-    let insn = this.cache.get(rip);
+    let insn = this.mem.code.get(rip);
     if (insn) return insn;
+    if (rip >= VSYSCALL_RIP) return { map: -1, len: 0, vsyscall: rip - VSYSCALL_RIP };
     const buf = this.tmp;
     let n = 0;
     try {
@@ -112,8 +122,7 @@ export class CPU {
       throw new Fault('SIGILL', rip, `invalid instruction at 0x${rip.toString(16)}`);
     }
     insn.bytes = buf.slice(0, insn.len);
-    this.cache.set(rip, insn);
-    this.cachedPages.add(Math.floor(rip / PAGE_SIZE));
+    this.mem.addCode(rip, insn);
     return insn;
   }
 
@@ -335,7 +344,23 @@ export class CPU {
   // ---- branches ----
 
   jump(target) {
-    this.rip = this.addr(target);
+    target &= M64;
+    if (target >> 12n === VSYSCALL >> 12n) this.rip = VSYSCALL_RIP + Number(target & 0xfffn);
+    else this.rip = this.addr(target);
+  }
+
+  /**
+   * The legacy vsyscall page: three fixed entry points that old binaries and
+   * some Java launchers call. Linux emulates them as a system call followed
+   * by a return, and so do we. The page cannot be mapped (it is far above any
+   * memory the browser can provide), so `jump` sends rip to a marker range.
+   */
+  vsyscall(off, rip) {
+    const nr = VSYSCALL_NR[off];
+    if (nr === undefined) throw new Fault('SIGSEGV', null, `bad vsyscall entry at 0xffffffffff60${off.toString(16).padStart(4, '0')}`);
+    this.r[RAX] = BigInt(nr);
+    this.onSyscall(this);
+    this.jump(this.pop());
   }
 
   relTarget(insn) {
@@ -395,7 +420,7 @@ export class CPU {
   writeXmmM(insn, src, size = 16) {
     if (insn.mod === 3) { this.xmm.set(src.subarray(0, 16), insn.rm * 16); return; }
     const a = this.ea(insn);
-    this.mem.page(a, 2); this.mem.page(a + size - 1, 2);
+    this.mem.page(a, PROT_WRITE); this.mem.page(a + size - 1, PROT_WRITE);
     for (let i = 0; i < size; i++) this.mem.write8(a + i, src[i]);
   }
 
@@ -407,6 +432,7 @@ export class CPU {
 
   exec(insn, rip) {
     if (insn.vex) throw new Unimplemented(insn, insn.bytes, rip);
+    if (insn.map === -1) return this.vsyscall(insn.vsyscall, rip);
     if (insn.map === MAP_1BYTE) return this.exec1(insn, rip);
     if (insn.map === MAP_0F) return this.exec0F(insn, rip);
     if (insn.map === MAP_0F38) return this.exec0F38(insn, rip);
@@ -439,13 +465,23 @@ export class CPU {
     switch (op) {
       case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: {
         const n = (op & 7) | (insn.rexB << 3);
-        if (insn.opsize) throw new Unimplemented(insn, insn.bytes, rip);
+        if (insn.opsize) { // pushw
+          const sp = (this.r[RSP] - 2n) & M64;
+          this.mem.write16(this.addr(sp), Number(this.r[n] & 0xffffn));
+          this.r[RSP] = sp;
+          return;
+        }
         this.push(this.r[n]);
         return;
       }
       case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
         const n = (op & 7) | (insn.rexB << 3);
-        if (insn.opsize) throw new Unimplemented(insn, insn.bytes, rip);
+        if (insn.opsize) { // popw
+          const v = BigInt(this.mem.read16(this.addr(this.r[RSP])));
+          this.r[RSP] = (this.r[RSP] + 2n) & M64;
+          this.r[n] = (this.r[n] & ~0xffffn) | v;
+          return;
+        }
         this.r[n] = this.pop();
         return;
       }
@@ -571,6 +607,15 @@ export class CPU {
         return;
       }
       case 0xe9: case 0xeb: this.jump(this.relTarget(insn)); return;
+      case 0xe0: case 0xe1: case 0xe2: case 0xe3: { // loopne, loope, loop, jrcxz
+        const am = insn.adsize ? 0xffffffffn : M64;
+        let c = this.r[RCX] & am;
+        if (op !== 0xe3) { c = (c - 1n) & am; this.r[RCX] = insn.adsize ? c : (this.r[RCX] & ~am) | c; }
+        const zf = (this.flags & ZF) !== 0;
+        const taken = op === 0xe3 ? c === 0n : c !== 0n && (op === 0xe2 || (op === 0xe1 ? zf : !zf));
+        if (taken) this.jump(this.relTarget(insn));
+        return;
+      }
       case 0xf4: throw new Fault('SIGSEGV', rip, 'hlt in user mode');
       case 0xf5: this.flags ^= CF; return;
       case 0xf6: case 0xf7: return this.group3(insn, op === 0xf6 ? 1 : sz, rip);
@@ -680,7 +725,11 @@ export class CPU {
       case 0xa3: case 0xab: case 0xb3: case 0xbb: case 0xba: return this.bitTest(insn, rip);
       case 0xa4: case 0xa5: case 0xac: case 0xad: { // shld / shrd
         const count = (op & 1 ? Number(this.r[RCX] & 0xffn) : Number(insn.imm & 0xffn)) & (sz === 8 ? 63 : 31);
-        if (count === 0) return;
+        if (count === 0) {
+          // No flags change, but a 32-bit register destination is still written, clearing its top half.
+          if (sz === 4 && insn.mod === 3) this.setReg(insn.rm, 4, this.getReg(insn.rm, 4, insn), insn);
+          return;
+        }
         const bits = BigInt(sz * 8), m = MASK[sz], c = BigInt(count);
         const a = this.readRM(insn, sz), b = this.getReg(insn.reg, sz, insn);
         let r, cf;
@@ -714,7 +763,39 @@ export class CPU {
         const acc = this.r[RAX] & MASK[size];
         this.alu(7, size, acc, dst);
         if (acc === dst) this.writeRM(insn, size, this.getReg(insn.reg, size, insn));
-        else { this.writeRM(insn, size, dst); this.setReg(RAX, size, dst, insn); }
+        else {
+          // Memory is written back unchanged (a locked read-modify-write); a register is left alone.
+          if (insn.mod !== 3) this.writeRM(insn, size, dst);
+          this.setReg(RAX, size, dst, insn);
+        }
+        return;
+      }
+      case 0xc7: { // cmpxchg8b, cmpxchg16b
+        if ((insn.reg & 7) !== 1 || insn.mod === 3) break;
+        const a = this.ea(insn);
+        if (insn.rexW) {
+          if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned cmpxchg16b');
+          const lo = this.mem.read64(a), hi = this.mem.read64(a + 8);
+          this.mem.page(a, PROT_WRITE); this.mem.page(a + 15, PROT_WRITE); // locked: faults as a write either way
+          if (lo === this.r[RAX] && hi === this.r[RDX]) {
+            this.mem.write64(a, this.r[RBX]); this.mem.write64(a + 8, this.r[RCX]);
+            this.flags |= ZF;
+          } else {
+            this.r[RAX] = lo; this.r[RDX] = hi;
+            this.flags &= ~ZF;
+          }
+        } else {
+          const v = this.mem.read64(a);
+          const cmp = ((this.r[RDX] & 0xffffffffn) << 32n) | (this.r[RAX] & 0xffffffffn);
+          this.mem.page(a, PROT_WRITE);
+          if (v === cmp) {
+            this.mem.write64(a, ((this.r[RCX] & 0xffffffffn) << 32n) | (this.r[RBX] & 0xffffffffn));
+            this.flags |= ZF;
+          } else {
+            this.r[RAX] = v & 0xffffffffn; this.r[RDX] = v >> 32n;
+            this.flags &= ~ZF;
+          }
+        }
         return;
       }
       case 0xb6: this.setReg(insn.reg, sz, this.readRM(insn, 1), insn); return;
@@ -805,24 +886,32 @@ export class CPU {
   }
 
   // 512-byte FXSAVE area: control and status words, MXCSR, x87 registers, xmm0-15.
-  fxsave(a) {
-    if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
+  fxImage() {
     const b = new Uint8Array(512);
     const dv = new DataView(b.buffer);
     this.x87.save(b);
     dv.setUint32(24, this.mxcsr, true);
     dv.setUint32(28, 0xffff, true); // MXCSR_MASK
     b.set(this.xmm, 160);
-    this.mem.page(a, 2); this.mem.page(a + 511, 2);
-    this.mem.writeBytes(a, b);
+    return b;
+  }
+
+  loadFxImage(b) {
+    this.x87.restore(b);
+    this.mxcsr = new DataView(b.buffer, b.byteOffset).getUint32(24, true) & 0xffff;
+    this.xmm.set(b.subarray(160, 416));
+  }
+
+  fxsave(a) {
+    if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
+    this.mem.page(a, PROT_WRITE); this.mem.page(a + 511, PROT_WRITE);
+    // Bytes 416 to 511 are reserved or free for software: the processor leaves them alone.
+    this.mem.writeBytes(a, this.fxImage().subarray(0, 416));
   }
 
   fxrstor(a) {
     if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxrstor');
-    const b = this.mem.readBytes(a, 512);
-    this.x87.restore(b);
-    this.mxcsr = new DataView(b.buffer).getUint32(24, true);
-    this.xmm.set(b.subarray(160, 416));
+    this.loadFxImage(this.mem.readBytes(a, 512));
   }
 
   /** cpuid(1).edx, which Linux passes to programs as AT_HWCAP. */

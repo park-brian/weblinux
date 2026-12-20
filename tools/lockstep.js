@@ -5,6 +5,9 @@
 //   node tools/lockstep.js [-x] [-n MAX_STEPS] PROGRAM [ARGS...]
 //
 //   -x   also compare xmm registers and MXCSR
+//   -c   make cpuid fault natively and answer it from the interpreter's
+//        table, so glibc and other programs that check the processor
+//        choose the same code on both sides (needs CPUID faulting)
 //
 // Needs build/stepper (cc -O2 -o build/stepper tools/native/stepper.c).
 // The interpreter starts from a copy of the native process at its first
@@ -19,7 +22,9 @@
 // interpreter's baseline CPU would not.
 
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Memory, Fault } from '../src/memory.js';
 import { CPU, opcodeKey, REG_NAMES, CF, PF, AF, ZF, SF, OF, DF } from '../src/x86/cpu.js';
@@ -31,10 +36,25 @@ while (args[0]?.startsWith('-')) {
   const a = args.shift();
   if (a === '-x') { withFp = true; stepperArgs.push('-x'); }
   else if (a === '-n') stepperArgs.push('-n', args.shift());
+  else if (a === '-c') stepperArgs.push('-c', cpuidTable());
 }
-if (!args.length) { console.error('usage: lockstep.js [-x] [-n MAX_STEPS] PROGRAM [ARGS...]'); process.exit(2); }
+if (!args.length) { console.error('usage: lockstep.js [-x] [-c] [-n MAX_STEPS] PROGRAM [ARGS...]'); process.exit(2); }
 const stepper = fileURLToPath(new URL('../build/stepper', import.meta.url));
 if (!existsSync(stepper)) { console.error(`missing ${stepper}: cc -O2 -o build/stepper tools/native/stepper.c`); process.exit(2); }
+
+/** Writes the interpreter's cpuid answers as the stepper's table file. */
+function cpuidTable() {
+  const c = new CPU(new Memory()), rows = [];
+  const leaves = [0, 1, 2, 3, 4, 5, 6, 7, 0xb, 0xd, 0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004, 0x80000005, 0x80000006, 0x80000007, 0x80000008];
+  for (const leaf of leaves) for (let sub = 0; sub < 8; sub++) {
+    c.r[0] = BigInt(leaf); c.r[1] = BigInt(sub);
+    c.cpuid();
+    rows.push(leaf, sub, ...[0, 3, 1, 2].map((i) => Number(c.r[i])));
+  }
+  const file = join(mkdtempSync(join(tmpdir(), 'lockstep-')), 'cpuid');
+  writeFileSync(file, new Uint32Array(rows));
+  return file;
+}
 
 // user_regs_struct field order -> our register numbers
 const NATIVE_ORDER = ['r15', 'r14', 'r13', 'r12', 'rbp', 'rbx', 'r11', 'r10', 'r9', 'r8', 'rax', 'rcx', 'rdx', 'rsi', 'rdi', 'orig_rax', 'rip', 'cs', 'eflags', 'rsp', 'ss', 'fs_base', 'gs_base', 'ds', 'es', 'fs', 'gs'];

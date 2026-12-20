@@ -46,10 +46,52 @@ export class Memory {
     this.lastPageNo = -1;
     this.lastData = null;
     this.lastProt = 0;
-    /** Called with a page number when a store hits an executable page. */
-    this.onCodeWrite = null;
+    /** Decoded instructions by address, shared by every thread of the address space. */
+    this.code = new Map();
+    this.codePages = new Map();
     /** Touched pages allowed before the process is killed as out of memory. */
     this.maxPages = (512 << 20) / PAGE_SIZE;
+    /** Number of processes and vfork children using this address space. */
+    this.users = 1;
+  }
+
+  /** A private copy for fork. File-backed pages not yet touched stay lazy. */
+  clone() {
+    const m = new this.constructor();
+    m.vmas = this.vmas.map((v) => ({ ...v }));
+    for (const [no, d] of this.data) m.data.set(no, d.slice());
+    m.maxPages = this.maxPages;
+    return m;
+  }
+
+  /** Cache a decoded instruction, indexed by the pages its bytes occupy. */
+  addCode(addr, insn) {
+    this.code.set(addr, insn);
+    const first = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + insn.len - 1) / PAGE_SIZE);
+    for (let p = first; p <= last; p++) {
+      const list = this.codePages.get(p);
+      if (list) list.push(addr); else this.codePages.set(p, [addr]);
+    }
+  }
+
+  /** Called when a store hits an executable page: drop decodings from it. */
+  onCodeWrite(page) {
+    const list = this.codePages.get(page);
+    if (!list) return;
+    for (const addr of list) this.code.delete(addr);
+    this.codePages.delete(page);
+  }
+
+  /** Drop cached decodings of [start, end), after a mapping change there. */
+  flushCode(start = 0, end = Infinity) {
+    if (!this.code.size) return;
+    if (end === Infinity) { this.code.clear(); this.codePages.clear(); return; }
+    const first = Math.floor(start / PAGE_SIZE), last = Math.ceil(end / PAGE_SIZE);
+    if (last - first < this.codePages.size) {
+      for (let p = first; p < last; p++) this.onCodeWrite(p);
+    } else {
+      for (const p of [...this.codePages.keys()]) if (p >= first && p < last) this.onCodeWrite(p);
+    }
   }
 
   vmaAt(addr) {
@@ -136,6 +178,7 @@ export class Memory {
     this.dropData(addr, end);
     this.insert(file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot });
     this.lastPageNo = -1;
+    this.flushCode(addr, end);
   }
 
   unmap(addr, len) {
@@ -143,6 +186,7 @@ export class Memory {
     this.carve(addr, end);
     this.dropData(addr, end);
     this.lastPageNo = -1;
+    this.flushCode(addr, end);
   }
 
   /** Change protection; false if any part of the range is unmapped. */
@@ -153,6 +197,7 @@ export class Memory {
     this.carve(addr, end);
     for (const v of touched) this.insert({ ...slice(v, Math.max(v.start, addr), Math.min(v.end, end)), prot });
     this.lastPageNo = -1;
+    this.flushCode(addr, end);
     return true;
   }
 
@@ -216,8 +261,10 @@ export class Memory {
 
   /** Zero a range in place (MADV_DONTNEED). */
   zero(addr, len) {
-    this.dropData(Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE);
+    const start = Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    this.dropData(start, end);
     this.lastPageNo = -1;
+    this.flushCode(start, end);
   }
 
   // ---- bulk access, ignoring permissions (loader and kernel validate first) ----
@@ -226,7 +273,7 @@ export class Memory {
     let i = 0;
     while (i < bytes.length) {
       const d = this.pageData(addr + i, 0);
-      if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor((addr + i) / PAGE_SIZE));
+      if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor((addr + i) / PAGE_SIZE));
       const off = (addr + i) & PAGE_MASK;
       const n = Math.min(PAGE_SIZE - off, bytes.length - i);
       d.set(bytes.subarray(i, i + n), off);
@@ -248,14 +295,27 @@ export class Memory {
   }
 
   /** Read a NUL-terminated string (bytes, without the NUL). */
+  /** The bytes before the first NUL, or null if there is none within `max` bytes. */
   readCString(addr, max = 4096) {
-    const out = [];
-    for (let i = 0; i < max; i++) {
-      const b = this.read8(addr + i);
-      if (b === 0) break;
-      out.push(b);
+    const parts = [];
+    let total = 0;
+    while (total < max) {
+      const d = this.pageData(addr + total, PROT_READ);
+      const off = (addr + total) & PAGE_MASK;
+      const chunk = d.subarray(off, off + Math.min(PAGE_SIZE - off, max - total));
+      const nul = chunk.indexOf(0);
+      if (nul >= 0) {
+        parts.push(chunk.subarray(0, nul));
+        total += nul;
+        const out = new Uint8Array(total);
+        let o = 0;
+        for (const p of parts) { out.set(p, o); o += p.length; }
+        return out;
+      }
+      parts.push(chunk);
+      total += chunk.length;
     }
-    return Uint8Array.from(out);
+    return null;
   }
 
   // ---- checked scalar access (interpreter) ----
@@ -296,7 +356,7 @@ export class Memory {
 
   write8(addr, v) {
     const d = this.pageData(addr, PROT_WRITE);
-    if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+    if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
     d[addr & PAGE_MASK] = v;
   }
 
@@ -309,7 +369,7 @@ export class Memory {
     const off = addr & PAGE_MASK;
     if (off <= PAGE_SIZE - 4) {
       const d = this.pageData(addr, PROT_WRITE);
-      if (this.lastProt & PROT_EXEC && this.onCodeWrite) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+      if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
       d[off] = v; d[off + 1] = v >>> 8; d[off + 2] = v >>> 16; d[off + 3] = v >>> 24;
       return;
     }
@@ -329,8 +389,9 @@ export class Memory {
   write(addr, size, v) {
     switch (size) {
       case 1: return this.write8(addr, Number(v & 0xffn));
-      case 2: this.page(addr + 1, PROT_WRITE); return this.write16(addr, Number(v & 0xffffn));
-      case 4: this.page(addr + 3, PROT_WRITE); return this.write32(addr, Number(v & 0xffffffffn));
+      // Check both ends first, so a fault leaves memory unchanged and reports the first byte.
+      case 2: this.page(addr, PROT_WRITE); this.page(addr + 1, PROT_WRITE); return this.write16(addr, Number(v & 0xffffn));
+      case 4: this.page(addr, PROT_WRITE); this.page(addr + 3, PROT_WRITE); return this.write32(addr, Number(v & 0xffffffffn));
       case 8: return this.write64(addr, v);
       default: throw new Error(`bad size ${size}`);
     }

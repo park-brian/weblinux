@@ -10,6 +10,6 @@
   "scripts": {
     "test": "node --test",
     "verify:decode": "node tools/verify-decode.js /usr/bin",
-    "verify:run": "node tools/verify-run.js test/corpus/cases.json"
+    "verify:run": "node tools/verify-run.js test/cases.json"
   }
 }
