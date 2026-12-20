@@ -133,4 +133,4 @@ Another 96 programs passed while calling `statfs`, which returns `ENOSYS`.
 - Lockstep was run only on static musl programs. A glibc program would choose
   AVX code from the real processor's `cpuid`. That could be fixed with CPUID
   faulting (`arch_prctl(ARCH_SET_CPUID, 0)`) in the stepper, which this note did not try.
-- The GitHub Actions workflow is written but has not run yet.
+- The GitHub Actions workflow passed on its first run: unit tests, run cases, lockstep and the decoder sample on ubuntu-24.04.
