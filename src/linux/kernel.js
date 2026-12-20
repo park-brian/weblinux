@@ -26,6 +26,7 @@ import {
 import * as S from './signals.js';
 import { loadProgram } from './loader.js';
 import { Vfs } from './vfs.js';
+import { Tty, TtyFile } from './tty.js';
 
 export { Errno } from './files.js';
 export const { SIGNAL_NAMES } = S;
@@ -98,7 +99,10 @@ export class Process {
     this.wstatus = 0;
     this.fault = null;
     this.alarm = null;
-    this.childWaiting = false;
+    this.tty = parent ? parent.tty : null; // controlling terminal
+    this.stopped = 0;   // the signal that stopped it, while stopped
+    this.waitStop = 0;  // a stop not yet reported to wait
+    this.waitCont = false;
   }
 }
 
@@ -171,18 +175,32 @@ export class Kernel {
    * Create a process with the host console as fds 0 to 2 and no program.
    * Used by spawn, and by tests that call system calls directly.
    */
-  createProcess({ mem = this.createMemory(), parent = null, cwd = this.cwd } = {}) {
+  createProcess({ mem = this.createMemory(), parent = null, cwd = this.cwd, tty = null } = {}) {
     const pid = this.allocPid();
     const proc = new Process(pid, parent);
     proc.mem = mem;
     proc.cwd = cwd;
-    for (let fd = 0; fd < 3; fd++) this.installFd(proc, fd, this.console[fd], false);
+    if (tty) {
+      // A new session with the terminal as its controlling terminal and fds 0 to 2.
+      const f = new TtyFile(tty, 2);
+      for (let fd = 0; fd < 3; fd++) this.installFd(proc, fd, f, false);
+      proc.tty = tty;
+      tty.sid = tty.fg = pid;
+    } else for (let fd = 0; fd < 3; fd++) this.installFd(proc, fd, this.console[fd], false);
     const task = new Task(pid, proc, this.newCpu(mem));
     proc.tasks.add(task);
     this.procs.set(pid, proc);
     this.tasks.push(task);
     this.task = task;
     return proc;
+  }
+
+  /** A terminal whose output goes to the host. Feed it keystrokes with `input`. */
+  createTty(output) {
+    this.ttys ??= [];
+    const tty = new Tty(this, output, this.ttys.length);
+    this.ttys.push(tty);
+    return tty;
   }
 
   allocPid() {
@@ -197,8 +215,8 @@ export class Kernel {
   }
 
   /** Start a program as a new top-level process. Throws Errno if it cannot be executed. */
-  spawn({ path, argv = [path], env = [], cwd = this.cwd }) {
-    const proc = this.createProcess({ cwd });
+  spawn({ path, argv = [path], env = [], cwd = this.cwd, tty = null }) {
+    const proc = this.createProcess({ cwd, tty });
     try {
       this.exec(this.task, path, argv, env);
     } catch (e) {
@@ -360,6 +378,30 @@ export class Kernel {
     this.changed();
   }
 
+  stopProcess(proc, sig) {
+    if (proc.stopped || proc.state !== 'live') return;
+    proc.stopped = sig;
+    proc.waitStop = sig;
+    proc.waitCont = false;
+    for (const t of proc.tasks) if (t === this.task) this.resched = true;
+    const parent = proc.parent;
+    if (parent && parent.state === 'live' && !(this.action(parent, S.SIGCHLD).flags & S.SA_NOCLDSTOP)) {
+      this.sendProcess(parent, S.SIGCHLD, S.siginfo(S.SIGCHLD, 5 /* CLD_STOPPED */, { pid: proc.pid, status: sig }));
+    }
+    this.changed();
+  }
+
+  continueProcess(proc) {
+    proc.stopped = 0;
+    proc.waitStop = 0;
+    proc.waitCont = true;
+    const parent = proc.parent;
+    if (parent && parent.state === 'live' && !(this.action(parent, S.SIGCHLD).flags & S.SA_NOCLDSTOP)) {
+      this.sendProcess(parent, S.SIGCHLD, S.siginfo(S.SIGCHLD, 6 /* CLD_CONTINUED */, { pid: proc.pid, status: S.SIGCONT }));
+    }
+    this.changed();
+  }
+
   reap(proc) {
     proc.state = 'reaped';
     proc.parent?.children.delete(proc);
@@ -372,17 +414,17 @@ export class Kernel {
    * Run until every task has ended, or the instruction budget is spent.
    * Sleeps take no real time: when every task waits for a deadline, the
    * clock jumps to it.
-   * @returns {{timedOut: boolean, deadlock: boolean}}
+   * @returns {{timedOut: boolean, deadlock: boolean, done?: boolean, idle?: boolean, deadline?: number}}
    */
-  run({ maxInstructions = Infinity, slice = 50000 } = {}) {
+  run({ maxInstructions = Infinity, slice = 50000, realTime = false } = {}) {
     while (this.tasks.length) {
       let ran = false;
       const events = this.events;
       this.fireTimers();
       for (const task of [...this.tasks]) {
-        if (task.dead || task.vforkChild) continue;
+        if (task.dead || task.vforkChild || task.proc.stopped) continue;
         if (this.deliverable(task)) this.deliverSignal(task);
-        if (task.dead) continue;
+        if (task.dead || task.proc.stopped) continue;
         if (task.blocked) {
           const b = task.blocked;
           if (b.events === this.events && !(b.deadline <= this.now())) continue;
@@ -394,11 +436,13 @@ export class Kernel {
       }
       if (!ran && this.events === events) {
         const next = this.nextDeadline();
-        if (next === Infinity) return { timedOut: false, deadlock: true };
+        // Everything waits. With a real clock the host calls again at the
+        // deadline or on input; otherwise time jumps to the deadline.
+        if (realTime || next === Infinity) return { timedOut: false, deadlock: next === Infinity, idle: true, deadline: next };
         if (next > this.now()) this.skew += next - this.now();
       }
     }
-    return { timedOut: false, deadlock: false };
+    return { timedOut: false, deadlock: false, done: true };
   }
 
   runSlice(task, budget) {
@@ -461,6 +505,15 @@ export class Kernel {
   sendProcess(proc, sig, info) {
     if (proc.state !== 'live' || !sig) return;
     if (sig === S.SIGKILL) { this.exitProcess(proc, S.SIGKILL); return; }
+    const STOPS = S.bit(S.SIGSTOP) | S.bit(S.SIGTSTP) | S.bit(S.SIGTTIN) | S.bit(S.SIGTTOU);
+    if (sig === S.SIGCONT) {
+      proc.pending &= ~STOPS;
+      for (const t of proc.tasks) t.pending &= ~STOPS;
+      if (proc.stopped) this.continueProcess(proc);
+    } else if (STOPS & S.bit(sig)) {
+      proc.pending &= ~S.bit(S.SIGCONT);
+      if (sig === S.SIGSTOP) { this.stopProcess(proc, sig); return; }
+    }
     if (this.ignored(proc, sig) && ![...proc.tasks].some((t) => t.sigmask & S.bit(sig))) return;
     proc.pending |= S.bit(sig);
     (proc.siginfo ??= new Map()).set(sig, info ?? S.siginfo(sig, S.SI_USER, { pid: this.task?.proc.pid ?? 0 }));
@@ -500,7 +553,8 @@ export class Kernel {
     if (act.handler === S.SIG_IGN) return;
     if (act.handler === S.SIG_DFL) {
       const kind = S.defaultAction(sig);
-      if (kind === 'ignore' || kind === 'stop') return;
+      if (kind === 'ignore') return;
+      if (kind === 'stop') { this.stopProcess(proc, sig); return; }
       this.exitProcess(proc, sig); // no core dumps, as with a core size limit of 0
       return;
     }
@@ -879,6 +933,10 @@ export class Kernel {
     if (!kids.length) throw errno(E.ECHILD);
     const z = kids.find((c) => c.state === 'zombie');
     if (!z) {
+      const st = options & WUNTRACED && kids.find((c) => c.waitStop);
+      if (st) { if (statusPtr > 0) this.copyOut(statusPtr, u32le((st.waitStop << 8) | 0x7f)); st.waitStop = 0; return st.pid; }
+      const ct = options & WCONTINUED && kids.find((c) => c.waitCont);
+      if (ct) { if (statusPtr > 0) this.copyOut(statusPtr, u32le(0xffff)); ct.waitCont = false; return ct.pid; }
       if (options & WNOHANG) return 0;
       return this.block();
     }
@@ -891,11 +949,16 @@ export class Kernel {
   sysWaitid(idtype, id, infop, options) {
     const P_ALL = 0, P_PID = 1, P_PGID = 2;
     const pid = idtype === P_ALL ? -1 : idtype === P_PID ? id : idtype === P_PGID ? -id : NaN;
-    if (Number.isNaN(pid) || !(options & WEXITED)) throw errno(E.EINVAL);
+    const WSTOPPED = 2;
+    if (Number.isNaN(pid) || !(options & (WEXITED | WSTOPPED | WCONTINUED))) throw errno(E.EINVAL);
     const kids = [...this.proc.children].filter((c) => this.childMatches(c, pid));
     if (!kids.length) throw errno(E.ECHILD);
-    const z = kids.find((c) => c.state === 'zombie');
+    const z = options & WEXITED && kids.find((c) => c.state === 'zombie');
     if (!z) {
+      const st = options & WSTOPPED && kids.find((c) => c.waitStop);
+      if (st) { if (infop > 0) this.copyOut(infop, S.siginfo(S.SIGCHLD, 5, { pid: st.pid, status: st.waitStop })); if (!(options & WNOWAIT)) st.waitStop = 0; return 0; }
+      const ct = options & WCONTINUED && kids.find((c) => c.waitCont);
+      if (ct) { if (infop > 0) this.copyOut(infop, S.siginfo(S.SIGCHLD, 6, { pid: ct.pid, status: S.SIGCONT })); if (!(options & WNOWAIT)) ct.waitCont = false; return 0; }
       if (options & WNOHANG) { if (infop > 0) this.copyOut(infop, new Uint8Array(128)); return 0; }
       return this.block();
     }
@@ -918,6 +981,7 @@ export class Kernel {
     const p = this.proc;
     for (const q of this.procs.values()) if (q.state === 'live' && q.pgid === p.pid) throw errno(E.EPERM);
     p.sid = p.pgid = p.pid;
+    p.tty = null;
     return p.sid;
   }
 
@@ -1198,7 +1262,17 @@ export class Kernel {
     if (dev) return this.allocFd(new Device(dev, fl, this), 0, cloexec);
     const self = /^\/(?:proc\/self\/fd|dev\/fd)\/(\d+)$/.exec(path) ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
     if (self) return this.allocFd(this.fd(Number(self[1])), 0, cloexec);
-    if (path === '/dev/tty') throw errno(E.ENXIO);
+    if (path === '/dev/tty') {
+      if (!this.proc.tty) throw errno(E.ENXIO);
+      return this.allocFd(new TtyFile(this.proc.tty, fl), 0, cloexec);
+    }
+    const pts = /^\/dev\/pts\/(\d+)$/.exec(path);
+    if (pts && this.ttys?.[Number(pts[1])]) {
+      const tty = this.ttys[Number(pts[1])];
+      // A session leader without a terminal acquires the one it opens.
+      if (!(flags & 0o400 /* O_NOCTTY */) && this.proc.sid === this.proc.pid && !this.proc.tty && !tty.sid) { tty.sid = this.proc.sid; tty.fg = this.proc.pgid; this.proc.tty = tty; }
+      return this.allocFd(new TtyFile(tty, fl), 0, cloexec);
+    }
     const r = this.fs.walk(path, !(flags & O_EXCL && flags & O_CREAT) && !(flags & 0o400000 /* O_NOFOLLOW */));
     let node = r.node;
     if (node && flags & O_CREAT && flags & O_EXCL) throw errno(E.EEXIST);
@@ -1567,11 +1641,14 @@ export class Kernel {
     const f = this.fd(fd);
     const FIONREAD = 0x541b, FIONBIO = 0x5421, FIOCLEX = 0x5451, FIONCLEX = 0x5450;
     switch (req) {
-      case FIONREAD: this.copyOut(arg, u32le(f instanceof PipeEnd ? f.pipe.size : f instanceof RegularFile ? Math.max(0, f.node.size - f.pos) : 0)); return 0;
       case FIONBIO: { const on = new DataView(this.copyIn(arg, 4).buffer).getInt32(0, true); f.flags = on ? f.flags | O_NONBLOCK : f.flags & ~O_NONBLOCK; return 0; }
       case FIOCLEX: case FIONCLEX: this.fds.get(fd).cloexec = req === FIOCLEX; return 0;
     }
-    // No terminal yet: every descriptor is a pipe, file or device.
+    if (f.ioctl) return f.ioctl(this, req, arg);
+    if (req === FIONREAD && (f instanceof PipeEnd || f instanceof RegularFile)) {
+      this.copyOut(arg, u32le(f instanceof PipeEnd ? f.pipe.size : Math.max(0, f.node.size - f.pos)));
+      return 0;
+    }
     throw errno(E.ENOTTY);
   }
 
