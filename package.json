@@ -1,0 +1,15 @@
+{
+  "name": "weblinux",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Run x86-64 Linux programs in JavaScript by interpreting and translating them to WebAssembly",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=22" },
+  "exports": { ".": "./src/index.js" },
+  "scripts": {
+    "test": "node --test",
+    "verify:decode": "node tools/verify-decode.js /usr/bin",
+    "verify:run": "node tools/verify-run.js test/corpus/cases.json"
+  }
+}

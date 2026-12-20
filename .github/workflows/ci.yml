@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install musl and BusyBox
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools busybox-static
+      - name: Build test programs and the lockstep stepper
+        run: ./tools/build-test-programs.sh
+      - name: Unit tests
+        run: npm test
+      - name: Run cases natively and in the interpreter
+        run: node tools/verify-run.js test/cases.json
+      - name: Lockstep against the processor
+        run: |
+          for p in hello arith strings; do node tools/lockstep.js -x build/programs/$p 1 2 3; done
+      - name: Decoder against objdump (sample of system binaries)
+        run: node tools/verify-decode.js /usr/bin/busybox /usr/bin/ls /usr/bin/git /usr/lib/x86_64-linux-gnu/libc.so.6
