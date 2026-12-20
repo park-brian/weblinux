@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { runProgram, MemFS, Kernel } from '../src/index.js';
+import { HostFS } from '../tools/lib/hostfs.js';
 
 const hello = new URL('../build/programs/hello', import.meta.url);
 
@@ -39,4 +40,11 @@ test('a system call cannot write into a read-only page', () => {
   k.createProcess();
   k.mem.map(0x10000, 4096, 1);
   assert.throws(() => k.copyOut(0x10000, Uint8Array.of(1)), /errno 14/);
+});
+
+test('orphans are reaped when they exit', { skip: !existsSync('/usr/bin/busybox') && 'needs busybox' }, () => {
+  // The inner shell exits at once, leaving its background child to its new parent, init.
+  const r = runProgram({ path: '/usr/bin/busybox', argv: ['busybox', 'sh', '-c', 'sh -c "sleep 1 &"; sleep 2'], fs: new HostFS('/') });
+  assert.equal(r.status, 0);
+  assert.deepEqual([...r.kernel.procs.values()].map((p) => p.state), ['zombie']); // only the top-level shell, kept for its status
 });

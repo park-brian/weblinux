@@ -8,7 +8,7 @@
 // missing one.
 
 import { decode, MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
-import { Fault, PROT_EXEC, PAGE_SIZE } from '../memory.js';
+import { Fault, PROT_EXEC, PROT_WRITE, PAGE_SIZE } from '../memory.js';
 import { execSSE } from './sse.js';
 import { X87 } from './x87.js';
 
@@ -122,8 +122,7 @@ export class CPU {
       throw new Fault('SIGILL', rip, `invalid instruction at 0x${rip.toString(16)}`);
     }
     insn.bytes = buf.slice(0, insn.len);
-    this.mem.code.set(rip, insn);
-    this.mem.codePages.add(Math.floor(rip / PAGE_SIZE));
+    this.mem.addCode(rip, insn);
     return insn;
   }
 
@@ -421,7 +420,7 @@ export class CPU {
   writeXmmM(insn, src, size = 16) {
     if (insn.mod === 3) { this.xmm.set(src.subarray(0, 16), insn.rm * 16); return; }
     const a = this.ea(insn);
-    this.mem.page(a, 2); this.mem.page(a + size - 1, 2);
+    this.mem.page(a, PROT_WRITE); this.mem.page(a + size - 1, PROT_WRITE);
     for (let i = 0; i < size; i++) this.mem.write8(a + i, src[i]);
   }
 
@@ -608,6 +607,15 @@ export class CPU {
         return;
       }
       case 0xe9: case 0xeb: this.jump(this.relTarget(insn)); return;
+      case 0xe0: case 0xe1: case 0xe2: case 0xe3: { // loopne, loope, loop, jrcxz
+        const am = insn.adsize ? 0xffffffffn : M64;
+        let c = this.r[RCX] & am;
+        if (op !== 0xe3) { c = (c - 1n) & am; this.r[RCX] = insn.adsize ? c : (this.r[RCX] & ~am) | c; }
+        const zf = (this.flags & ZF) !== 0;
+        const taken = op === 0xe3 ? c === 0n : c !== 0n && (op === 0xe2 || (op === 0xe1 ? zf : !zf));
+        if (taken) this.jump(this.relTarget(insn));
+        return;
+      }
       case 0xf4: throw new Fault('SIGSEGV', rip, 'hlt in user mode');
       case 0xf5: this.flags ^= CF; return;
       case 0xf6: case 0xf7: return this.group3(insn, op === 0xf6 ? 1 : sz, rip);
@@ -768,19 +776,18 @@ export class CPU {
         if (insn.rexW) {
           if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned cmpxchg16b');
           const lo = this.mem.read64(a), hi = this.mem.read64(a + 8);
+          this.mem.page(a, PROT_WRITE); this.mem.page(a + 15, PROT_WRITE); // locked: faults as a write either way
           if (lo === this.r[RAX] && hi === this.r[RDX]) {
-            this.mem.page(a, 2); this.mem.page(a + 15, 2);
             this.mem.write64(a, this.r[RBX]); this.mem.write64(a + 8, this.r[RCX]);
             this.flags |= ZF;
           } else {
-            this.mem.page(a, 2); this.mem.page(a + 15, 2);
             this.r[RAX] = lo; this.r[RDX] = hi;
             this.flags &= ~ZF;
           }
         } else {
           const v = this.mem.read64(a);
           const cmp = ((this.r[RDX] & 0xffffffffn) << 32n) | (this.r[RAX] & 0xffffffffn);
-          this.mem.page(a, 2);
+          this.mem.page(a, PROT_WRITE);
           if (v === cmp) {
             this.mem.write64(a, ((this.r[RCX] & 0xffffffffn) << 32n) | (this.r[RBX] & 0xffffffffn));
             this.flags |= ZF;
@@ -897,7 +904,7 @@ export class CPU {
 
   fxsave(a) {
     if (a % 16) throw new Fault('SIGSEGV', a, 'misaligned fxsave');
-    this.mem.page(a, 2); this.mem.page(a + 511, 2);
+    this.mem.page(a, PROT_WRITE); this.mem.page(a + 511, PROT_WRITE);
     this.mem.writeBytes(a, this.fxImage());
   }
 

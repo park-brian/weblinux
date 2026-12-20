@@ -6,9 +6,9 @@
 // NaN propagation (the first NaN operand, quieted; otherwise the default
 // negative quiet NaN), because programs print the sign of a NaN.
 
-const M64 = 0xffffffffffffffffn;
 import * as ieee from './ieee.js';
 
+const M64 = 0xffffffffffffffffn;
 const sat = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const s = (v, bits) => BigInt.asIntN(bits, v);
 const u = (v, bits) => BigInt.asUintN(bits, v);

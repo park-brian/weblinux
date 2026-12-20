@@ -102,6 +102,7 @@ export class Inode {
   }
 
   truncate(len) {
+    if (len === 0 && this.lower !== null) { this.data = new Uint8Array(0); this.size = 0; this.lower = null; } // no need to read it first
     this.reserve(len);
     if (len > this.size) this.data.fill(0, this.size, len);
     this.size = len;

@@ -64,9 +64,9 @@ export function siginfo(sig, code, fields = {}) {
 }
 
 /**
- * Build a signal frame on the task's stack and point the CPU at the handler.
- * `saved` is the register state to restore at sigreturn: normally the CPU's
- * own, adjusted by the caller for system call restart.
+ * Build a signal frame on the task's stack from its current registers (the
+ * caller has already adjusted them for system call restart) and point the CPU
+ * at the handler. `savedMask` is the signal mask sigreturn restores.
  */
 export function pushFrame(task, sig, act, info, savedMask) {
   const cpu = task.cpu, mem = task.proc.mem;

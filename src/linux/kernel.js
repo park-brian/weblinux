@@ -25,7 +25,7 @@ import {
 } from './files.js';
 import * as S from './signals.js';
 import { loadProgram } from './loader.js';
-import { Vfs } from './vfs.js';
+import { Vfs, normalize } from './vfs.js';
 import { Tty, TtyFile } from './tty.js';
 
 export { Errno } from './files.js';
@@ -255,8 +255,10 @@ export class Kernel {
     try {
       loadProgram({ mem, cpu, kernel: this, proc: image, bytes, path, argv, env });
     } catch (e) {
+      // A malformed file (a fault or a parse error while loading) is not
+      // executable; a bug in this code is not hidden behind ENOEXEC.
       if (e instanceof Errno) throw e;
-      if (e instanceof Fault || e instanceof Error) throw errno(e.errno ?? E.ENOEXEC);
+      if (e instanceof Fault || e instanceof RangeError || e.errno !== undefined || e.message === 'not an ELF64 x86-64 file') throw errno(e.errno ?? E.ENOEXEC);
       throw e;
     }
     // Point of no return: other threads end, the old memory goes.
@@ -340,6 +342,7 @@ export class Kernel {
   endTask(task) {
     if (task.dead) return;
     task.dead = true;
+    this.futexUnwait(task);
     task.proc.tasks.delete(task);
     this.tasks = this.tasks.filter((t) => t !== task);
     if (task.clearTid && task.proc.mem) {
@@ -360,8 +363,15 @@ export class Kernel {
     for (const fd of [...proc.fds.keys()]) this.closeFd(proc, fd);
     this.dropMemory(proc.mem);
     proc.alarm = null;
+    if (proc.tty && proc.tty.sid === proc.pid) {
+      // The controlling process is gone: the terminal hangs up its foreground job.
+      const tty = proc.tty;
+      tty.signalGroup(S.SIGHUP);
+      tty.sid = tty.fg = 0;
+    }
     for (const c of proc.children) {
       c.parent = null;
+      c.adopted = true;
       if (c.state === 'zombie') this.reap(c);
     }
     proc.children.clear();
@@ -566,6 +576,7 @@ export class Kernel {
     if (task.blocked) {
       const nr = Number(cpu.r[RAX]);
       task.blocked = null;
+      this.futexUnwait(task);
       if (!(act.flags & S.SA_RESTART) || S.NEVER_RESTART.has(nr) || task.call?.savedMask !== undefined) {
         cpu.r[RAX] = BigInt.asUintN(64, BigInt(-E.EINTR));
         cpu.rip += SYSCALL_INSN;
@@ -616,15 +627,18 @@ export class Kernel {
   argNum(i) { return Number(BigInt.asIntN(64, this.arg(i))); }
   argPtr(i) { const v = this.arg(i); return v >= 0x800000000000n ? -1 : Number(v); }
 
-  str(ptr) {
+  /** A NUL-terminated string: a path (PATH_MAX) unless `max` says otherwise. */
+  str(ptr, max = 4096, tooLong = E.ENAMETOOLONG) {
     if (ptr <= 0) throw errno(E.EFAULT);
-    return utf8(this.copyIn(ptr, null));
+    let b;
+    try { b = this.mem.readCString(ptr, max); } catch (e) { if (e instanceof Fault) throw errno(E.EFAULT); throw e; }
+    if (b === null) throw errno(tooLong);
+    return utf8(b);
   }
 
   copyIn(ptr, len) {
     if (ptr < 0) throw errno(E.EFAULT);
     try {
-      if (len === null) return this.mem.readCString(ptr, 4096);
       return this.mem.readBytes(ptr, len);
     } catch (e) {
       if (e instanceof Fault) throw errno(E.EFAULT);
@@ -647,7 +661,7 @@ export class Kernel {
       const p = this.readU64(ptr + i * 8);
       if (!p) return out;
       if (i > 65536) throw errno(E.E2BIG);
-      out.push(this.str(Number(p)));
+      out.push(this.str(Number(p), 131072, E.E2BIG)); // MAX_ARG_STRLEN
     }
   }
 
@@ -1147,7 +1161,7 @@ export class Kernel {
     if (clock < 0 || clock > 11) throw errno(E.EINVAL);
     if (flags & TIMER_ABSTIME) {
       const at = this.readTimespec(reqPtr);
-      const base = clock === 1 ? this.now() - this.boot : this.now();
+      const base = this.clockNow(clock);
       return base < at ? this.block(this.now() + (at - base)) : 0;
     }
     return this.sysNanosleep(reqPtr, remPtr);
@@ -1161,14 +1175,13 @@ export class Kernel {
     switch (cmd) {
       case FUTEX_WAIT: case FUTEX_WAIT_BITSET: {
         const t = this.task;
-        if (t.futexWoken) { t.futexWoken = false; this.futexUnwait(t); return 0; }
+        if (t.futexWoken) { this.futexUnwait(t); return 0; }
         let until;
         if (timeout > 0) {
           const ms = this.readTimespec(timeout);
           if (cmd === FUTEX_WAIT_BITSET) {
             // Absolute, on the monotonic clock unless FUTEX_CLOCK_REALTIME.
-            const clockNow = op & 256 ? this.now() : this.now() - this.boot + 1000;
-            until = this.deadline(ms - clockNow);
+            until = this.deadline(ms - this.clockNow(op & 256 ? 0 : 1));
           } else until = this.deadline(ms);
         }
         if (!t.call?.waiting) {
@@ -1227,6 +1240,7 @@ export class Kernel {
   }
 
   futexUnwait(t) {
+    t.futexWoken = false;
     if (!t.futexKey) return;
     const [mem, key] = t.futexKey;
     const list = this.futexWaiters.get(mem)?.get(key);
@@ -1279,7 +1293,6 @@ export class Kernel {
     if (!node) {
       if (!(flags & O_CREAT)) throw errno(E.ENOENT);
       if (!r.parent) throw errno(E.ENOENT);
-      if (path.endsWith('/') ) throw errno(E.EISDIR);
       node = this.fs.create(path, mode & ~this.proc.umask);
     } else if (node.isLink) throw errno(E.ELOOP);
     const acc = flags & O_ACCMODE;
@@ -1458,7 +1471,7 @@ export class Kernel {
       if (!node.isLink) throw errno(E.EINVAL);
       target = node.target;
     }
-    const bytes = new TextEncoder().encode(target).subarray(0, len);
+    const bytes = encoder.encode(target).subarray(0, len);
     this.copyOut(buf, bytes);
     return bytes.length;
   }
@@ -1471,7 +1484,7 @@ export class Kernel {
     let used = 0;
     while (f.pos < f.entries.length) {
       const e = f.entries[f.pos];
-      const name = new TextEncoder().encode(e.name);
+      const name = encoder.encode(e.name);
       const reclen = (19 + name.length + 1 + 7) & ~7;
       if (used + reclen > len) { if (!used) throw errno(E.EINVAL); break; }
       const rec = new Uint8Array(reclen);
@@ -1723,7 +1736,7 @@ export class Kernel {
   }
 
   sysGetcwd(buf, len) {
-    const b = new TextEncoder().encode(this.proc.cwd + '\0');
+    const b = encoder.encode(this.proc.cwd + '\0');
     if (b.length > len) throw errno(E.ERANGE);
     this.copyOut(buf, b);
     return b.length;
@@ -1842,8 +1855,8 @@ export class Kernel {
   sysPrctl(option, arg) {
     const PR_SET_PDEATHSIG = 1, PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16;
     switch (option) {
-      case PR_SET_NAME: this.proc.comm = utf8(this.copyIn(arg, null).subarray(0, 15)); return 0;
-      case PR_GET_NAME: { const b = new Uint8Array(16); b.set(new TextEncoder().encode(this.proc.comm).subarray(0, 15)); this.copyOut(arg, b); return 0; }
+      case PR_SET_NAME: this.proc.comm = utf8(this.copyIn(arg, 16)).split('\0')[0].slice(0, 15); return 0;
+      case PR_GET_NAME: { const b = new Uint8Array(16); b.set(encoder.encode(this.proc.comm).subarray(0, 15)); this.copyOut(arg, b); return 0; }
       case PR_SET_PDEATHSIG: case PR_SET_DUMPABLE: return 0;
       case PR_GET_DUMPABLE: return 1;
       default: throw errno(E.EINVAL);
@@ -1858,7 +1871,7 @@ export class Kernel {
   sysUname(buf) {
     const fields = ['Linux', 'weblinux', '6.1.0', '#1 SMP weblinux', 'x86_64', '(none)'];
     const b = new Uint8Array(65 * 6);
-    fields.forEach((s, i) => b.set(new TextEncoder().encode(s), i * 65));
+    fields.forEach((s, i) => b.set(encoder.encode(s), i * 65));
     this.copyOut(buf, b);
     return 0;
   }
@@ -1909,11 +1922,15 @@ export class Kernel {
     if (clock < 0 || clock > 11) throw errno(E.EINVAL);
     // Monotonic and boot-time clocks count from boot; process and thread CPU
     // clocks from the instruction count; the rest are the wall clock.
-    let ms = this.now();
-    if (clock === 1 || clock === 4 || clock === 7) ms -= this.boot - 1000;
-    else if (clock === 2 || clock === 3) ms = this.task.insns / 1e5;
-    this.copyOut(tp, this.timespec(ms));
+    this.copyOut(tp, this.timespec(this.clockNow(clock)));
     return 0;
+  }
+
+  /** A clock's reading in ms. Monotonic and boot-time clocks start 1 s after boot. */
+  clockNow(clock) {
+    if (clock === 1 || clock === 4 || clock === 7) return this.now() - this.boot + 1000;
+    if (clock === 2 || clock === 3) return this.task.insns / 1e5;
+    return this.now();
   }
 
   sysSchedGetaffinity(len, p) {
@@ -1941,15 +1958,6 @@ function devName(path) {
   return m ? m[1] : null;
 }
 
-export function normalize(path) {
-  const out = [];
-  for (const part of path.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') out.pop();
-    else out.push(part);
-  }
-  return '/' + out.join('/');
-}
 
 function u64le(v) {
   const b = new Uint8Array(8);
@@ -1971,5 +1979,5 @@ function concat(...parts) {
   return out;
 }
 
-const decoder = new TextDecoder();
+const decoder = new TextDecoder(), encoder = new TextEncoder();
 function utf8(bytes) { return decoder.decode(bytes); }

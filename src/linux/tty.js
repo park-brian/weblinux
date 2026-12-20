@@ -18,13 +18,11 @@ const OPOST = 1, ONLCR = 4;
 const ISIG = 1, ICANON = 2, ECHO = 0o10, ECHOE = 0o20, ECHOK = 0o40, ECHONL = 0o100, NOFLSH = 0o200, TOSTOP = 0o400,
   ECHOCTL = 0o1000, ECHOKE = 0o4000, IEXTEN = 0o100000;
 // c_cc indexes
-const VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6, VSTART = 8, VSTOP = 9, VSUSP = 10,
-  VEOL = 11, VREPRINT = 12, VWERASE = 14, VLNEXT = 15, VEOL2 = 16;
+const VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6, VSUSP = 10, VEOL = 11, VWERASE = 14, VEOL2 = 16;
 
 const TCGETS = 0x5401, TCSETS = 0x5402, TCSETSW = 0x5403, TCSETSF = 0x5404, TCSBRK = 0x5409, TCXONC = 0x540a,
   TCFLSH = 0x540b, TIOCSCTTY = 0x540e, TIOCGPGRP = 0x540f, TIOCSPGRP = 0x5410, TIOCOUTQ = 0x5411, TIOCGWINSZ = 0x5413,
-  TIOCSWINSZ = 0x5414, FIONREAD = 0x541b, TIOCNOTTY = 0x5422, TIOCGSID = 0x5429, TIOCGPTN = 0x80045430, TIOCSPTLCK = 0x40045431,
-  TIOCGDEV = 0x80045432, TIOCVHANGUP = 0x5437;
+  TIOCSWINSZ = 0x5414, FIONREAD = 0x541b, TIOCNOTTY = 0x5422, TIOCGSID = 0x5429, TIOCVHANGUP = 0x5437;
 
 export class Tty {
   /**
@@ -138,16 +136,14 @@ export class Tty {
   }
 
   termios() {
-    const b = new Uint8Array(60);
+    const b = new Uint8Array(36); // the kernel's struct termios: four flag words, c_line, c_cc[19]
     const dv = new DataView(b.buffer);
     dv.setUint32(0, this.iflag, true);
     dv.setUint32(4, this.oflag, true);
     dv.setUint32(8, this.cflag, true);
     dv.setUint32(12, this.lflag, true);
     b.set(this.cc, 17);
-    dv.setUint32(52, 38400, true); // speeds (termios2-style fields some libcs read)
-    dv.setUint32(56, 38400, true);
-    return b.subarray(0, 36);
+    return b;
   }
 
   setTermios(b) {
@@ -279,7 +275,7 @@ export class TtyFile extends OpenFile {
       case TIOCOUTQ: k.copyOut(arg, u32(0)); return 0;
       case TCFLSH: { const q = arg; if (q === 0 || q === 2) { t.ready = []; t.line = []; } return 0; }
       case TCSBRK: case TCXONC: case TIOCVHANGUP: return 0;
-      default: throw errno(E.EINVAL);
+      default: throw errno(E.ENOTTY);
     }
   }
 }

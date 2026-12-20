@@ -48,7 +48,7 @@ export class Memory {
     this.lastProt = 0;
     /** Decoded instructions by address, shared by every thread of the address space. */
     this.code = new Map();
-    this.codePages = new Set();
+    this.codePages = new Map();
     /** Touched pages allowed before the process is killed as out of memory. */
     this.maxPages = (512 << 20) / PAGE_SIZE;
     /** Number of processes and vfork children using this address space. */
@@ -64,18 +64,34 @@ export class Memory {
     return m;
   }
 
+  /** Cache a decoded instruction, indexed by the pages its bytes occupy. */
+  addCode(addr, insn) {
+    this.code.set(addr, insn);
+    const first = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + insn.len - 1) / PAGE_SIZE);
+    for (let p = first; p <= last; p++) {
+      const list = this.codePages.get(p);
+      if (list) list.push(addr); else this.codePages.set(p, [addr]);
+    }
+  }
+
   /** Called when a store hits an executable page: drop decodings from it. */
   onCodeWrite(page) {
-    if (!this.codePages.has(page)) return;
-    for (const addr of this.code.keys()) if (Math.floor(addr / PAGE_SIZE) === page) this.code.delete(addr);
+    const list = this.codePages.get(page);
+    if (!list) return;
+    for (const addr of list) this.code.delete(addr);
     this.codePages.delete(page);
   }
 
-  /** Drop every cached decoding, after a mapping change. */
-  flushCode() {
+  /** Drop cached decodings of [start, end), after a mapping change there. */
+  flushCode(start = 0, end = Infinity) {
     if (!this.code.size) return;
-    this.code.clear();
-    this.codePages.clear();
+    if (end === Infinity) { this.code.clear(); this.codePages.clear(); return; }
+    const first = Math.floor(start / PAGE_SIZE), last = Math.ceil(end / PAGE_SIZE);
+    if (last - first < this.codePages.size) {
+      for (let p = first; p < last; p++) this.onCodeWrite(p);
+    } else {
+      for (const p of [...this.codePages.keys()]) if (p >= first && p < last) this.onCodeWrite(p);
+    }
   }
 
   vmaAt(addr) {
@@ -162,7 +178,7 @@ export class Memory {
     this.dropData(addr, end);
     this.insert(file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot });
     this.lastPageNo = -1;
-    this.flushCode();
+    this.flushCode(addr, end);
   }
 
   unmap(addr, len) {
@@ -170,7 +186,7 @@ export class Memory {
     this.carve(addr, end);
     this.dropData(addr, end);
     this.lastPageNo = -1;
-    this.flushCode();
+    this.flushCode(addr, end);
   }
 
   /** Change protection; false if any part of the range is unmapped. */
@@ -181,7 +197,7 @@ export class Memory {
     this.carve(addr, end);
     for (const v of touched) this.insert({ ...slice(v, Math.max(v.start, addr), Math.min(v.end, end)), prot });
     this.lastPageNo = -1;
-    this.flushCode();
+    this.flushCode(addr, end);
     return true;
   }
 
@@ -245,8 +261,10 @@ export class Memory {
 
   /** Zero a range in place (MADV_DONTNEED). */
   zero(addr, len) {
-    this.dropData(Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE);
+    const start = Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    this.dropData(start, end);
     this.lastPageNo = -1;
+    this.flushCode(start, end);
   }
 
   // ---- bulk access, ignoring permissions (loader and kernel validate first) ----
@@ -277,14 +295,27 @@ export class Memory {
   }
 
   /** Read a NUL-terminated string (bytes, without the NUL). */
+  /** The bytes before the first NUL, or null if there is none within `max` bytes. */
   readCString(addr, max = 4096) {
-    const out = [];
-    for (let i = 0; i < max; i++) {
-      const b = this.read8(addr + i);
-      if (b === 0) break;
-      out.push(b);
+    const parts = [];
+    let total = 0;
+    while (total < max) {
+      const d = this.pageData(addr + total, PROT_READ);
+      const off = (addr + total) & PAGE_MASK;
+      const chunk = d.subarray(off, off + Math.min(PAGE_SIZE - off, max - total));
+      const nul = chunk.indexOf(0);
+      if (nul >= 0) {
+        parts.push(chunk.subarray(0, nul));
+        total += nul;
+        const out = new Uint8Array(total);
+        let o = 0;
+        for (const p of parts) { out.set(p, o); o += p.length; }
+        return out;
+      }
+      parts.push(chunk);
+      total += chunk.length;
     }
-    return Uint8Array.from(out);
+    return null;
   }
 
   // ---- checked scalar access (interpreter) ----
