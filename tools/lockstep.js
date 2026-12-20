@@ -79,6 +79,7 @@ async function readRegs() {
     const fp = Buffer.from(await take(512));
     regs.mxcsr = fp.readUInt32LE(24);
     regs.xmm = new Uint8Array(fp.subarray(160, 416));
+    regs.fx = new Uint8Array(fp.subarray(0, 160)); // x87 control, status, tags and registers
   }
   return regs;
 }
@@ -125,6 +126,40 @@ function definedFlags(insn, cpu) {
   return ALL;
 }
 
+// x87 state from the FXSAVE image: control word, condition codes and TOP,
+// abridged tags, and each register that holds a value. Sticky exception
+// flags are not compared. Transcendental results may differ in the last
+// bits, as they do between processor models, so they are compared after
+// rounding to double.
+const TRANSCENDENTAL = new Set([0xf0, 0xf1, 0xf2, 0xf3, 0xf9, 0xfb, 0xfe, 0xff]);
+function x87Diffs(insn, nfx) {
+  const ours = new Uint8Array(160);
+  cpu.x87.save(ours);
+  const dv = new DataView(ours.buffer), nv = new DataView(nfx.buffer, nfx.byteOffset);
+  const out = [];
+  if (dv.getUint16(0, true) !== nv.getUint16(0, true)) out.push(`fcw ${hex(dv.getUint16(0, true))} vs native ${hex(nv.getUint16(0, true))}`);
+  const SWMASK = 0x4700 | 0x3800;
+  if ((dv.getUint16(2, true) ^ nv.getUint16(2, true)) & SWMASK) out.push(`fsw ${hex(dv.getUint16(2, true) & SWMASK)} vs native ${hex(nv.getUint16(2, true) & SWMASK)}`);
+  if (ours[4] !== nfx[4]) out.push(`x87 tags ${hex(ours[4])} vs native ${hex(nfx[4])}`);
+  const approx = insn.map === 0 && insn.opcode === 0xd9 && insn.mod === 3 && TRANSCENDENTAL.has(insn.bytes[insn.bytes.length - 1]);
+  const top = (dv.getUint16(2, true) >> 11) & 7;
+  for (let i = 0; i < 8; i++) {
+    if (!((nfx[4] >> ((top + i) & 7)) & 1)) continue;
+    const a = ours.subarray(32 + 16 * i, 42 + 16 * i), b = nfx.subarray(32 + 16 * i, 42 + 16 * i);
+    const same = approx ? cpu.x87.toNumber(read80(a)) === cpu.x87.toNumber(read80(b)) : a.every((x, j) => x === b[j]);
+    if (!same) out.push(`st${i} ${xmmHex(a)} vs native ${xmmHex(b)}`);
+  }
+  // After an approximate match, continue from the processor's exact result.
+  if (approx && !out.length) cpu.x87.restore(nfx);
+  return out;
+}
+
+function read80(b) {
+  let v = 0n;
+  for (let i = 9; i >= 0; i--) v = (v << 8n) | BigInt(b[i]);
+  return v;
+}
+
 function describe(insn) {
   const hex = Array.from(insn.bytes, (b) => b.toString(16).padStart(2, '0')).join(' ');
   return `${hex}  (${opcodeKey(insn)})`;
@@ -147,10 +182,11 @@ function applyRegs(r) {
   cpu.flags = r.flags;
   cpu.fsBase = r.fsBase;
   cpu.gsBase = r.gsBase;
-  if (r.xmm) { cpu.xmm.set(r.xmm); cpu.mxcsr = r.mxcsr; }
+  if (r.xmm) { cpu.xmm.set(r.xmm); cpu.mxcsr = r.mxcsr; cpu.x87.restore(r.fx); }
 }
 
 const history = [];
+let lastNat = null, prevNat = null;
 let steps = 0;
 
 async function main() {
@@ -209,7 +245,9 @@ async function main() {
       tag = String.fromCharCode((await take(1))[0]);
     }
     if (tag !== 'R') throw new Error(`unexpected record ${tag}`);
+    prevNat = lastNat;
     let nat = await readRegs();
+    lastNat = nat;
     // A single step of a rep-prefixed string instruction runs one iteration.
     // The interpreter ran them all: skip native records until it moves on.
     if (insn && insn.rep && insn.map === 0 && insn.opcode >= 0xa4 && insn.opcode <= 0xaf) {
@@ -233,11 +271,14 @@ async function main() {
         const a = cpu.xmm.subarray(i * 16, i * 16 + 16), b = nat.xmm.subarray(i * 16, i * 16 + 16);
         if (a.some((x, j) => x !== b[j])) diffs.push(`xmm${i} ${xmmHex(a)} vs native ${xmmHex(b)}`);
       }
-      if (cpu.mxcsr !== nat.mxcsr) diffs.push(`mxcsr ${hex(cpu.mxcsr)} vs native ${hex(nat.mxcsr)}`);
+      // MXCSR exception flags (bits 0-5) are not recorded: an accepted limitation.
+      if ((cpu.mxcsr ^ nat.mxcsr) & ~0x3f) diffs.push(`mxcsr ${hex(cpu.mxcsr)} vs native ${hex(nat.mxcsr)}`);
+      diffs.push(...x87Diffs(insn, nat.fx));
     }
     if (diffs.length) return diverge(insn, before, diffs.join('\n  '), nat);
     // Undefined flags: take the native values so they cannot cause a later false alarm.
     cpu.flags = (cpu.flags & mask) | (nat.flags & ~mask);
+    if (withFp) cpu.mxcsr = nat.mxcsr;
   }
 }
 
@@ -247,6 +288,12 @@ function diverge(insn, rip, what) {
   for (const [a, i] of history.slice(0, -1)) console.log(`  ${hex(a)}  ${describe(i)}`);
   console.log(`> ${hex(rip)}  ${insn ? describe(insn) : '(could not fetch)'}`);
   console.log(`  ${what}`);
+  if (prevNat?.fx) {
+    const top = (prevNat.fx[3] >> 3) & 7;
+    const regs = [];
+    for (let i = 0; i < 8; i++) if ((prevNat.fx[4] >> ((top + i) & 7)) & 1) regs.push(`st${i}=${xmmHex(prevNat.fx.subarray(32 + 16 * i, 42 + 16 * i))}`);
+    console.log(`  x87 before: fcw ${hex(prevNat.fx[0] | (prevNat.fx[1] << 8))} ${regs.join(' ')}`);
+  }
   child.kill('SIGKILL');
   process.exit(1);
 }

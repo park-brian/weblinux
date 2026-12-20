@@ -11,7 +11,7 @@ what was measured. It amends the [implementation spec](https://github.com/park-b
 | Language | Plain JavaScript, ES modules (`"type": "module"`) | Rust for engine, kernel and tools |
 | Dependencies | None at run time. Node 22 for the tools. `objdump`, `musl-gcc` and a C compiler only for verification | `iced-x86`, Rust toolchain |
 | Platforms | The same `src/` runs in Node and the browser. A test fails if `src/` uses a Node built-in | Native builds for tests, Wasm in the browser |
-| Interpreter values | BigInt for 64-bit values, flags computed eagerly | Lazy flags in the interpreter too |
+| Interpreter values | BigInt for 64-bit values, flags computed eagerly, x87 as exact BigInt arithmetic | Lazy flags in the interpreter too |
 | Guest memory in the reference interpreter | Sparse 64-bit pages, allocated on first touch | Biased 32-bit WebAssembly memory |
 
 What the language change does to the spec:
@@ -73,7 +73,7 @@ Details that make this work:
 
 ## Results on 2026-12-20
 
-Measured in an Ubuntu 24.04 container on x86-64.
+Measured in an Ubuntu 24.04 container on x86-64, after x87 support was added.
 
 - **Decoder:** every x86-64 ELF file under `/usr/bin`, `/usr/sbin` and
   `/usr/lib/x86_64-linux-gnu`: 1,886 files, 734 MB of code, 178.6 million
@@ -81,44 +81,58 @@ Measured in an Ubuntu 24.04 container on x86-64.
   1,054 more were classified as data in code or `objdump` presentation.
 - **Run, BusyBox:** all 272 applets of Ubuntu's static glibc BusyBox print the same
   `--help` output and exit status as native.
-- **Run, `/usr/bin`:** 728 of 871 programs give byte-identical
+- **Run, `/usr/bin`:** 765 of 871 programs give byte-identical
   `--version` output and status, statically and dynamically linked, through
-  Ubuntu's own `ld.so` and glibc. Clang's `--version` runs 30 million instructions in 5 s.
-- **Lockstep:** the static musl test programs `hello`, `arith` and `strings`
-  match the processor for every instruction (7.7K, 137K and 43K instructions),
-  including xmm registers.
+  Ubuntu's own `ld.so` and glibc. No program stops at an unimplemented
+  instruction any more. Clang's `--version` runs 30 million instructions in 5 s.
+- **Lockstep:** the static musl test programs `hello`, `arith`, `strings`,
+  `float` and `longdouble` match the processor for every instruction (7.7K,
+  137K, 43K, 72K and 3.8M instructions), including xmm and x87 registers. `longdouble`
+  covers arithmetic in all four rounding modes, denormals, overflow,
+  `fmodl` and `remainderl` (partial remainders included), conversions and
+  formatting.
 - **Browser:** `src/index.js` runs the `strings` test program unchanged in
   Chromium, in 32 ms.
 
-The 143 `/usr/bin` programs that differ, by cause:
+The 106 `/usr/bin` programs that differ, by cause:
 
 | Cause | Programs | Fix |
 | --- | --- | --- |
-| x87 not implemented (`fnstcw` or `fnstenv` is the first x87 instruction they reach). Includes the 29 Java launchers, which got this far once `/proc/self/exe` resolved symlinks | 68 | Software 80-bit floating point, the next task |
-| Missing system calls: `pipe2`, `vfork`, `clock_nanosleep`, `socket`, `fstatfs`, `nanosleep` and others | 36 | Kernel work, milestones 2 and 7 |
+| Missing system calls: `pipe2`, `vfork`, `clock_nanosleep`, `socket`, `fstatfs`, `times`, `getcpu` and others | 37 | Kernel work, milestones 2 and 7 |
+| Java launchers call the legacy vsyscall page at `0xffffffffff600800` | 29 | Emulate the three vsyscall entries, as Linux does |
 | Go and other threaded programs: `clone`, `clone3` | 12 | Threads on one host thread, milestone 6 |
-| The tool's worker was killed for memory while running a large program | 9 | Fewer parallel jobs for large binaries, or a smaller page footprint |
+| The tool's worker was killed for memory while running a large program | 10 | Fewer parallel jobs for large binaries, or a smaller page footprint |
 | Instruction budget of 100 million reached (ffmpeg, gdb) | 8 | A faster interpreter, or a larger budget |
 | Different output with no missing call or instruction | 10 | Not yet investigated: `lockstep` and the system call trace are the tools for it |
 
-Another 96 programs passed while calling `statfs`, which returns `ENOSYS`.
+About 130 programs called `statfs`, which returns `ENOSYS`. Most of them still passed.
+
+## x87
+
+`src/x86/x87.js` keeps each register as its raw 80-bit pattern. Arithmetic
+unpacks a value to an exact `m * 2^e`, computes exactly with BigInt and rounds
+once under the control word's precision and rounding fields, so results match
+hardware bit for bit. Status bits follow the processor rather than the manual
+where the two differ (lockstep found that `fcomi` leaves C1 alone), and partial
+remainders reduce by the same number of bits the processor does. Transcendental
+instructions (`fsin`, `fyl2x`, `f2xm1` and others) are computed in double
+precision. Lockstep compares them after rounding to double, then continues
+from the processor's exact value. Exact 64-bit transcendentals are left for
+later.
 
 ## Next steps, in order
 
-1. **x87 in software**, with 80-bit precision, so musl's and glibc's `printf`
-   of floating-point numbers works. It blocks the most programs. Lockstep
-   already compares registers. It needs the x87 stack added to the comparison.
-2. **Generated per-instruction tests.** For each opcode form, random operands
+1. **Generated per-instruction tests.** For each opcode form, random operands
    and flags, run natively once (a small C harness, like the stepper) and saved
    as test vectors in the repository, so `npm test` and a browser can run them
    without a native machine. This is the spec's "interpreter, per instruction" row.
-3. **The kernel calls the bulk run names:** `statfs`, `pipe2`, `clock_nanosleep`,
+2. **The kernel calls the bulk run names:** `statfs`, `pipe2`, `clock_nanosleep`, the vsyscall page,
    then `fork`, `execve`, `wait4` and pipes, so that `busybox sh -c` pipelines can
    be compared too. Add shell-pipeline cases to `test/cases.json`.
-4. **A wider corpus.** Alpine's static and dynamic packages, which use musl
+3. **A wider corpus.** Alpine's static and dynamic packages, which use musl
    and so make no processor-dependent choices. They can be fetched as a
    minirootfs in CI. The domain was blocked from this container.
-5. **The translator.** A WebAssembly module encoder, single-block regions,
+4. **The translator.** A WebAssembly module encoder, single-block regions,
    then the region pipeline from the spec. It is verified the way the spec
    says: run a region and the interpreter from the same state and compare. The
    lockstep tool's snapshot-and-compare loop is reused, with the interpreter in
