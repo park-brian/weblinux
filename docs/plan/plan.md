@@ -51,11 +51,12 @@ numbers are taken by hand by opening the page.
 
 | Step | Adds | Done when | Status |
 | --- | --- | --- | --- |
-| 2.1 WebAssembly memory back end | `src/wasm-memory.js`: the `Memory` interface over one biased 32-bit `WebAssembly.Memory`, bottom-up layout, growth. The loader takes its layout from the back end | Every unit test and bulk run case passes on both back ends (`verify-run --memory wasm`) | next |
-| 2.2 Runtime memory and CPU record | `src/x86/record.js`: record layout shared by the interpreter and translator. The interpreter's registers become a `BigUint64Array` view | Tests pass. Lockstep still clean | planned |
-| 2.3 Asynchronous run loop | `run_slice` with a budget, a scheduler that yields to the event loop every 8 ms, host operations that complete between slices, deterministic mode | The bulk run cases pass through the asynchronous loop in Node | planned |
-| 2.4 Page and worker | `web/`: an engine worker, the host API, a terminal page with a small VT100 renderer written here (no dependencies), image from a tar archive. `tools/serve.js`, a static server | Manual: a BusyBox shell in Chromium with pipelines and `^C`. Automated: a Playwright script types a pipeline and reads the screen | planned |
-| 2.5 Browser runner and diagnostics | `tools/browser-run.js` runs recorded cases in Chromium. System call tracing (`strace`-like log) and a crash report with registers, maps and the last system calls | All recorded cases pass in Chromium in CI | planned |
+| 2.1 WebAssembly memory back end | `src/wasm-memory.js`: the `Memory` interface over one biased 32-bit `WebAssembly.Memory`, bottom-up layout, growth. The loader takes its layout from the back end | Every unit test and bulk run case passes on both back ends (`verify-run --memory wasm`) | done |
+| 2.2 Shared memories for small processes | Experiment 7 found 124 memories per Chromium page. Processes whose mappings fit in a slice of a memory share it: each gets its own range and `layout.floor`/`limit`, `fork` copies into a free slice, and a process that outgrows its slice moves to a memory of its own. A memory pool of 8 slots. `fork` fails with `EAGAIN` only when no slice or memory is left | A test forks 500 live processes on the WebAssembly back end; bulk run cases pass with sharing forced on | next |
+| 2.3 CPU record | `src/x86/record.js`: the record layout shared by the interpreter and translator, in the runtime area of guest memory (experiment 8). The interpreter's registers become a `BigUint64Array` view of it | Tests pass. Lockstep still clean | planned |
+| 2.4 Asynchronous run loop | `run_slice` with a budget, a scheduler that yields to the event loop every 8 ms, host operations that complete between slices, deterministic mode | The bulk run cases pass through the asynchronous loop in Node | planned |
+| 2.5 Page and worker | `web/`: an engine worker, the host API, a terminal page with a small VT100 renderer written here (no dependencies), image from a tar archive. `tools/serve.js`, a static server | Manual: a BusyBox shell in Chromium with pipelines and `^C`. Automated: a Playwright script types a pipeline and reads the screen | planned |
+| 2.6 Browser runner and diagnostics | `tools/browser-run.js` runs recorded cases in Chromium. System call tracing (`strace`-like log) and a crash report with registers, maps and the last system calls | All recorded cases pass in Chromium in CI | planned |
 
 ## Milestone 3: baseline translator
 
@@ -80,6 +81,13 @@ milestone 3 is done and the experiment results are in, since both change them.
 | 6 Real distributions | Threads (`clone` with thread flags, `futex`, robust lists, TLS). `epoll`, `eventfd`, `timerfd`, `signalfd`, `statx`, `msync`, `memfd_create`. Shared anonymous memory across `fork`. Checked variant and check elimination. Checked stores for writable code. x86-64-v2 instructions. Reservations. Alpine and Debian images in CI |
 | 7 Network and persistence | Loopback sockets and local sockets. DNS over HTTPS. WebSocket relay in the development server. Persistent overlay |
 
+## Open items outside the steps
+
+- Run the milestone 0 experiments in Firefox and Safari by hand (`experiments/page.html`).
+- Check Chromium's WebAssembly trap handler on a normal machine: in this container it crashes the page.
+- x87 per-instruction vectors (the driver must carry x87 state).
+- Lockstep is slow after a million instructions on kernels without soft-dirty tracking; a cheaper way to find pages a system call wrote (per call, from its arguments) would fix it.
+
 ## Progress log
 
 | Date | Step | Pull request | Result |
@@ -91,3 +99,4 @@ milestone 3 is done and the experiment results are in, since both change them.
 | 2026-12-20 | 1.7 | 4 | Lockstep of glibc programs with CPUID faulting (`lockstep -c`): clean for 5 test programs, ls, sort, sed, grep, date, md5sum, awk and the first million instructions of python3. Found fxsave writing bytes the processor leaves alone, and lockstep never copying system call writes on kernels without soft-dirty tracking |
 | 2026-12-20 | 3.1 | 4 | `src/wasm/encode.js` with tests |
 | 2026-12-20 | 0.1 to 0.3 | 4 | All nine experiments in Node 22 and Chromium 158; decisions in [experiments.md](experiments.md). Firefox and Safari not run |
+| 2026-12-20 | 2.1 | 5 | `src/wasm-memory.js`; the loader and kernel take addresses from the memory's layout. All 46 bulk cases, 272 BusyBox applets and 182 of 191 sampled `/usr/bin` programs (the same as on the sparse back end) pass on it; unit tests run on both back ends |

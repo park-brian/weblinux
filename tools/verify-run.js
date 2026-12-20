@@ -14,6 +14,7 @@
 //   --jobs N                 parallel workers (default: CPU count)
 //   --filter REGEX           only cases whose name matches
 //   --max-instructions N     interpreter budget per case (default 2e8)
+//   --memory sparse|wasm     guest memory back end (default sparse)
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
 //   --json FILE              write every result
@@ -28,6 +29,7 @@ import { spawnSync, fork } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { cpus } from 'node:os';
 import { runProgram } from '../src/run.js';
+import { WasmMemory } from '../src/wasm-memory.js';
 import { isElf64X86 } from '../src/elf.js';
 import { HostFS } from './lib/hostfs.js';
 
@@ -38,13 +40,14 @@ else await main();
 
 async function main() {
   const args = process.argv.slice(2);
-  const opt = { jobs: cpus().length, filter: null, maxInstructions: 2e8, record: null, expect: null, json: null, show: 20 };
+  const opt = { jobs: cpus().length, filter: null, maxInstructions: 2e8, memory: 'sparse', record: null, expect: null, json: null, show: 20 };
   let cases = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--jobs') opt.jobs = +args[++i];
     else if (a === '--filter') opt.filter = new RegExp(args[++i]);
     else if (a === '--max-instructions') opt.maxInstructions = +args[++i];
+    else if (a === '--memory') opt.memory = args[++i];
     else if (a === '--record') opt.record = args[++i];
     else if (a === '--expect') opt.expect = args[++i];
     else if (a === '--json') opt.json = args[++i];
@@ -86,7 +89,7 @@ async function main() {
     const feed = () => {
       if (next >= cases.length) { current = null; w.disconnect(); return; }
       current = cases[next++];
-      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions });
+      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions, memory: opt.memory });
     };
     const record = (r) => {
       if (expected) r.native = expected.get(r.name)?.native ?? null;
@@ -218,7 +221,7 @@ function worker() {
   const latin1 = (b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1');
   process.on('disconnect', () => process.exit(0));
   process.on('message', (msg) => {
-    const { c, maxInstructions } = msg;
+    const { c, maxInstructions, memory } = msg;
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
     // A case that writes files gets a fresh directory. The interpreter runs
     // first: it never writes to the host, so the native run then starts from
@@ -230,6 +233,7 @@ function worker() {
     try {
       const r = runProgram({
         path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions,
+        createMemory: memory === 'wasm' ? () => new WasmMemory() : undefined,
       });
       emu = { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
         unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, timedOut: r.timedOut };

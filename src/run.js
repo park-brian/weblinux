@@ -15,14 +15,15 @@ import { signalName } from './linux/signals.js';
  * @param {number} [opts.maxInstructions] stop with a timeout after this many, over all processes
  * @param {number} [opts.maxOutput] bytes of stdout and stderr together before the run is killed
  * @param {boolean} [opts.trace] record system calls
+ * @param {() => import('./memory.js').Memory} [opts.createMemory] the guest memory back end (sparse by default)
  * @returns {{status: number|null, signal: string|null, stdout: Uint8Array, stderr: Uint8Array,
  *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean}}
  */
 export function runProgram(opts) {
-  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxInstructions = 5e8, maxOutput = 16 << 20, trace = false, now } = opts;
+  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxInstructions = 5e8, maxOutput = 16 << 20, trace = false, now, createMemory } = opts;
   const out = { 1: [], 2: [] };
   let outBytes = 0;
-  const kernel = new Kernel({ fs, stdin, cwd, trace, now, output: (fd, b) => {
+  const kernel = new Kernel({ fs, stdin, cwd, trace, now, createMemory, output: (fd, b) => {
     outBytes += b.length;
     if (outBytes > maxOutput) throw new Fault('SIGXFSZ', null, `output limit of ${maxOutput} bytes exceeded`);
     out[fd].push(b);

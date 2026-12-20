@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { runProgram, MemFS, Kernel } from '../src/index.js';
+import { runProgram, MemFS, Kernel, WasmMemory } from '../src/index.js';
 import { HostFS } from '../tools/lib/hostfs.js';
 
 const hello = new URL('../build/programs/hello', import.meta.url);
 
-test('a static musl program runs against an in-memory filesystem', { skip: !existsSync(hello) && 'run tools/build-test-programs.sh first' }, () => {
+for (const [name, createMemory] of [['sparse', undefined], ['wasm', () => new WasmMemory()]]) test(`a static musl program runs against an in-memory filesystem (${name} memory)`, { skip: !existsSync(hello) && 'run tools/build-test-programs.sh first' }, () => {
   const bytes = new Uint8Array(readFileSync(hello));
   const fs = new MemFS({ '/bin/hello': bytes });
-  const r = runProgram({ path: '/bin/hello', argv: ['/bin/hello', 'x'], fs });
+  const r = runProgram({ path: '/bin/hello', argv: ['/bin/hello', 'x'], fs, createMemory });
   assert.equal(r.status, 3);
   assert.equal(new TextDecoder().decode(r.stdout), 'hello from /bin/hello with 2 args\narg 1: x\n');
 });
