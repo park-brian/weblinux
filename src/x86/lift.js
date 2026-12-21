@@ -344,7 +344,6 @@ function flagsBody() {
   return c;
 }
 
-/** Emits one instruction at a time into a Code, inside the function's exit block. */
 /** Code that tells its lifter when it sets a local, so the lifter forgets what it knew of a register. */
 class BlockCode extends Code {
   constructor(lifter) { super(); this.lifter = lifter; }
@@ -352,6 +351,7 @@ class BlockCode extends Code {
   localTee(i) { this.lifter.forget(i); return super.localTee(i); }
 }
 
+/** Emits one instruction at a time into a Code, inside the function's exit block. */
 class Lifter {
   constructor() {
     this.c = new BlockCode(this);
