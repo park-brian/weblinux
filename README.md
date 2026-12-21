@@ -24,7 +24,7 @@ prior art.
 | `src/linux/` | System calls, processes, signals, terminals, ELF loader, filesystems, images (`imagefs.js`) |
 | `src/engine.js`, `src/shell.js` | The asynchronous run loop, and a shell on a terminal from an image |
 | `src/translate.js`, `src/x86/lift.js`, `src/wasm/` | The translator: hot blocks to WebAssembly |
-| `web/` | The browser page: terminal screen model, terminal, engine worker, `embed.js` for other pages |
+| `web/` | The browser page: terminal screen model, terminal, engine worker, translations kept between visits, `embed.js` for other pages |
 | `tools/` | Node command-line tools: run a program, and the three bulk verifiers |
 | `test/` | Unit tests (`node --test`), C test programs, run cases |
 

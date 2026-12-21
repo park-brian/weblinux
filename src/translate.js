@@ -29,15 +29,37 @@
 // memory back end can run translated code; with the sparse one the
 // interpreter runs everything.
 
-import { liftRegion, lookupEntry } from './x86/lift.js';
+import { liftRegion, lookupEntry, regionKey } from './x86/lift.js';
 import { EXIT, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 import { Fault, PAGE_SIZE, PROT_EXEC, PROT_WRITE } from './memory.js';
 
 /** Compiled modules by key, shared by every address space and translator. */
 const modules = new Map();
-/** Lifted regions by entry rip, shared likewise: [{ module, blocks, code (each block's bytes), stops (rips) }]. */
+/** Lifted regions by entry rip, shared likewise: [{ rip, module, blocks, code (each block's bytes), stops (rips) }]. */
 const lifted = new Map();
 const LIFTED_PER_RIP = 4;
+
+/** Keep lifted region `e` ({ rip, module, blocks, code, stops }) for any address space to take. */
+function keep(e) {
+  const list = lifted.get(e.rip) ?? [];
+  if (list.length === LIFTED_PER_RIP) list.shift();
+  lifted.set(e.rip, [...list, e]);
+}
+
+/**
+ * A region lifted in an earlier session, with its module compiled again
+ * from the bytes `onLift` gave (the translation cache, web/translation-cache.js):
+ * kept as if lifted here.
+ */
+export function preload({ rip, module, blocks, code, stops }) {
+  const key = regionKey(blocks, code);
+  if (modules.has(key)) return;
+  modules.set(key, module);
+  keep({ rip, module, blocks, code, stops });
+}
+
+/** The modules a region's code depends on, from src/: a change to any makes earlier translations stale. */
+export const TRANSLATOR_FILES = ['translate.js', 'x86/lift.js', 'wasm/encode.js', 'x86/decode.js', 'x86/record.js', 'wasm-memory.js', 'memory.js'];
 /** Table slots past which a slot's regions are not passed on, so that a slot running many programs starts afresh. */
 const MAX_SLOTS = 4096;
 
@@ -121,10 +143,13 @@ export class Translator {
    *   compiling and instantiating a block costs about as much as interpreting it a few hundred
    *   times, so a short-lived block is better left to the interpreter (tools/bench.js, browser-shell.js)
    * @param {number} [opts.check] entries of each region also run in the interpreter and compared (the region check)
+   * @param {(e: {rip: number, bytes: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[]}) => void} [opts.onLift]
+   *   called with each region compiled for the first time, and the module's bytes, to keep for preload()
    */
-  constructor({ threshold = 100, check = 0 } = {}) {
+  constructor({ threshold = 100, check = 0, onLift = null } = {}) {
     this.threshold = threshold;
     this.check = check;
+    this.onLift = onLift;
     this.stats = { lifted: 0, reused: 0, adopted: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
   }
 
@@ -213,13 +238,12 @@ export class Translator {
     for (const stop of region?.stops ?? []) stop.insn.blockEnd = true;
     if (!region?.bytes) { insn.failed = true; this.stats.failed++; return null; }
     const { blocks } = region;
-    const e = { module: modules.get(region.key), blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
+    const e = { rip, module: modules.get(region.key), blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
     if (!e.module) {
       modules.set(region.key, e.module = new WebAssembly.Module(region.bytes));
       this.stats.compiled++;
-      const list = lifted.get(rip) ?? [];
-      if (list.length === LIFTED_PER_RIP) list.shift();
-      lifted.set(rip, [...list, e]);
+      keep(e);
+      this.onLift?.({ rip, bytes: region.bytes, blocks, code: e.code, stops: e.stops });
     }
     this.stats.lifted++;
     return e;

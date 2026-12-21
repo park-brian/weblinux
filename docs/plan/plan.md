@@ -95,6 +95,34 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 5.6 (2026-12-21)
+
+- **What is kept.** Each region the translator compiles for the first
+  time goes to `onLift` with its module's bytes, its blocks, each block's
+  bytes and the instructions it stopped before. `web/translation-cache.js`
+  appends these as records to one file in the origin-private file system
+  every 2 seconds, off the run loop and under a Web Lock, so two tabs do
+  not interleave their writes. The file starts over past 64 MB; a record
+  cut short (a tab closed mid-write) ends the file's use there.
+- **The next visit** compiles every record before the shell starts and
+  hands it to `preload`, which keeps it as if lifted in this session:
+  any address space takes it at the entry's first run where its memory
+  holds the same bytes, through the same check as regions lifted from
+  other processes (5.3). Nothing about the file or its path is trusted
+  beyond that, so a library loaded at another address, or changed, simply
+  misses.
+- **The version** names the file: a hash of the source of every module
+  translated code depends on (`TRANSLATOR_FILES`, fetched from the
+  engine's own URL, so it works from a CDN too). A test keeps that list
+  equal to `src/translate.js`'s transitive imports. Files of other
+  versions are deleted when the cache opens.
+- **Measured** in the browser check: the first visit lifts 238 regions;
+  the reload loads 238 and lifts none, and is at its prompt about 15
+  percent sooner (250 ms against 300). The prompt is mostly start-up
+  code that runs too few times to lift, so the larger gain is in
+  workloads after it: they start translated. Static discovery (5.7) is
+  what reaches the code that runs only a few times.
+
 ### Notes from step 5.5 (2026-12-21)
 
 - **Input.** An OCI image layout, as a directory or a tar archive, or what
@@ -846,8 +874,8 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 5.3 Spawn costs | The next largest shares of the spawn profile, by function: `exec` copying the whole file in, the scans for pages in use at fork and release, the interpreter's first fetch of each instruction in a process | Spawn within 5 times native (the spec's target), or what stands in the way measured | done (4.4 times, warm) |
 | 5.4 Image format | `manifest`, `blobs` and `packs` as in the spec, read lazily over HTTP by a filesystem in the kernel (a system call waits for contents still on their way); the browser shell starts from it instead of the tar archive | Browser shell from an image in CI, also from the assembled site and another origin; first prompt no slower; download size recorded | done |
 | 5.5 Image builder | `tools/build-image.js --from` an OCI layout or archive, or `docker save` output, without Docker, flattening the layers (whiteouts, hard links, the container configuration's command, environment and working directory) | An Alpine image built in CI runs its BusyBox | done |
-| 5.6 Translation cache | Lifted regions kept in origin-private storage, keyed by translator version and their bytes, written when idle, so a reload starts warm | A reload's shell start lifts nothing anew, in the browser check | next |
-| 5.7 Static discovery and sidecars | The builder finds code from the entry point, symbols, unwind tables and init arrays, and writes region modules per file; the runtime loads them at a lookup miss | Bulk cases clean with sidecars; first-run interpreted share recorded | planned |
+| 5.6 Translation cache | Lifted regions kept in origin-private storage, keyed by translator version and their bytes, written when idle, so a reload starts warm | A reload's shell start lifts nothing anew, in the browser check | done |
+| 5.7 Static discovery and sidecars | The builder finds code from the entry point, symbols, unwind tables and init arrays, and writes region modules per file; the runtime loads them at a lookup miss | Bulk cases clean with sidecars; first-run interpreted share recorded | next |
 
 | Milestone | Steps, in order |
 | --- | --- |
@@ -898,3 +926,4 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 2026-12-21 | 5.3 | 22 | Blocks that run once a process are lifted on the shared count, and a slot's regions are taken over and chained when a process starts: a warm spawn takes 4.4 ms, 4.4 times native |
 | 2026-12-21 | 5.4 | 23 | The image format: a manifest, blobs and packs, read as files are read; the browser shell starts from it instead of a tar archive |
 | 2026-12-21 | 5.5 | 24 | `build-image.js --from` builds an image from an OCI layout or `docker save` archive; Alpine 3.21 runs from one in CI |
+| 2026-12-21 | 5.6 | 25 | Translations kept in origin-private storage between visits: a reload of the page loads the 238 regions the first visit lifted and lifts none |

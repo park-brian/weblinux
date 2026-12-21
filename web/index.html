@@ -35,6 +35,7 @@
       console.error(report.text);
     },
     onStats: (m) => {
+      window.stats = m; // for tools/browser-shell.js
       // The speed over the last busy stretch, so idle time at the prompt does not count.
       if (m.ms - last.ms < 20) return;
       const share = m.instructions ? ` (${Math.round((m.translated / m.instructions) * 100)}% translated)` : '';
