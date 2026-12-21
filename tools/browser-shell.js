@@ -68,8 +68,10 @@ const until = async (re, what, ms = 30000) => {
     await page.waitForTimeout(50);
   }
 };
-// A prompt: BusyBox's `~ #`, or another image's, such as Alpine's `host:~#`.
-const PROMPT = /^\S* ?[$#]( |$)/;
+// A prompt: BusyBox's `~ #`, or another image's, such as Alpine's `host:~#`
+// or bash's `root@host:~#`; not the end of a long command the terminal wrapped.
+const PROMPT = /^[\w@:~/.-]* ?[$#]( |$)/;
+const AT_PROMPT = /^[\w@:~/.-]* ?[$#]$/m; // waiting at one
 const prompts = async () => (await screen()).split('\n').filter((l) => PROMPT.test(l)).length;
 /** Type a command and wait for the next prompt. */
 const run = async (cmd, ms) => {
@@ -86,7 +88,7 @@ const engine = url ? null : `http://127.0.0.1:${server.address().port}`;
 if (url) await page.goto(url);
 else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/${image}/`);
 else await page.goto(`${engine}/web/?relay=/relay&image=../${image}/${args.includes('--interpret') ? '&translate=0' : ''}`);
-await until(/^\S* ?[$#]$/m, 'the first prompt');
+await until(AT_PROMPT, 'the first prompt');
 const ready = Date.now() - t0;
 await page.click('#term');
 
@@ -147,7 +149,7 @@ if (!crossOrigin) {
   const first = m;
   const t1 = Date.now();
   await page.reload();
-  await until(/^\S* ?[$#]$/m, 'the first prompt after a reload');
+  await until(AT_PROMPT, 'the first prompt after a reload');
   const again = Date.now() - t1;
   // The stats of the start alone: the check below lifts regions of its own.
   if (translated) {
@@ -160,7 +162,7 @@ if (!crossOrigin) {
   const reset = new URL(page.url());
   reset.searchParams.set('reset', '1');
   await page.goto(reset.href);
-  await until(/^\S* ?[$#]$/m, 'the first prompt after a reset');
+  await until(AT_PROMPT, 'the first prompt after a reset');
   await page.click('#term');
   if (!/^2 644$/m.test(await run(check))) await fail('files after a reset');
   cache = `; ${first.kept} changed files and directories kept for a reload and forgotten by a reset${cache}`;
