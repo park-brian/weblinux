@@ -1475,7 +1475,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | --- | --- | --- | --- |
 | 8.1 Cheaper lifting | Each block lifted once: a block's code does not depend on its region, so it is kept by address and taken again where fetching gives the same decoded instructions (the decoder's objects, kept by address and bytes). Modules are encoded as lists of byte arrays put together once, and a region takes its blocks' code without copying it | The same bytes for every region of the Python run; tests, bulk cases and region check clean; the Python run faster | done (9.1 s to 7.6 s) |
 | 8.2 Threshold and Python benchmark | The lift threshold measured again with 8.1, and the spec's Python benchmark (`fib(30)`, against native) in `tools/bench.js` from the host's Python, with its time split | The benchmark in CI's output; the threshold kept or changed by the numbers | done (threshold kept; see the notes) |
-| 8.3 Prebuilt translations for distributions | `build-translations.js` runs Python and the package manager in the Alpine and Debian page images, so the page starts them warm (5.7) | A reload's Python start in the browser check lifts little | planned |
+| 8.3 Prebuilt translations for distributions | `build-translations.js` runs `test/images/<image>.commands` (the shell's tools, Python, git, perl and the package manager without a network) in the Alpine and Debian page images, so the page starts them warm (5.7) | CI builds them from each image and the browser check there preloads them; their size recorded | next |
 
 ### Notes from step 8.2 (2026-12-21)
 
