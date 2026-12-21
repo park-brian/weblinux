@@ -1172,3 +1172,4 @@ Milestone 6, split after a survey of real programs (notes below):
 | 2026-12-21 | 6.3 | 30 | epoll, eventfd, timerfd and signalfd on poll's readiness, with timers waking pollers; a C test of each matches native |
 | 2026-12-21 | 6.4 | 31 | Local sockets: pairs, path and abstract names, and descriptors passed with SCM_RIGHTS; Python's socketpair and both asyncio cases pass, so 29 of 30 distribution cases do |
 | 2026-12-21 | 6.5 | 32 | Shared mappings seen by every process that maps them, copied to whichever runs; futexes in them work across processes; all 30 distribution cases pass |
+| 2026-12-21 | 6.6 (first part) | 33 | Regions chain through one small function per table instead of each importing the table, which in V8 gave every instance its own copy of it: translating a Python import of 8,000 regions took 1.6 GB of heap, now 0.2 GB, and runs twice as fast |

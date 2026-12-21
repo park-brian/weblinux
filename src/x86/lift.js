@@ -170,7 +170,7 @@ export function liftRegion(entry, fetch, seen = () => false) {
     .i32Const(LOOKUP_ENTRIES - 1).op(OP.i32_and).i32Const(3).op(OP.i32_shl).globalGet(3).op(OP.i32_add).localSet(H);
   c.localGet(H).mem('i32_load').localGet(RIP).op(OP.i32_wrap_i64).op(OP.i32_eq)
     .localGet(H).mem('i32_load', 4).i32Const(0).op(OP.i32_ne).op(OP.i32_and).if();
-  c.localGet(REC).localGet(DONE).localGet(BUDGET).localGet(H).mem('i32_load', 4).i32Const(1).op(OP.i32_sub).returnCallIndirect(RUN_TYPE);
+  c.localGet(REC).localGet(DONE).localGet(BUDGET).localGet(H).mem('i32_load', 4).i32Const(1).op(OP.i32_sub).returnCall(CHAIN_FN);
   c.end().end();
   c.localGet(DONE).i32Const(2).op(OP.i32_shl).localGet(RET).i32Const(3).op(OP.i32_and).op(OP.i32_or);
 
@@ -283,12 +283,24 @@ const REGION = new Module();
 const RUN_TYPE = REGION.type(['i32', 'i32', 'i32'], ['i32']);
 const X87_FN = REGION.importFunc('m', 'x87', REGION.type(['f64', 'f64', 'i32'], ['i32']));
 REGION.importMemory('m', 'mem', { min: 1, max: 65535 });
-REGION.importTable('m', 'tab', { elem: 'funcref', min: 1 });
+// The next region is tail-called through chain(rec, done, budget, slot), one
+// function per table of regions (CHAIN). Were the table imported here, every
+// instance would hold its own copy of it (V8's dispatch table), resized as
+// the table grows: memory that grows with regions times table size.
+const CHAIN_FN = REGION.importFunc('m', 'chain', REGION.type(['i32', 'i32', 'i32', 'i32'], ['i32']));
 REGION.importGlobal('m', 'lo', 'i64');
 REGION.importGlobal('m', 'hi', 'i64');
 REGION.importGlobal('m', 'marks', 'i32');
 REGION.importGlobal('m', 'lookup', 'i32');
 REGION.export('run', 'func', REGION.func(RUN_TYPE, LOCALS, new Code()));
+/** The module of chain(): instantiated with a table, it tail-calls the region in a slot. */
+export const CHAIN = (() => {
+  const m = new Module();
+  m.importTable('m', 'tab', { elem: 'funcref', min: 1 });
+  const run = m.type(['i32', 'i32', 'i32'], ['i32']);
+  m.export('chain', 'func', m.func(m.type(['i32', 'i32', 'i32', 'i32'], ['i32']), [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).returnCallIndirect(run)));
+  return new WebAssembly.Module(new Uint8Array(m.bytes()));
+})();
 const FLAGS_FN = REGION.func(REGION.type(['i32', 'i64', 'i64', 'i64', 'i32'], ['i32']), ['i64', 'i32'], flagsBody());
 
 /** F computed from pending flags: settle the lazy flags (FK = 0 after). */
