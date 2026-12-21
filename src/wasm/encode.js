@@ -99,7 +99,8 @@ export function sleb(n, out = []) {
 
 const encoder = new TextEncoder();
 const utf8 = (s) => Array.from(encoder.encode(s));
-const push = (out, bytes) => { for (let i = 0; i < bytes.length; i++) out.push(bytes[i]); return out; };
+/** Append bytes to an array, without spreading them as arguments. */
+export const push = (out, bytes) => { for (let i = 0; i < bytes.length; i++) out.push(bytes[i]); return out; };
 const vec = (items, enc) => {
   const out = uleb(items.length);
   for (const item of items) push(out, enc(item));

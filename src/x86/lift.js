@@ -1,8 +1,10 @@
-// The block lifter: one basic block of x86-64 as one WebAssembly function.
+// The lifter: a region of x86-64 basic blocks as one WebAssembly function.
 //
 // The function takes the byte offset of a CPU record (record.js) in the
-// memory it imports, loads the general registers and flags into locals, runs
-// the block's instructions on them, and stores them back with the next rip.
+// memory it imports, loads the general registers it uses and the flags into
+// locals, and runs its blocks on them: the entry block, then while the budget
+// allows any of its blocks that the last one went on to, so loops stay inside
+// it (step 4.1). When control leaves it, it stores them back with the next rip.
 // Then, if it ran to its end and the chain's budget allows, it tail-calls the
 // next rip's region through the address space's table when the lookup cache
 // in the runtime area has it (direct chaining, step 3.8), and otherwise
@@ -21,7 +23,7 @@
 // not check page permissions: an unmapped page inside the range reads as zero
 // and a read-only page can be written (checked code, milestone 6).
 
-import { Module, Code, OP } from '../wasm/encode.js';
+import { Module, Code, OP, push } from '../wasm/encode.js';
 import { MAP_1BYTE, MAP_0F } from './decode.js';
 import { R, EXIT } from './record.js';
 import { BIAS, CODE_MARK } from '../wasm-memory.js';
@@ -33,14 +35,15 @@ const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800;
 const SZP = SF | ZF | PF;
 const RSP = 4, RBP = 5, RAX = 0, RDX = 2;
 
-/** The most instructions in one region. */
-export const MAX_BLOCK = 256;
+/** The most instructions in one block, blocks in one region, and instructions in one region. */
+export const MAX_BLOCK = 256, MAX_BLOCKS = 16, MAX_REGION = 512;
 
 // Parameters: the record's offset, instructions done so far by the chain
 // of regions this call belongs to, and the chain's budget.
 const REC = 0, DONE = 1, BUDGET = 2;
 // Locals.
-const G = (n) => 3 + n;          // rax..r15, i64
+let used = 0;                     // registers the region being lifted uses, a bit each
+const G = (n) => { used |= 1 << n; return 3 + n; }; // rax..r15, i64
 const F = 19;                     // flags, i32
 const A = 20, B = 21, RES = 22, ADDR = 23, T = 24, RIP = 25; // i64
 const RET = 26;                   // i32, this region's (instructions << 2) | status
@@ -48,7 +51,8 @@ const SPAN = 27;                  // i64, addresses [lo, lo + SPAN) are in range
 const OVF = 28;                   // i32, imul's overflow
 const E1 = 29, E2 = 30;           // i64, more scratch (mul, div)
 const H = 31;                     // i32, the next region's lookup cache entry
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32'];
+const BLK = 32;                   // i32, the number of the block to run next
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32'];
 
 /** The region lookup cache (RUNTIME.LOOKUP): entries of [rip, table slot + 1], 8 bytes each, direct-mapped. */
 export const LOOKUP_ENTRIES = 0x8000;
@@ -78,56 +82,68 @@ const UNSUPPORTED = Symbol('unsupported');
 const unsupported = () => { throw UNSUPPORTED; };
 
 /**
- * Lift the block at `rip`.
- * @param {number} rip
+ * Lift the region at `entry`: its block, and the blocks its blocks branch to
+ * directly that `seen` says have run, transitively, up to MAX_BLOCKS blocks
+ * and MAX_REGION instructions.
+ * @param {number} entry
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
- * @returns {{bytes?: Uint8Array, count?: number, len?: number, key?: string, stop: object|null} | null} the module (importing
- *   memory `m.mem`, table `m.tab` (the address space's regions), i64 globals `m.lo` and `m.hi` (the
- *   address range), i32 globals `m.marks` (the byte offset of lo's page in the permission table) and
- *   `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget)`), the instructions and bytes it
- *   covers, a cache key, and the unhandled instruction it stopped before, if any (alone when that
- *   is the first; null when nothing can be fetched)
+ * @param {(rip: number) => boolean} [seen] whether a block start has run (only the entry block is lifted without it)
+ * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: object[]} | null}
+ *   the module (importing memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
+ *   `m.lo` and `m.hi` (the address range), i32 globals `m.marks` (the byte offset of lo's page in the
+ *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget)`),
+ *   a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
+ *   unhandled instructions blocks stopped before; only `stops` when the entry's first instruction is
+ *   unhandled, and null when nothing can be fetched
  */
-export function liftBlock(rip, fetch) {
+export function liftRegion(entry, fetch, seen = () => false) {
+  used = 0;
+  const blocks = [], stops = [], index = new Map(); // rip -> block number
+  let total = 0;
+  for (const queue = [entry]; queue.length && blocks.length < MAX_BLOCKS && total < MAX_REGION;) {
+    const rip = queue.shift();
+    if (index.has(rip)) continue;
+    const b = liftBlock(rip, fetch, Math.min(MAX_BLOCK, MAX_REGION - total));
+    if (b?.stop) stops.push(b.stop);
+    if (!b?.count) { if (!blocks.length) return b && { stops }; continue; }
+    index.set(rip, blocks.length);
+    blocks.push(b);
+    total += b.count;
+    for (const t of b.targets) if (!index.has(t) && seen(t)) queue.push(t);
+  }
+  for (const b of blocks) b.next = b.targets.filter((t) => index.has(t));
+
   const c = new Code();
-  const lifter = new Lifter(c);
-  let at = rip, count = 0, stop = null;
-  let key = rip.toString(16) + ':'; // then the block's bytes, one character each
-  // Entry: registers and flags from the record, and the span of valid addresses.
-  for (let n = 0; n < 16; n++) c.localGet(REC).mem('i64_load', R.GPR + 8 * n).localSet(G(n));
+  // Entry: the registers the region uses and the flags from the record, and the span of valid addresses.
+  const regs = [];
+  for (let n = 0; n < 16; n++) if (used & (1 << n)) regs.push(n);
+  for (const n of regs) c.localGet(REC).mem('i64_load', R.GPR + 8 * n).localSet(G(n));
   c.localGet(REC).mem('i32_load', R.FLAGS).localSet(F);
   // SPAN = min(hi, BIAS + memory bytes) - lo
   c.globalGet(1).memorySize().op(OP.i64_extend_i32_u).i64Const(16).op(OP.i64_shl).i64Const(BIAS).op(OP.i64_add).localTee(T)
     .globalGet(1).localGet(T).op(OP.i64_lt_u).op(OP.select).globalGet(0).op(OP.i64_sub).localSet(SPAN);
-  c.block(); // $exit
-  let ended = false;
-  while (count < MAX_BLOCK) {
-    const insn = fetch(at);
-    if (!insn) break;
-    const mark = c.b.length;
-    lifter.k = count;
-    lifter.rip = at;
-    lifter.next = at + insn.len;
-    try {
-      lifter.insn(insn);
-    } catch (e) {
-      if (e !== UNSUPPORTED) throw e;
-      c.b.length = mark;
-      stop = insn;
-      break;
+  // Blocks run in a loop that dispatches on BLK, each inside an if (so at the
+  // same depth whatever their number: lifted alone, liftBlock). After a block,
+  // DONE counts its instructions, and the next block runs if it is one of the
+  // region's and the budget allows; otherwise the region exits.
+  c.block().loop(); // $exit, $top
+  blocks.forEach((b, i) => {
+    c.localGet(BLK).i32Const(i).op(OP.i32_eq).if();
+    push(c.b, b.code.b);
+    c.localGet(DONE).i32Const(b.count).op(OP.i32_add).localSet(DONE);
+    if (b.next.length) {
+      c.localGet(DONE).localGet(BUDGET).op(OP.i32_lt_u).if();
+      for (const t of b.next) {
+        c.localGet(RIP).i64Const(t).op(OP.i64_eq).if().i32Const(index.get(t)).localSet(BLK).br(3).end();
+      }
+      c.end();
     }
-    key += String.fromCharCode(...insn.bytes);
-    count++;
-    at += insn.len;
-    if (endsBlock(insn)) { ended = true; break; }
-  }
-  if (!count) return stop && { stop };
-  // Falling out of the last instruction: RIP was set by a control transfer, or is the next instruction.
-  if (!ended) c.i64Const(at).localSet(RIP);
-  c.i32Const((count << 2) | EXIT.NEXT).localSet(RET);
-  c.end();
+    c.i32Const(EXIT.NEXT).localSet(RET).br(2);
+    c.end();
+  });
+  c.end().end();
   // Exit: everything back to the record.
-  for (let n = 0; n < 16; n++) c.localGet(REC).localGet(G(n)).mem('i64_store', R.GPR + 8 * n);
+  for (const n of regs) c.localGet(REC).localGet(G(n)).mem('i64_store', R.GPR + 8 * n);
   c.localGet(REC).localGet(F).mem('i32_store', R.FLAGS);
   c.localGet(REC).localGet(RIP).mem('i64_store', R.RIP);
   c.localGet(REC).localGet(RET).i32Const(3).op(OP.i32_and).mem('i32_store', R.STATUS);
@@ -148,7 +164,59 @@ export function liftBlock(rip, fetch) {
   c.localGet(DONE).i32Const(2).op(OP.i32_shl).localGet(RET).i32Const(3).op(OP.i32_and).op(OP.i32_or);
 
   REGION.funcs[0].code = c;
-  return { bytes: REGION.bytes(), count, len: at - rip, key, stop };
+  const key = blocks.map((b) => b.key).join(' ');
+  return { bytes: REGION.bytes(), key, blocks: blocks.map(({ rip, len, count, next }) => ({ rip, len, count, next })), stops };
+}
+
+/**
+ * Lift the block at `rip` (at most `max` instructions) as code that runs
+ * two levels inside the function's exit block: it sets RIP to where control
+ * goes on, or exits early with RET set. Also gives its instruction count,
+ * length, the direct targets of its last instruction, its cache key, and the
+ * unhandled instruction it stopped before, if any.
+ */
+function liftBlock(rip, fetch, max) {
+  const c = new Code();
+  const lifter = new Lifter(c);
+  lifter.depth = 2; // the dispatch's if, and the loop
+  let at = rip, count = 0, stop = null, last = null;
+  let key = rip.toString(16) + ':'; // then the block's bytes, one character each
+  while (count < max) {
+    const insn = fetch(at);
+    if (!insn) break;
+    const mark = c.b.length;
+    lifter.k = count;
+    lifter.rip = at;
+    lifter.next = at + insn.len;
+    try {
+      lifter.insn(insn);
+    } catch (e) {
+      if (e !== UNSUPPORTED) throw e;
+      c.b.length = mark;
+      stop = insn;
+      break;
+    }
+    key += String.fromCharCode(...insn.bytes);
+    count++;
+    at += insn.len;
+    if (endsBlock(insn)) { last = insn; break; }
+  }
+  if (!count) return stop && { count, stop };
+  // Falling out of the last instruction: RIP was set by a control transfer, or is the next instruction.
+  if (!last) c.i64Const(at).localSet(RIP);
+  return { rip, len: at - rip, count, code: c, key, stop, targets: last ? targets(last, at) : stop ? [] : [at] };
+}
+
+/** Where a control transfer ending at `next` may go, when that is known when lifting. */
+function targets(insn, next) {
+  const op = insn.opcode;
+  const rel = () => next + Number(insn.imm);
+  if (insn.map === MAP_1BYTE) {
+    if ((op >= 0x70 && op <= 0x7f)) return [rel(), next];
+    if (op === 0xe8 || op === 0xe9 || op === 0xeb) return [rel()];
+  }
+  if (insn.map === MAP_0F && op >= 0x80 && op <= 0x8f) return [rel(), next];
+  return [];
 }
 
 // Every region module is the same but for its function's body, so one

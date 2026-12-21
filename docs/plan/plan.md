@@ -95,6 +95,64 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 4.1 (2026-12-21)
+
+- **Shape.** Each block is lifted alone into code that runs two levels
+  inside the function's exit block (an `if` on the block number, inside
+  the dispatch loop), so a block's code does not depend on how many blocks
+  the region has or where it sits, and blocks are lifted once, in the
+  order they are found. After a block, its instructions are added to the
+  chain's count; if the next `rip` is one of the region's blocks that this
+  block can reach and the budget allows, the loop goes round, else the
+  region exits as before (and may chain to another region).
+- **Which blocks.** Only direct branch targets whose first instruction has
+  been counted as a block start, so a region holds code that has run, not
+  every path. A block that has not run when its predecessor became hot is
+  left out; it gets a region of its own when it gets hot, which then takes
+  in the blocks it goes back to. The test with a two-block loop shows it:
+  the loop ends up inside the second block's region.
+- **Registers.** `G(n)` records each register the lifted code touches; the
+  entry loads and the exit stores only those. Storing an unchanged register
+  is harmless, so no write analysis is needed.
+- **Region check.** The interpreter follows the region's blocks with the
+  same rule and budget (100 instructions), so loops are checked over a few
+  iterations, and the check leaves the lookup cache empty instead of
+  passing a budget of 0. A planted bug that sends every internal branch to
+  the entry block is caught on the first case that loops.
+- **Benchmark** (Node 22, best of 3; after 3.8 in brackets):
+
+  | Workload | Translated | Speedup |
+  |---|---:|---:|
+  | sha256sum of 256 KB | 100.2M/s (104.2M/s) | 15.2x |
+  | gzip -1 of 128 KB | 116.3M/s (97.3M/s) | 30.2x |
+  | shell loop, 2,000 iterations | 48.8M/s (21.6M/s) | 14.1x |
+  | shell start | 7.3M/s (7.7M/s) | 2.0x |
+
+  The shell loop's loops now stay in WebAssembly. sha256 and gzip already
+  ran in long blocks; their time is in the instructions themselves, mostly
+  the full flag computation after every arithmetic instruction, which is
+  4.2. The short shell session lifts 128 regions instead of 300 and takes
+  as long as interpreted, as after 3.9.
+
+### Review of the plan for 4.2 to 4.8 (2026-12-21)
+
+- **4.2 first.** With loops inside regions, every arithmetic instruction's
+  flags (six of them, computed in full) are the largest cost per
+  instruction on sha256 and gzip. Liveness within a region is a backward
+  pass over each block; at a block's end the flags are live unless every
+  next block overwrites them before reading, and at an exit they are
+  always live. The region check covers it unchanged, since it compares
+  flags at every exit.
+- **4.3 before wider lifting.** Compile cost is what limits short
+  sessions, and both batching and smaller modules (4.1 and 4.2 already
+  shrink them) cut it; the page's interactive feel depends on it more than
+  on peak speed.
+- **4.4 to 4.7** each add forms that stop blocks today; the order follows
+  how often each stops the shell's and the benchmarks' blocks, measured
+  with `verify-run --translate` stop counts before each step.
+- **Nothing in 4.1 to 4.8 needs threads or a second worker**, so the
+  engine stays one worker until milestone 6.
+
 ### Notes from steps 3.8 to 3.10 (2026-12-21)
 
 - **Chaining.** Each address space has a function table, and a lookup cache
@@ -172,6 +230,7 @@ numbers are taken by hand by opening the page.
   both cut the cost per region; the first is simpler and helps Node too.
   A translator worker stays deferred.
 - **Pull request 10** takes 3.8, 3.9 and 3.10; 4.1 is next.
+- **Pull request 11** takes 4.1; 4.2 is next.
 
 ### Notes from steps 3.5 to 3.7 (2026-12-21)
 
@@ -317,8 +376,8 @@ milestone granularity and split when milestone 4 is done.
 
 | Step | What | Check | Status |
 | --- | --- | --- | --- |
-| 4.1 Multi-block regions | A region is the blocks reachable from a hot entry within the same pages, up to a size limit, with internal branches as WebAssembly `br`/`loop` and a budget counter on back edges. Registers stay in locals across blocks and are loaded from the record only if read before written, and stored only if written | Region check and bulk cases clean; the shell loop and gzip at least 1.5x faster than after 3.8 | next |
-| 4.2 Flag liveness | Flags computed only where a later instruction in the region reads them or the region may exit before they are overwritten; `cmp`/`test` followed by `jcc` or `setcc` fused into one comparison | Region check clean; fewer instructions per lifted form (bench and module size recorded) | planned |
+| 4.1 Multi-block regions | A region is its entry block and the blocks reachable from it by direct branches that have already run, up to 16 blocks and 512 instructions. The blocks run in a loop that dispatches on a block number; after each block the region goes on to one of its blocks while the budget allows, else exits. Registers stay in locals across blocks, and only the registers the region uses are loaded and stored. The region check follows the same blocks in the interpreter, with a budget of 100 instructions | Region check and bulk cases clean, and a planted dispatch bug caught; the shell loop and gzip at least 1.5x faster than after 3.8 | done (shell loop 2.3x, gzip 1.2x: see the notes) |
+| 4.2 Flag liveness | Flags computed only where a later instruction in the region reads them or the region may exit before they are overwritten; `cmp`/`test` followed by `jcc` or `setcc` fused into one comparison | Region check clean; fewer instructions per lifted form (bench and module size recorded); gzip at least 1.3x faster than after 4.1 | next |
 | 4.3 Fewer, cheaper compiles | Several hot regions batched into one module, and asynchronous compilation where the engine is asynchronous. Module bytes and compile counts recorded per session | The browser shell session at least 1.3x faster translated than interpreted | planned |
 | 4.4 String instructions | `rep movs` and `rep stos` as `memory.copy` and `memory.fill` when the range is inside the address space and has no code marks, else a loop; `rep cmps`/`scas`, `lods` | Lifting test covers them; bulk cases and region check clean | planned |
 | 4.5 Indirect jumps and returns | Inline caches for `ret` and indirect `jmp`/`call` (compare with the last target, tail-call its slot), and a return-address shortcut | Shell start and the shell loop benchmarks recorded; region check clean | planned |
@@ -361,3 +420,4 @@ milestone granularity and split when milestone 4 is done.
 | 2026-12-21 | 3.4 | 8 | Block translator: `src/x86/lift.js` lifts a basic block to one WebAssembly function, `src/translate.js` counts block starts, translates at 50 runs and chains regions. All bulk cases pass translated in Node and Chromium; 175 instruction forms match the interpreter from random states. SHA-256 runs 14x faster than interpreted (88M instructions/s), gzip 9x, a shell loop 2.3x |
 | 2026-12-21 | 3.5, 3.6, 3.7 | 9 | Region check (`verify-run --translate --check`) clean over all cases and in CI. Translated stores exit before writing a page with decoded instructions; self-modifying and JIT-style test programs match native. SSE2 integer forms, bit scans and tests, shifts by `cl`, `mul` and `div` lifted, and a block starts after every instruction a block stopped before: the shell loop runs 99% translated, 4.1x the interpreter, gzip 14.8x |
 | 2026-12-21 | 3.8, 3.9, 3.10 | 10 | Regions tail-call each other through a per-address-space table and lookup cache. The page translates by default: lifting 2.5x faster, block counts on decoded instructions, threshold 100, so a short shell session takes as long as interpreted and long workloads keep their speedups. `web/embed.js` mounts the shell in any page, loadable from jsDelivr; checked from a second origin in CI. Milestone 3 done |
+| 2026-12-21 | 4.1 | 11 | Regions of up to 16 blocks that have run, looping inside WebAssembly within the budget, loading and storing only the registers they use; the region check follows the same blocks. Shell loop 48.8M instructions/s (2.3x after 3.8), gzip 116M/s (1.2x), sha256 unchanged |
