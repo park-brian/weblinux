@@ -97,8 +97,7 @@ class Regions {
     this.slots = warm?.slots ?? 0;
     this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
-    this.cpu = null; // the CPU running here, set by enter(), for x87Helper
-    this.imports = { m: { x87: (rip, addr, flags) => x87Helper(this.cpu, rip, addr, flags), mem: mem.space.wasm, chain: new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports.chain, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
+    this.imports = { m: { x87: x87Helper, mem: mem.space.wasm, chain: new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports.chain, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.run = new Map(); // entry rip -> { fn, entry, blocks, checked, slot, owner }
     this.lo = Infinity;   // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
     this.hi = 0;
@@ -285,7 +284,7 @@ export class Translator {
     let r = this.region(cpu, regions, cpu.rip);
     if (!r) return 0;
     mem.activate();
-    regions.cpu = cpu;
+    running = cpu;
     const { u8, base } = mem.runtimeArea();
     const dv = new DataView(u8.buffer);
     const off = base + recordOffset(0);
@@ -421,13 +420,21 @@ function differ(want, got) {
 const NOT_HERE = () => { throw new Fault('SIGILL', null, 'not implemented'); };
 
 /**
+ * The CPU that translated code runs for, set by enter(). Not one per
+ * Regions: a region instantiated for one address space runs in the next
+ * one its slot holds (adopt), and its imports are the first one's.
+ */
+let running = null;
+
+/**
  * m.x87 (lift.js, step 4.8): run the x87 instruction at `rip` on the CPU's
  * x87 state with the interpreter's exact code, its memory operand at `addr`
  * (checked by the region) and the flags `flags`. Returns the flags it leaves,
  * or the status word for fnstsw ax, or -1 with nothing changed if it faults
  * or is not implemented, for the interpreter to run it.
  */
-function x87Helper(cpu, rip, addr, flags) {
+function x87Helper(rip, addr, flags) {
+  const cpu = running;
   const insn = cpu.fetch(rip), x = cpu.x87;
   const saved = insn.mod !== 3 ? x.state() : null; // a fault can come after part of the instruction is done
   cpu.flags = flags;

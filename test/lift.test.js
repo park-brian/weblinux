@@ -661,6 +661,26 @@ test('the next address space in a slot takes over the regions the last one left,
   assert.deepEqual(stats(), [2, 1, 1]); // another program: instantiated from the lifted region
 });
 
+test('a region taken over from the last address space in a slot runs x87 instructions on the new one', () => {
+  // fld1; fld1; faddp; int3, at an address no other test uses.
+  const at = CODE + 0x3000, code = Uint8Array.of(0xd9, 0xe8, 0xd9, 0xe8, 0xde, 0xc1, 0xcc);
+  const pool = new MemoryPool({ maxMemories: 1 });
+  const tr = new Translator({ threshold: 1 });
+  const run = () => {
+    const mem = pool.create({ low: true, exe: 'x87' });
+    mem.map(CODE, 0x8000, PROT_READ | PROT_EXEC);
+    mem.writeBytes(at, code);
+    const cpu = new CPU(mem);
+    cpu.rip = at;
+    const n = tr.enter(cpu, mem, 10);
+    mem.release();
+    return [n, cpu.x87.toDouble(cpu.x87.st(0))]; // the bits of a double
+  };
+  assert.deepEqual(run(), [3, 0x4000000000000000n]); // 2.0
+  assert.deepEqual(run(), [3, 0x4000000000000000n]); // 2.0
+  assert.equal(tr.stats.adopted, 1);
+});
+
 test('a block hot only over many address spaces is lifted, for the next to take at its first run', () => {
   // inc rax; int3, at an address no other test uses.
   const at = CODE + 0x4000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
