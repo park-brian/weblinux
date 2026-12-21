@@ -83,8 +83,8 @@ const unsupported = () => { throw UNSUPPORTED; };
 
 /**
  * Lift the region at `entry`: its block, and the blocks its blocks branch to
- * directly that `seen` says have run, transitively, up to MAX_BLOCKS blocks
- * and MAX_REGION instructions.
+ * directly or return to after a call that `seen` says have run,
+ * transitively, up to MAX_BLOCKS blocks and MAX_REGION instructions.
  * @param {number} entry
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
  * @param {(rip: number) => boolean} [seen] whether a block start has run (only the entry block is lifted without it)
@@ -109,9 +109,11 @@ export function liftRegion(entry, fetch, seen = () => false) {
     index.set(rip, blocks.length);
     blocks.push(b);
     total += b.count;
-    for (const t of b.targets) if (!index.has(t) && seen(t)) queue.push(t);
+    for (const t of b.returnsTo === undefined ? b.targets : [...b.targets, b.returnsTo]) if (!index.has(t) && seen(t)) queue.push(t);
   }
-  for (const b of blocks) b.next = b.targets.filter((t) => index.has(t));
+  // A return or an indirect jump or call may go to any of the region's
+  // blocks, most often the one after a call in it: the dispatch compares.
+  for (const b of blocks) b.next = b.indirect ? [...index.keys()] : b.targets.filter((t) => index.has(t));
 
   const c = new Code();
   // Entry: the registers the region uses and the flags from the record, and the span of valid addresses.
@@ -204,8 +206,14 @@ function liftBlock(rip, fetch, max) {
   if (!count) return stop && { count, stop, stopAt: at };
   // Falling out of the last instruction: RIP was set by a control transfer, or is the next instruction.
   if (!last) c.i64Const(at).localSet(RIP);
-  return { rip, len: at - rip, count, code: c, key, stop, stopAt: at, targets: last ? targets(last, at) : stop ? [] : [at] };
+  return { rip, len: at - rip, count, code: c, key, stop, stopAt: at, targets: last ? targets(last, at) : stop ? [] : [at],
+    indirect: !!last && indirect(last), returnsTo: last && isCall(last) ? at : undefined };
 }
+
+/** Whether a control transfer goes where a register or memory says: ret, or jmp or call through r/m. */
+const indirect = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xc2 || insn.opcode === 0xc3 || (insn.opcode === 0xff && ((insn.reg & 7) === 2 || (insn.reg & 7) === 4)));
+/** Whether an instruction is a call, which a return comes back after. */
+const isCall = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xe8 || (insn.opcode === 0xff && (insn.reg & 7) === 2));
 
 /** Where a control transfer ending at `next` may go, when that is known when lifting. */
 function targets(insn, next) {
