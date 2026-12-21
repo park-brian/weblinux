@@ -39,7 +39,9 @@ export function report(results, secs, opt) {
   const counts = {};
   for (const r of results) counts[r.verdict] = (counts[r.verdict] ?? 0) + 1;
   const insns = results.reduce((s, r) => s + r.emu.instructions, 0);
-  console.log(`cases: ${results.length} in ${secs.toFixed(1)} s, ${(insns / 1e6).toFixed(1)}M guest instructions interpreted`);
+  const translated = results.reduce((s, r) => s + (r.emu.translated ?? 0), 0);
+  const tr = translated ? ` (${(translated / 1e6).toFixed(1)}M of them translated)` : '';
+  console.log(`cases: ${results.length} in ${secs.toFixed(1)} s, ${(insns / 1e6).toFixed(1)}M guest instructions run${tr}`);
   console.log('verdicts: ' + Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', '));
 
   const unimpl = tally(by('unimplemented').map((r) => r.emu.unimplemented));

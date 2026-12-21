@@ -28,6 +28,9 @@ import { loadProgram } from './loader.js';
 import { Vfs, normalize } from './vfs.js';
 import { Tty, TtyFile } from './tty.js';
 import { crashReport } from './diagnostics.js';
+import { writeRecord, readRecord, recordOffset } from '../x86/record.js';
+import { Translator } from '../translate.js';
+import { endsBlock } from '../x86/lift.js';
 
 export { Errno } from './files.js';
 export const { SIGNAL_NAMES } = S;
@@ -131,8 +134,12 @@ export class Kernel {
    * @param {() => number} [opts.now] wall clock in ms
    * @param {number} [opts.seed] for getrandom and AT_RANDOM
    * @param {(opts: {low?: boolean}) => Memory} [opts.createMemory]
+   * @param {boolean|Translator} [opts.translate] run hot blocks as WebAssembly (with a WebAssembly memory back end)
+   * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
    */
-  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory() }) {
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false }) {
+    this.recordRoundTrip = recordRoundTrip;
+    this.translator = translate === true ? new Translator() : translate || null;
     this.wallClock = now;
     this.skew = 0;
     // Every change to files stays in memory, over whatever filesystem the host gave.
@@ -470,14 +477,24 @@ export class Kernel {
     this.resched = false;
     const cpu = task.cpu;
     const start = cpu.insnCount;
+    const mem = task.proc.mem;
+    const tr = this.translator && Translator.supports(mem) ? this.translator : null;
     try {
+      // At a block start (after a control transfer) translated code may run
+      // on; whatever it returns, the interpreter runs the next instruction.
+      let atStart = true;
       for (let i = 0; i < budget && !this.resched; i++) {
         // A task sharing a slot of a WebAssembly memory (wasm-memory.js) gets
         // its pages put back before it runs on. Not before the first
         // instruction: a blocked call that is retried and blocks again would
-        // swap for nothing.
-        if (i === 1) task.proc.mem.activate?.();
-        cpu.step();
+        // swap for nothing. (Translated code activates it on entry.)
+        if (i === 1) mem.activate?.();
+        if (tr && atStart) {
+          i += tr.enter(cpu, mem, budget - i);
+          if (i >= budget) break;
+        }
+        const insn = cpu.step();
+        if (tr) atStart = insn.ends ??= endsBlock(insn);
       }
     } catch (e) {
       if (!(e instanceof Fault)) throw e;
@@ -485,6 +502,11 @@ export class Kernel {
     } finally {
       const n = task.cpu.insnCount - start;
       if (task.cpu === cpu) { this.insns += n; task.insns += n; }
+      if (this.recordRoundTrip && !task.dead) {
+        const { u8, base } = task.proc.mem.runtimeArea();
+        writeRecord(task.cpu, u8, base + recordOffset(0));
+        readRecord(task.cpu, u8, base + recordOffset(0));
+      }
     }
   }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Run bulk cases in Chromium and compare with native runs.
 //
-//   node tools/browser-run.js [--expect FILE] [--filter REGEX] [--max-instructions N] [--json FILE] CASES.json ...
+//   node tools/browser-run.js [--expect FILE] [--filter REGEX] [--max-instructions N] [--translate] [--json FILE] CASES.json ...
 //
 // Each case first runs in the interpreter here, with a filesystem that notes
 // every path it touches. Those files (and the names in directories it lists)
@@ -29,6 +29,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--filter') opt.filter = new RegExp(args[++i]);
   else if (a === '--max-instructions') opt.maxInstructions = +args[++i];
   else if (a === '--json') opt.json = args[++i];
+  else if (a === '--translate') opt.translate = true;
   else if (a === '--show') opt.show = +args[++i];
   else cases.push(...loadCases(a));
 }
@@ -131,7 +132,7 @@ const results = [];
 for (const { c, cwd, native } of prepared) {
   let emu;
   try {
-    emu = await page.evaluate((x) => window.runCase(x), { argv: c.argv, stdin: c.stdin, cwd, env: ENV, maxInstructions: opt.maxInstructions });
+    emu = await page.evaluate((x) => window.runCase(x), { argv: c.argv, stdin: c.stdin, cwd, env: ENV, maxInstructions: opt.maxInstructions, translate: opt.translate });
   } catch (e) {
     emu = { status: null, signal: 'INTERNAL', stdout: '', stderr: '', error: String(e.message ?? e), unimplemented: null, unknownSyscalls: {}, instructions: 0, timedOut: false };
   }

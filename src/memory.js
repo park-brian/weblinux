@@ -8,6 +8,8 @@
 // WebAssembly memory, for the browser and translated code; the two differ
 // only in the page store methods at the end of this class and in `layout`.
 
+import { RUNTIME, RECORD_SIZE } from './x86/record.js';
+
 export const PAGE_SIZE = 4096;
 const PAGE_SHIFT = 12;
 const PAGE_MASK = PAGE_SIZE - 1;
@@ -92,6 +94,7 @@ export class Memory {
 
   /** Called when a store hits an executable page: drop decodings from it. */
   onCodeWrite(page) {
+    this.regions?.drop(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
     const list = this.codePages.get(page);
     if (!list) return;
     for (const addr of list) this.code.delete(addr);
@@ -100,6 +103,7 @@ export class Memory {
 
   /** Drop cached decodings of [start, end), after a mapping change there. */
   flushCode(start = 0, end = Infinity) {
+    this.regions?.drop(start, end);
     if (!this.code.size) return;
     if (end === Infinity) { this.code.clear(); this.codePages.clear(); return; }
     const first = Math.floor(start / PAGE_SIZE), last = Math.ceil(end / PAGE_SIZE);
@@ -416,6 +420,17 @@ export class Memory {
     }
   }
 
+  /**
+   * Where this address space's runtime area (CPU records and caches, see
+   * x86/record.js) lives: bytes [base, base + RUNTIME.SIZE) of `u8`. The
+   * sparse back end has no room in guest memory for it, so it gets a small
+   * buffer holding the task records only.
+   */
+  runtimeArea() {
+    this.scratch ??= new Uint8Array(RUNTIME.RECORDS + RUNTIME.MAX_RECORDS * RECORD_SIZE);
+    return { u8: this.scratch, base: 0 };
+  }
+
   // ---- page store: what back ends replace ----
 
   /** The contents of page `no`, or undefined if it was never touched. */
@@ -433,5 +448,5 @@ export class Memory {
   }
   copyPages(from) { for (const [no, d] of from.data) this.data.set(no, d.slice()); }
   /** Drop everything, when the last user of the address space is gone. */
-  release() { this.vmas = []; this.data.clear(); this.flushCode(); this.lastPageNo = -1; }
+  release() { this.vmas = []; this.data.clear(); this.flushCode(); this.regions = null; this.lastPageNo = -1; }
 }

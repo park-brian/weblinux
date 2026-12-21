@@ -7,8 +7,16 @@
 // code, and guest addresses stop at 4 GB. Each address space starts with a
 // 2 MB runtime area (CPU records and caches, see the spec) that the kernel
 // never maps for the guest. Programs are laid out bottom-up so a memory stays
-// as small as its processes; it grows as higher pages are touched and never
+// as small as its processes; it grows to cover every mapping and never
 // shrinks.
+//
+// Pages are eager. Translated code reads and writes the memory directly, with
+// no first-touch path, so a private file mapping is copied in when it is
+// mapped, and the memory always covers every mapping. What a process holds is
+// then simply its mapped pages that are not zero: fork copies those, a slot
+// swap saves those, and release zeroes those. Untouched pages read as zero
+// and cost nothing (the browser commits them on first write), so scanning
+// for them is the price of not knowing which pages translated code wrote.
 //
 // Browsers allow only about 124 such memories per page (experiment 7), so a
 // MemoryPool lets small processes share them. A shared memory is cut into
@@ -25,6 +33,7 @@
 // memories.
 
 import { Memory, PAGE_SIZE } from './memory.js';
+import { RUNTIME } from './x86/record.js';
 
 export const BIAS = 0x10000;
 export const RUNTIME_AREA = 2 << 20;
@@ -32,13 +41,14 @@ const WASM_PAGE = 65536;
 const MAX_WASM_PAGES = 65535; // 4 GB minus the 64 KB bias
 const FULL = MAX_WASM_PAGES * WASM_PAGE;
 
-const hostEnd = (pages) => { let end = 0; for (const no of pages) end = Math.max(end, (no + 1) * PAGE_SIZE - BIAS); return end; };
+const PROT_NONE = 0;
 
 /** One WebAssembly.Memory and the address spaces in its slots. */
 class Space {
   constructor(slots) {
     this.wasm = new WebAssembly.Memory({ initial: 256, maximum: MAX_WASM_PAGES }); // 16 MB to start
     this.u8 = new Uint8Array(this.wasm.buffer);
+    this.i32 = new Int32Array(this.wasm.buffer);
     this.tenants = Array.from({ length: slots }, () => new Set()); // slot -> its address spaces
     this.resident = new Array(slots).fill(null);                   // slot -> the one whose pages are in it
   }
@@ -50,10 +60,21 @@ class Space {
     const want = Math.min(MAX_WASM_PAGES, Math.max(Math.ceil(end / WASM_PAGE), pages * 2));
     this.wasm.grow(want - pages);
     this.u8 = new Uint8Array(this.wasm.buffer);
+    this.i32 = new Int32Array(this.wasm.buffer);
     for (const m of this.resident) if (m) m.lastPageNo = -1;
   }
 
   get empty() { return this.tenants.every((t) => !t.size); }
+
+  /** Whether the page at byte `host` is all zero (or beyond the memory's end). */
+  zeroPage(host) {
+    if (host >= this.u8.length) return true;
+    const w = this.i32;
+    for (let i = host >> 2, end = i + PAGE_SIZE / 4; i < end; i += 8) {
+      if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7]) return false;
+    }
+    return true;
+  }
 }
 
 export class MemoryPool {
@@ -149,7 +170,6 @@ export class WasmMemory extends Memory {
     this.space = space ?? new Space(1);
     this.slot = slot;
     this.resident = false;
-    this.touched = new Set(); // pages in the slot, while resident
     this.space.tenants[slot ?? 0].add(this);
     if (resident) this.activate();
     this.layout = this.place();
@@ -182,8 +202,8 @@ export class WasmMemory extends Memory {
     this.resident = true;
     const saved = this.data;
     this.data = new Map();
-    this.space.ensure(hostEnd(saved.keys()));
-    for (const [no, d] of saved) this.newPage(no).set(d);
+    this.cover();
+    for (const [no, d] of saved) this.getPage(no).set(d);
     this.lastPageNo = -1;
   }
 
@@ -191,15 +211,55 @@ export class WasmMemory extends Memory {
   evict() {
     if (!this.resident) return;
     const u8 = this.space.u8;
-    for (const no of this.touched) {
-      const host = no * PAGE_SIZE - BIAS;
+    this.eachHeld((no, host) => {
       this.data.set(no, u8.slice(host, host + PAGE_SIZE));
       u8.fill(0, host, host + PAGE_SIZE);
-    }
-    this.touched.clear();
+    });
     this.space.resident[this.slot ?? 0] = null;
     this.resident = false;
     this.lastPageNo = -1;
+  }
+
+  /** Call fn(pageNo, hostOffset) for every mapped page that is not zero, while resident. */
+  eachHeld(fn) {
+    const sp = this.space;
+    for (const v of this.vmas) {
+      for (let a = v.start; a < v.end; a += PAGE_SIZE) {
+        const host = a - BIAS;
+        if (!sp.zeroPage(host)) fn(a / PAGE_SIZE, host);
+      }
+    }
+  }
+
+  /** Grow the memory to cover every accessible mapping, so its pages are always present. */
+  cover() {
+    if (!this.resident) return;
+    let end = 0;
+    for (const v of this.vmas) if (v.prot !== PROT_NONE) end = Math.max(end, v.end);
+    this.space.ensure(end - BIAS);
+  }
+
+  // Mapping changes: the base class edits the mapping list and zeroes what
+  // was there; here the memory grows to cover it and file contents go in.
+
+  map(addr, len, prot, file = null, offset = 0, name = '') {
+    super.map(addr, len, prot, file, offset, name);
+    this.cover();
+    if (file && offset < file.length) {
+      const n = Math.min(Math.ceil(len / PAGE_SIZE) * PAGE_SIZE, file.length - offset);
+      this.writeBytes(addr, file.subarray(offset, offset + n));
+    }
+  }
+
+  protect(addr, len, prot) {
+    const ok = super.protect(addr, len, prot);
+    if (ok) this.cover();
+    return ok;
+  }
+
+  widen(addr, len, prot) {
+    super.widen(addr, len, prot);
+    this.cover();
   }
 
   /** A copy at the same addresses, for fork. */
@@ -214,6 +274,7 @@ export class WasmMemory extends Memory {
     m.vmas = this.vmas.map((v) => ({ ...v }));
     m.maxPages = this.maxPages;
     m.layout.mmapBase = this.layout.mmapBase;
+    m.cover();
     m.copyPages(this);
     return m;
   }
@@ -232,50 +293,66 @@ export class WasmMemory extends Memory {
     this.slot = null;
     s.tenants[0].add(this);
     this.layout = { ...this.place(), mmapBase: this.layout.mmapBase };
-    this.activate();
+    this.activate(); // covers the mappings in the new memory
     return true;
   }
 
+  /** The runtime area at the bottom of its slot (or memory), grown into existence. Valid until the memory next grows. */
+  runtimeArea() {
+    const base = this.layout.runtimeArea - BIAS;
+    this.space.ensure(base + RUNTIME.SIZE);
+    return { u8: this.space.u8, base };
+  }
+
   // ---- page store: in the slot while resident, else memory.js's ----
+  //
+  // While resident every mapped page is present (the memory covers it, and
+  // file contents went in at map time), so the base class never sees a page
+  // missing and never copies from a file on first touch.
 
   getPage(no) {
     if (!this.resident) return super.getPage(no);
-    if (!this.touched.has(no)) return undefined;
     const host = no * PAGE_SIZE - BIAS;
+    this.space.ensure(host + PAGE_SIZE);
     return this.space.u8.subarray(host, host + PAGE_SIZE);
   }
 
-  newPage(no) {
-    if (!this.resident) return super.newPage(no);
-    const host = no * PAGE_SIZE - BIAS;
-    this.space.ensure(host + PAGE_SIZE);
-    this.touched.add(no);
-    return this.space.u8.subarray(host, host + PAGE_SIZE); // zero: never used, or zeroed when dropped
-  }
+  newPage(no) { return this.resident ? this.getPage(no) : super.newPage(no); }
 
-  pageCount() { return this.resident ? this.touched.size : super.pageCount(); }
+  /** Pages holding something other than zeros. */
+  pageCount() {
+    if (!this.resident) return super.pageCount();
+    let n = 0;
+    this.eachHeld(() => n++);
+    return n;
+  }
 
   dropPages(first, last) {
     if (!this.resident) return super.dropPages(first, last);
-    const u8 = this.space.u8;
-    const drop = (no) => { u8.fill(0, no * PAGE_SIZE - BIAS, (no + 1) * PAGE_SIZE - BIAS); this.touched.delete(no); };
-    if (last - first < this.touched.size) {
-      for (let no = first; no < last; no++) if (this.touched.has(no)) drop(no);
-    } else {
-      for (const no of [...this.touched]) if (no >= first && no < last) drop(no);
+    const sp = this.space;
+    last = Math.min(last, Math.ceil((sp.u8.length + BIAS) / PAGE_SIZE));
+    for (let no = first; no < last; no++) {
+      const host = no * PAGE_SIZE - BIAS;
+      if (!sp.zeroPage(host)) sp.u8.fill(0, host, host + PAGE_SIZE);
     }
   }
 
   /** The pages of `from` (any back end) copied in. */
   copyPages(from) {
-    const nos = [...(from instanceof WasmMemory && from.resident ? from.touched : from.data.keys())];
-    if (this.resident) this.space.ensure(hostEnd(nos));
-    for (const no of nos) this.newPage(no).set(from.getPage(no));
+    if (from instanceof WasmMemory && from.resident) {
+      const src = from.space.u8;
+      from.eachHeld((no, host) => (this.getPage(no) ?? this.newPage(no)).set(src.subarray(host, host + PAGE_SIZE)));
+    } else {
+      for (const [no, d] of from.data) this.newPage(no).set(d);
+    }
   }
 
-  /** The last user is gone: zero what it used, so its slot can be reused. */
+  /** The last user is gone: zero what it held, so its slot can be reused. */
   release() {
-    this.dropPages(0, Infinity);
+    if (this.resident) {
+      const u8 = this.space.u8;
+      this.eachHeld((no, host) => u8.fill(0, host, host + PAGE_SIZE));
+    }
     super.release();
     this.pool?.leave(this.space, this.slot, this);
   }
