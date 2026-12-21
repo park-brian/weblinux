@@ -4,5 +4,5 @@
   {"name": "python https", "argv": ["/usr/bin/python3", "-c", "import urllib.request\nr = urllib.request.urlopen('https://github.com/park-brian/weblinux', timeout=60)\nprint(r.status, b'weblinux' in r.read())"], "maxInstructions": 3000000000},
   {"name": "curl https", "argv": ["/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}\\n", "https://github.com/park-brian/weblinux"], "maxInstructions": 3000000000},
   {"name": "git ls-remote", "argv": ["/bin/sh", "-c", "git ls-remote https://github.com/park-brian/weblinux refs/heads/main | wc -l"], "maxInstructions": 3000000000},
-  {"name": "git clone", "argv": ["/bin/sh", "-c", "git clone -q --depth 1 https://github.com/park-brian/weblinux w && test -f w/README.md && echo cloned"], "tmpdir": true, "maxInstructions": 6000000000}
+  {"name": "git clone", "argv": ["/bin/sh", "-c", "HOME=$PWD git clone -q --depth 1 https://github.com/park-brian/weblinux w && test -f w/README.md && echo cloned"], "tmpdir": true, "maxInstructions": 6000000000}
 ]
