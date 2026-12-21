@@ -15,9 +15,11 @@
 //
 // An address space's regions outlive it: the pool leaves them with its slot
 // (wasm-memory.js), and the next address space there that runs the same
-// program takes each one over at its entry's first run, once its bytes are
-// checked, without instantiating (step 5.1). A shell loop's every process
-// thus finds the code the last one translated ready to run.
+// program takes them over without instantiating, once their bytes are
+// checked: all whose bytes are mapped when it first enters translated code,
+// already chained through the lookup cache, and the rest at their entry's
+// first run (steps 5.1 and 5.3). A shell loop's every process thus finds the
+// code the last one translated ready to run.
 //
 // enter() copies the CPU's registers into the task record and runs regions
 // back to back while the next rip has one (they tail-call each other where
@@ -60,7 +62,9 @@ class Regions {
     this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
     this.imports = { m: { mem: mem.space.wasm, tab: this.table, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
-    this.run = new Map(); // entry rip -> { fn, blocks, checked, slot, owner }
+    this.run = new Map(); // entry rip -> { fn, entry, blocks, checked, slot, owner }
+    this.lo = Infinity;   // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
+    this.hi = 0;
     this.hits = new Map(); // block start rip -> runs here (memory.js sets it to 0 when the code is written)
     mem.clearLookup();
   }
@@ -70,7 +74,18 @@ class Regions {
     if (this.slots === this.table.length) this.table.grow(this.table.length);
     r.slot = this.slots++;
     this.table.set(r.slot, r.fn);
+    this.own(rip, r);
+  }
+
+  /** Region r, which has a table slot, runs here. */
+  own(rip, r) {
+    r.owner = this;
     this.run.set(rip, r);
+    for (const b of r.blocks) {
+      this.mem.addCodeRange(b.rip, b.len); // a store to the region's pages exits to the interpreter, which drops it
+      this.lo = Math.min(this.lo, b.rip);
+      this.hi = Math.max(this.hi, b.rip + b.len);
+    }
   }
 
   /** Put rip's region in the lookup cache, so other regions chain to it. */
@@ -83,6 +98,7 @@ class Regions {
 
   /** Drop regions overlapping [start, end), and their lookup cache entries. */
   drop(start, end) {
+    if (end <= this.lo || start >= this.hi) return;
     let dv = null;
     for (const [rip, r] of this.run) {
       if (!r.blocks.some((b) => b.rip < end && b.rip + b.len > start)) continue;
@@ -131,15 +147,14 @@ export class Translator {
     // Code written since counts again from zero, as new code would.
     // Runs are also counted on the decoding, over every address space with
     // the same bytes: a block that is hot only over many processes is lifted
-    // then, for the processes after to take at their first run (step 5.2).
+    // then, and from then on its first run in an address space takes it
+    // (steps 5.2 and 5.3).
     const hits = regions.hits.get(rip);
     const n = (hits ?? 0) + 1;
     regions.hits.set(rip, n);
     insn.runs = (insn.runs ?? 0) + 1;
-    if (hits !== undefined && n < this.threshold) {
-      if (insn.runs >= this.threshold && !insn.lifted) this.lift(cpu, regions, rip, insn);
-      return null;
-    }
+    if (n < this.threshold && insn.runs >= this.threshold && !insn.lifted) this.lift(cpu, regions, rip, insn);
+    if (hits !== undefined && n < this.threshold) return null;
     return insn.region = regions.run.get(rip) ?? this.adopt(cpu, regions, rip) ?? this.reuse(cpu, regions, rip) ?? (n < this.threshold ? null : this.translate(cpu, regions, rip, insn));
   }
 
@@ -148,10 +163,29 @@ export class Translator {
     const r = regions.kept.get(rip);
     if (!r) return null;
     regions.kept.delete(rip);
-    if (!matches(cpu, regions.mem, r.entry)) return null;
-    for (const b of r.blocks) regions.mem.addCodeRange(b.rip, b.len);
-    r.owner = regions;
-    regions.run.set(rip, r);
+    return matches(cpu, regions.mem, r.entry) ? this.take(regions, rip, r) : null;
+  }
+
+  /**
+   * Take over every region the slot's last address space left whose bytes
+   * are already here, and put them in the lookup cache, so that they chain
+   * to each other from the start instead of each going through enter() once.
+   * The others wait for their first run (code not mapped yet, as a library's
+   * before the dynamic linker maps it).
+   */
+  adoptAll(cpu, regions) {
+    if (!regions.kept.size || !regions.mem.resident) return;
+    const dv = new DataView(regions.space.wasm.buffer);
+    for (const [rip, r] of regions.kept) {
+      if (!matches(cpu, regions.mem, r.entry)) continue;
+      regions.kept.delete(rip);
+      this.take(regions, rip, r);
+      if (!this.check) regions.link(dv, rip, r); // the region check leaves the cache empty
+    }
+  }
+
+  take(regions, rip, r) {
+    regions.own(rip, r);
     this.stats.adopted++;
     return r;
   }
@@ -193,9 +227,7 @@ export class Translator {
 
   /** Region `e` (a lifted entry) instantiated in this address space. */
   instantiate(regions, rip, e) {
-    // A store to the region's pages exits to the interpreter, which drops the region.
-    for (const b of e.blocks) regions.mem.addCodeRange(b.rip, b.len);
-    const r = { fn: new WebAssembly.Instance(e.module, regions.imports).exports.run, entry: e, blocks: e.blocks, checked: 0, slot: -1, owner: regions };
+    const r = { fn: new WebAssembly.Instance(e.module, regions.imports).exports.run, entry: e, blocks: e.blocks, checked: 0, slot: -1, owner: null };
     regions.add(rip, r);
     return r;
   }
@@ -210,7 +242,7 @@ export class Translator {
    */
   enter(cpu, mem, budget) {
     let regions = mem.regions;
-    if (regions?.space !== mem.space) regions = mem.regions = new Regions(mem); // new, or moved by expand()
+    if (regions?.space !== mem.space) this.adoptAll(cpu, regions = mem.regions = new Regions(mem)); // new, or moved by expand()
     let r = this.region(cpu, regions, cpu.rip);
     if (!r) return 0;
     mem.activate();
