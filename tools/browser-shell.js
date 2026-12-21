@@ -2,11 +2,16 @@
 // Check the browser shell end to end: serve the repository, open the page in
 // Chromium, type commands and read the terminal's screen.
 //
-//   node tools/browser-shell.js [--screenshot FILE] [--root DIR | --url URL] [--interpret] [--cross-origin]
+//   node tools/browser-shell.js [--screenshot FILE] [--root DIR | --url URL] [--image DIR] [--install PACKAGE]
+//                               [--interpret] [--cross-origin]
 //
 // --root serves another directory laid out like the repository, such as the
 // site the Pages workflow assembles. --url checks a page that is already
-// served, such as the deployed one. --interpret turns translation off.
+// served, such as the deployed one. --image opens another image than
+// build/image, such as one tools/build-image.js made from Alpine's, and
+// --install installs a package in it with `apk` through the relay first
+// (step 7.5), which must then still be there after the reload. --interpret
+// turns translation off.
 // --cross-origin opens web/embed.html from a second origin, which loads the
 // engine and the image from the first, as a page does from a CDN.
 // The page is then reloaded, to check that it starts with the files and,
@@ -14,7 +19,7 @@
 // the page also has the server's relay, and the shell fetches a page from
 // this machine through it (step 7.3).
 // Chromium runs with its default settings, as a visitor's browser does.
-// Needs build/image (tools/build-image.js) and Playwright with Chromium.
+// Needs the image (tools/build-image.js) and Playwright with Chromium.
 // Playwright is not a dependency of the project: the copy installed on the
 // machine (or by CI) is used.
 
@@ -30,7 +35,9 @@ const shot = opt('--screenshot');
 const crossOrigin = args.includes('--cross-origin');
 const root = opt('--root') ? resolve(opt('--root')) + '/' : undefined;
 const url = opt('--url');
-if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image/manifest.json'))) { console.error('build/image is missing: run node tools/build-image.js'); process.exit(2); }
+const image = opt('--image') ?? 'build/image';
+const pkg = opt('--install');
+if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'manifest.json'))) { console.error(`${image} is missing: run node tools/build-image.js`); process.exit(2); }
 
 const require = createRequire(import.meta.url);
 let playwright;
@@ -61,7 +68,9 @@ const until = async (re, what, ms = 30000) => {
     await page.waitForTimeout(50);
   }
 };
-const prompts = async () => (await screen()).split('\n').filter((l) => /^~ [$#]( |$)/.test(l)).length;
+// A prompt: BusyBox's `~ #`, or another image's, such as Alpine's `host:~#`.
+const PROMPT = /^\S* ?[$#]( |$)/;
+const prompts = async () => (await screen()).split('\n').filter((l) => PROMPT.test(l)).length;
 /** Type a command and wait for the next prompt. */
 const run = async (cmd, ms) => {
   const before = await prompts();
@@ -75,9 +84,9 @@ const run = async (cmd, ms) => {
 const t0 = Date.now();
 const engine = url ? null : `http://127.0.0.1:${server.address().port}`;
 if (url) await page.goto(url);
-else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/build/image/`);
-else await page.goto(`${engine}/web/?relay=/relay${args.includes('--interpret') ? '&translate=0' : ''}`);
-await until(/^~ [$#]$/m, 'the first prompt');
+else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/${image}/`);
+else await page.goto(`${engine}/web/?relay=/relay&image=../${image}/${args.includes('--interpret') ? '&translate=0' : ''}`);
+await until(/^\S* ?[$#]$/m, 'the first prompt');
 const ready = Date.now() - t0;
 await page.click('#term');
 
@@ -121,12 +130,14 @@ const speed = await page.evaluate(() => document.getElementById('speed')?.textCo
 let cache = '';
 if (!crossOrigin) {
   const stats = () => page.evaluate(() => window.stats);
+  // A package installed through the relay (an image with `apk`) is kept like any other file.
+  if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
   const was = (await stats()).stored;
   await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/hostname');
-  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -c -e motd -e shells) $(stat -c %a /etc/hostname) $(test -s /root/kept/motd && echo moved)';
+  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -c -e motd -e shells) $(stat -c %a /etc/hostname) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
   const end = Date.now() + 15000;
   const translated = !args.includes('--interpret');
-  const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image/translations'));
+  const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
   let m;
   while (!((m = await stats()) && m.stored > was && (!translated || (m.saved >= m.lifted && (m.prebuilt || !prebuilt))))) {
     if (Date.now() > end) await fail(`files or translations not kept: ${JSON.stringify(m)}`);
@@ -135,7 +146,7 @@ if (!crossOrigin) {
   const first = m;
   const t1 = Date.now();
   await page.reload();
-  await until(/^~ [$#]$/m, 'the first prompt after a reload');
+  await until(/^\S* ?[$#]$/m, 'the first prompt after a reload');
   const again = Date.now() - t1;
   // The stats of the start alone: the check below lifts regions of its own.
   if (translated) {
@@ -144,11 +155,11 @@ if (!crossOrigin) {
     cache = `; ${first.prebuilt} translations from the image, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
   }
   await page.click('#term');
-  if (!/^kept 0 600 moved$/m.test(await run(check))) await fail('files changed before the reload');
+  if (!new RegExp(`^kept 0 600 moved${pkg ? ` ${pkg}` : ''}$`, 'm').test(await run(check))) await fail('files changed before the reload');
   const reset = new URL(page.url());
   reset.searchParams.set('reset', '1');
   await page.goto(reset.href);
-  await until(/^~ [$#]$/m, 'the first prompt after a reset');
+  await until(/^\S* ?[$#]$/m, 'the first prompt after a reset');
   await page.click('#term');
   if (!/^2 644$/m.test(await run(check))) await fail('files after a reset');
   cache = `; ${first.kept} changed files and directories kept for a reload and forgotten by a reset${cache}`;

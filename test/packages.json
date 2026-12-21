@@ -1,0 +1,3 @@
+[
+  {"name": "install a package", "argv": ["/bin/sh", "-c", "if command -v apk > /dev/null; then apk add -q jq; else apt-get update -q && apt-get install -y -q --no-install-recommends jq; fi > /tmp/install.log 2>&1 || cat /tmp/install.log; echo '{\"a\": [1, 2]}' | jq -c .a"], "maxInstructions": 50000000000}
+]
