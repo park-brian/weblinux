@@ -11,4 +11,5 @@ export { Engine } from './engine.js';
 export { Source } from './linux/files.js';
 export { readTar, writeTar, tarFS } from './linux/tar.js';
 export { startShell } from './shell.js';
+export { ImageFS } from './linux/imagefs.js';
 export { Translator } from './translate.js';

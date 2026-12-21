@@ -1,20 +1,19 @@
 #!/usr/bin/env node
-// Build the browser shell's image: a tar archive with a static BusyBox, a
-// link for each applet, and a minimal /etc.
+// Build the browser shell's image (src/linux/imagefs.js): a static BusyBox,
+// a link for each applet, and a minimal /etc.
 //
-//   node tools/build-image.js [--busybox PATH] [--out FILE]
+//   node tools/build-image.js [--busybox PATH] [--out DIR]
 //
-// Defaults: /usr/bin/busybox (the busybox-static package), build/image.tar.
+// Defaults: /usr/bin/busybox (the busybox-static package), build/image.
 
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { dirname } from 'node:path';
-import { writeTar } from '../src/linux/tar.js';
+import { writeImage } from './lib/image.js';
 
 const args = process.argv.slice(2);
 const opt = (name, def) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : def; };
 const busybox = opt('--busybox', '/usr/bin/busybox');
-const out = opt('--out', new URL('../build/image.tar', import.meta.url).pathname);
+const out = opt('--out', new URL('../build/image', import.meta.url).pathname);
 
 const text = (s) => new TextEncoder().encode(s);
 const entries = [];
@@ -33,7 +32,5 @@ const etc = {
 };
 for (const [path, s] of Object.entries(etc)) entries.push({ path, type: 'file', mode: 0o644, data: text(s) });
 
-mkdirSync(dirname(out), { recursive: true });
-const tar = writeTar(entries);
-writeFileSync(out, tar);
-console.log(`${out}: ${applets.length} applets, ${(tar.length / 1e6).toFixed(1)} MB`);
+const { files, bytes } = writeImage(out, entries);
+console.log(`${out}: ${applets.length} applets, ${files} files, ${(bytes / 1e6).toFixed(1)} MB`);

@@ -9,6 +9,10 @@
 import * as E from './errno.js';
 
 export const BLOCK = Symbol('block');
+/** Thrown by a filesystem whose contents are still on their way (imagefs.js): the system call waits for `promise`, then runs again. */
+export class Pending {
+  constructor(promise) { this.promise = promise; }
+}
 
 export class Errno extends Error {
   constructor(code) { super(`errno ${code}`); this.code = code; }

@@ -530,9 +530,9 @@ An image is a directory of static files: a manifest, content-addressed blobs, pa
 
 | Path | Contents |
 | --- | --- |
-| `manifest` | Every path with type, mode, owner, times, size, content hash and link target. Also the image’s command, environment and working directory, taken from the container configuration |
+| `manifest.json` | Every path with type, mode, owner, times, size, content hash and link target. Also the image’s command, environment and working directory, taken from the container configuration |
 | `blobs/<hash>` | File contents for files above a size threshold. Very large files are split into fixed-size chunk files, so hosts without range requests work |
-| `packs/<id>` | Many small files concatenated, kept small enough to fetch whole. The manifest maps each small file to a pack, offset and length |
+| `packs/<hash>` | Many small files concatenated, kept small enough to fetch whole. The manifest maps each small file to a pack, offset and length |
 | `bundles/<program hash>` | One pack of the files that program reads at start-up |
 | `sidecars/<translator version>/<file hash>.u` and `.c` | Unchecked and checked region modules for one executable or library |
 
@@ -570,7 +570,7 @@ Translated code is larger than the x86 it came from, and there are two variants.
 
 ### Before the image format exists
 
-Milestones 1 to 4 run from a tar archive unpacked into the in-memory filesystem. The image format replaces it in milestone 5.
+Milestones 1 to 4 run from a tar archive unpacked into the in-memory filesystem. The image format replaced it in step 5.4 (`src/linux/imagefs.js`, `tools/lib/image.js`).
 
 ### Development server
 

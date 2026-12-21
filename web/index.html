@@ -25,7 +25,7 @@
   const msg = document.getElementById('msg'), speed = document.getElementById('speed');
   let last = { instructions: 0, ms: 0 };
   const shell = mount(document.getElementById('term'), {
-    image: params.get('image') ?? '../build/image.tar',
+    image: params.get('image') ?? '../build/image/',
     translate: params.get('translate') !== '0',
     onStatus: (text) => { msg.textContent = text; },
     onExit: () => { msg.textContent = 'the shell exited: reload to start again'; },

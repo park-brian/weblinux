@@ -10,7 +10,7 @@
 // --cross-origin opens web/embed.html from a second origin, which loads the
 // engine and the image from the first, as a page does from a CDN.
 // Chromium runs with its default settings, as a visitor's browser does.
-// Needs build/image.tar (tools/build-image.js) and Playwright with Chromium.
+// Needs build/image (tools/build-image.js) and Playwright with Chromium.
 // Playwright is not a dependency of the project: the copy installed on the
 // machine (or by CI) is used.
 
@@ -26,7 +26,7 @@ const shot = opt('--screenshot');
 const crossOrigin = args.includes('--cross-origin');
 const root = opt('--root') ? resolve(opt('--root')) + '/' : undefined;
 const url = opt('--url');
-if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image.tar'))) { console.error('build/image.tar is missing: run node tools/build-image.js'); process.exit(2); }
+if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image/manifest.json'))) { console.error('build/image is missing: run node tools/build-image.js'); process.exit(2); }
 
 const require = createRequire(import.meta.url);
 let playwright;
@@ -71,7 +71,7 @@ const run = async (cmd, ms) => {
 const t0 = Date.now();
 const engine = url ? null : `http://127.0.0.1:${server.address().port}`;
 if (url) await page.goto(url);
-else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/build/image.tar`);
+else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/build/image/`);
 else await page.goto(`${engine}/web/${args.includes('--interpret') ? '?translate=0' : ''}`);
 await until(/^~ [$#]$/m, 'the first prompt');
 const ready = Date.now() - t0;
