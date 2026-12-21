@@ -6,4 +6,6 @@ export { WasmMemory, MemoryPool } from './wasm-memory.js';
 export { Kernel } from './linux/kernel.js';
 export { MemFS } from './linux/memfs.js';
 export { loadProgram } from './linux/loader.js';
-export { runProgram } from './run.js';
+export { runProgram, runProgramAsync } from './run.js';
+export { Engine } from './engine.js';
+export { Source } from './linux/files.js';

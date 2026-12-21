@@ -16,6 +16,8 @@
 //   --max-instructions N     interpreter budget per case (default 2e8)
 //   --memory sparse|wasm|pool  guest memory back end (default sparse); pool shares a few
 //                            small WebAssembly memories between processes, to test sharing
+//   --async                  run through the asynchronous run loop (engine.js), with
+//                            standard input arriving after the program starts
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
 //   --json FILE              write every result
@@ -29,7 +31,8 @@ import { readFileSync, writeFileSync, appendFileSync, readdirSync, statSync, ope
 import { spawnSync, fork } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { cpus } from 'node:os';
-import { runProgram } from '../src/run.js';
+import { runProgram, runProgramAsync } from '../src/run.js';
+import { Source } from '../src/linux/files.js';
 import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
 import { isElf64X86 } from '../src/elf.js';
 import { HostFS } from './lib/hostfs.js';
@@ -49,6 +52,7 @@ async function main() {
     else if (a === '--filter') opt.filter = new RegExp(args[++i]);
     else if (a === '--max-instructions') opt.maxInstructions = +args[++i];
     else if (a === '--memory') opt.memory = args[++i];
+    else if (a === '--async') opt.async = true;
     else if (a === '--record') opt.record = args[++i];
     else if (a === '--expect') opt.expect = args[++i];
     else if (a === '--json') opt.json = args[++i];
@@ -90,7 +94,7 @@ async function main() {
     const feed = () => {
       if (next >= cases.length) { current = null; w.disconnect(); return; }
       current = cases[next++];
-      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions, memory: opt.memory });
+      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions, memory: opt.memory, async: opt.async });
     };
     const record = (r) => {
       if (expected) r.native = expected.get(r.name)?.native ?? null;
@@ -221,8 +225,8 @@ function worker() {
   const fs = new HostFS('/', 256 << 20);
   const latin1 = (b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1');
   process.on('disconnect', () => process.exit(0));
-  process.on('message', (msg) => {
-    const { c, maxInstructions, memory } = msg;
+  process.on('message', async (msg) => {
+    const { c, maxInstructions, memory, async } = msg;
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
     // A case that writes files gets a fresh directory. The interpreter runs
     // first: it never writes to the host, so the native run then starts from
@@ -233,10 +237,18 @@ function worker() {
     let emu;
     const pool = memory === 'pool' ? new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20, keep: 1 }) : null;
     try {
-      const r = runProgram({
+      const opts = {
         path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions,
         createMemory: pool ? (o) => pool.create(o) : memory === 'wasm' ? () => new WasmMemory() : undefined,
-      });
+      };
+      let r;
+      if (async) {
+        // Standard input arrives in two parts once the program is running.
+        const src = new Source(new Uint8Array(0), { open: true });
+        const half = stdin.length >> 1;
+        setTimeout(() => { src.push(stdin.subarray(0, half)); setTimeout(() => { src.push(stdin.subarray(half)); src.end(); }, 1); }, 1);
+        r = await runProgramAsync({ ...opts, stdin: src });
+      } else r = runProgram(opts);
       emu = { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
         unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, timedOut: r.timedOut };
     } catch (e) {

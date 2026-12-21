@@ -1,0 +1,81 @@
+// The asynchronous run loop: the kernel's scheduler driven from an event
+// loop, for the browser (where the engine must give the page back every few
+// milliseconds) and for Node programs that feed input over time.
+//
+// The kernel runs task slices until `sliceMs` of real time have passed, then
+// the engine yields to the event loop. When every task waits, it sleeps until
+// the earliest deadline or until something changes, such as input pushed to
+// a terminal or to standard input. Everything the guest does is still
+// synchronous: a slice always returns to JavaScript, so this needs no stack
+// suspension.
+//
+// With `realTime: false` the clock jumps over sleeps, exactly as the
+// synchronous run does, so runs are reproducible.
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+export class Engine {
+  /**
+   * @param {import('./linux/kernel.js').Kernel} kernel
+   * @param {object} [opts]
+   * @param {boolean} [opts.realTime] sleep in real time (default) or jump the clock
+   * @param {number} [opts.sliceMs] run this long before yielding
+   * @param {number} [opts.slice] instructions per task slice
+   */
+  constructor(kernel, { realTime = true, sliceMs = 8, slice = 50000 } = {}) {
+    this.kernel = kernel;
+    this.realTime = realTime;
+    this.sliceMs = sliceMs;
+    this.slice = slice;
+    this.waker = null;
+    this.stopped = false;
+    kernel.onChange = () => this.wake(); // input to a terminal or standard input
+  }
+
+  /** Something may have unblocked a task. The kernel calls this itself for input to its terminals and standard input. */
+  wake() {
+    const w = this.waker;
+    this.waker = null;
+    w?.();
+  }
+
+  /** End run() at its next yield. */
+  stop() { this.stopped = true; this.wake(); }
+
+  /** Whether the host can still unblock a task that waits forever: a terminal or an open standard input. */
+  hostCanWake() {
+    const k = this.kernel;
+    return !!k.ttys?.length || k.console[0].open;
+  }
+
+  /**
+   * Run until every task has ended, the budget is spent, stop() is called,
+   * or (with nothing the host could still send) every task waits forever.
+   * @param {object} [opts]
+   * @param {number} [opts.maxInstructions]
+   * @returns {Promise<{done?: boolean, timedOut?: boolean, deadlock?: boolean, stopped?: boolean}>}
+   */
+  async run({ maxInstructions = Infinity } = {}) {
+    const k = this.kernel;
+    this.stopped = false;
+    for (;;) {
+      if (this.stopped) return { stopped: true };
+      const r = k.run({ maxInstructions, slice: this.slice, realTime: this.realTime, yieldAt: performance.now() + this.sliceMs });
+      if (r.done) return { done: true };
+      if (r.timedOut) return { timedOut: true };
+      if (r.yielded) { await tick(); continue; }
+      // Every task waits. Without real time, only a wait with no deadline
+      // gets here; the host may still end it.
+      if (r.deadline === Infinity && !this.hostCanWake()) return { deadlock: true };
+      // Input the host pushes while this waits wakes it; input pushed before
+      // needs no wake, since the kernel retries a blocked call whenever
+      // anything has changed.
+      let timer;
+      await new Promise((resolve) => {
+        this.waker = resolve;
+        if (r.deadline !== Infinity) timer = setTimeout(() => this.wake(), Math.max(0, r.deadline - k.now()));
+      });
+      clearTimeout(timer);
+    }
+  }
+}

@@ -12,7 +12,7 @@ How every step is verified:
   standard error against the same program run natively. Every new kernel
   feature adds cases to `test/cases.json`.
 - **Lockstep** (`tools/lockstep.js`): every instruction against the processor.
-- **Region check** (from step 3.3): every translated region against the
+- **Region check** (from step 3.4): every translated region against the
   interpreter from the same state.
 - **Browser runner** (from step 2.5): the recorded bulk run cases in Chromium.
 
@@ -53,21 +53,44 @@ numbers are taken by hand by opening the page.
 | --- | --- | --- | --- |
 | 2.1 WebAssembly memory back end | `src/wasm-memory.js`: the `Memory` interface over one biased 32-bit `WebAssembly.Memory`, bottom-up layout, growth. The loader takes its layout from the back end | Every unit test and bulk run case passes on both back ends (`verify-run --memory wasm`) | done |
 | 2.2 Shared memories for small processes | Experiment 7 found 124 memories per Chromium page. A `MemoryPool` cuts shared memories into slots; each small process owns one at its own addresses (`layout.floor`/`limit`), slot 0 kept for non-PIE executables. `fork` copies into the same slot of another memory, or, when none is free, becomes a second tenant of the parent's slot: the slot holds whoever ran last and the others keep their pages in JavaScript until the scheduler activates them. A process that outgrows its slot moves to a memory of its own (`mmap`, `brk`, `mremap` retry after moving). `fork` no longer fails for want of memories | A test forks 500 live processes into 4 memories; bulk run cases pass with sharing forced on (`verify-run --memory pool`) | done |
-| 2.3 CPU record | `src/x86/record.js`: the record layout shared by the interpreter and translator, in the runtime area of guest memory (experiment 8). The interpreter's registers become a `BigUint64Array` view of it | Tests pass. Lockstep still clean | next |
-| 2.4 Asynchronous run loop | `run_slice` with a budget, a scheduler that yields to the event loop every 8 ms, host operations that complete between slices, deterministic mode | The bulk run cases pass through the asynchronous loop in Node | planned |
-| 2.5 Page and worker | `web/`: an engine worker, the host API, a terminal page with a small VT100 renderer written here (no dependencies), image from a tar archive. `tools/serve.js`, a static server | Manual: a BusyBox shell in Chromium with pipelines and `^C`. Automated: a Playwright script types a pipeline and reads the screen | planned |
-| 2.6 Browser runner and diagnostics | `tools/browser-run.js` runs recorded cases in Chromium. System call tracing (`strace`-like log) and a crash report with registers, maps and the last system calls | All recorded cases pass in Chromium in CI | planned |
+| 2.3 Asynchronous run loop | `src/engine.js`: an `Engine` around the kernel that runs slices until 8 ms have passed, then yields to the event loop, sleeps until the next deadline or host event when every task waits, and stops when every task has ended. `Kernel.run` gains a wall-clock limit. A host stream device (`HostStream`) whose data arrives over time, for standard input. Deterministic mode keeps today's jumping clock. The filesystem stays synchronous: the whole image is loaded before the first process starts | `verify-run --async` passes every bulk case through the engine in Node. A test feeds standard input after the program has blocked on it, and one checks that a timer wakes a sleeping program in real time | done |
+| 2.4 Page and worker | `src/linux/tarfs.js`: a ustar reader (with GNU long names and pax paths) as a lower filesystem. `tools/build-image.js`: `build/image.tar` from BusyBox with a link per applet and a minimal `/etc`. `web/`: `index.html`, `screen.js` (a VT100 screen model with no DOM, tested in Node), `terminal.js` (draws the screen, turns keys into bytes), `worker.js` (loads the image, runs `/bin/sh -i` on a pseudo-terminal through the engine, posts output, takes input and window size). `tools/serve.js`, a static server for the repository | `test/screen.test.js` covers the escape sequences BusyBox uses. A Playwright script (`tools/browser-shell.js`) opens the page, types `echo hi \| tr a-z A-Z`, `^C` of `sleep 100`, and `ls /bin \| wc -l`, and reads the screen. Runs in CI | next |
+| 2.5 Browser runner and diagnostics | `tools/browser-run.js`: packs the files the recorded cases use into a tar, runs every case in Chromium through the engine and compares with the recorded native results. A system call log in `strace` form, and a crash report (registers, mappings, last system calls) for a fatal signal, in `verify-run` failures and on the terminal page | All recorded cases pass in Chromium in CI | planned |
+
+### Review of the milestone 2 plan (2026-12-21)
+
+- The CPU record moved to milestone 3 (now 3.2). Nothing in milestone 2
+  reads it, and the shell in a tab is milestone 2's goal, so the steps that
+  get there come first.
+- The record is copied at slice boundaries rather than being the
+  interpreter's live storage. A view into a WebAssembly memory goes stale
+  when the memory grows, and a slot's runtime area is swapped with its
+  tenants (2.2), so live views would need re-pointing on both; a 1 KB copy
+  per slice costs nothing measurable next to a slice.
+- Milestone 2 runs interpreted only, so the asynchronous loop needs no host
+  stack suspension: a slice always returns to JavaScript, and Node 22's
+  lack of JSPI does not matter until milestone 4.
+- The filesystem stays synchronous. Loading the image before the first
+  process keeps every system call synchronous; lazy fetching waits for
+  images in milestone 5.
+- No terminal emulator dependency. The screen model is plain JavaScript
+  with no DOM, so Node tests cover it; the page only draws it.
+- Risks to watch: interpreter speed in Chromium (the page reports
+  instructions per second; the shell should be at a prompt within a
+  second), and Chromium's trap handler crashing in this container (tests
+  launch with `--disable-features=WebAssemblyTrapHandler`).
 
 ## Milestone 3: baseline translator
 
 | Step | Adds | Done when | Status |
 | --- | --- | --- | --- |
 | 3.1 WebAssembly encoder | `src/wasm/encode.js`: types, imports, functions, tables, element segments, memories, tail calls, `i64`, `v128` | Encoder tests pass `WebAssembly.validate` and run | done |
-| 3.2 Block translator | Decoded block cache and execution counts in the interpreter. A lifter for one block per region covering `mov`, `lea`, ALU, shifts, `push`, `pop`, `jcc`, `jmp`, `call`, `ret`, `setcc`, `cmovcc`, `movzx`, `movsx`, `imul`, with materialised flags; anything else calls the interpret-one helper. Region modules, lookup cache, run loop integration | Bulk run cases pass with translation on | planned |
-| 3.3 Region check | `tools/region-check.js`: during bulk runs, runs each translated region and the interpreter from the same state and compares registers, flags, memory written and exit | Clean over all cases. Runs in CI | planned |
-| 3.4 Invalidation | Code page tracking, `mprotect`, `munmap` and writes to code pages invalidate translations and decoded blocks | A self-modifying test program and a JIT-style test program match native | planned |
-| 3.5 Wider lifting | SSE2 through `v128` and scalar floats with the x86 NaN rules, x87 and string instructions through helpers, division with fault exits | Interpreted share under 5 percent in the bulk run cases. Expansion factor recorded | planned |
-| 3.6 Translator worker | Translation off the engine worker, batches of regions per module, lazy instantiation per address space | Manual: the browser shell runs translated. Browser runner passes with translation on | planned |
+| 3.2 CPU record | `src/x86/record.js`: the record layout shared by the interpreter and translator, and the runtime area layout (task records, status words, lookup cache). The interpreter keeps its own state and copies it to and from the record at slice boundaries (about 1 KB), so typed-array views never go stale when a memory grows and tenants can swap | Bulk cases pass with every slice going through the record in the runtime area. Lockstep stays clean with a round trip every 1,000 instructions | planned |
+| 3.3 Block translator | Decoded block cache and execution counts in the interpreter. A lifter for one block per region covering `mov`, `lea`, ALU, shifts, `push`, `pop`, `jcc`, `jmp`, `call`, `ret`, `setcc`, `cmovcc`, `movzx`, `movsx`, `imul`, with materialised flags; anything else calls the interpret-one helper. Region modules, lookup cache, run loop integration | Bulk run cases pass with translation on | planned |
+| 3.4 Region check | `tools/region-check.js`: during bulk runs, runs each translated region and the interpreter from the same state and compares registers, flags, memory written and exit | Clean over all cases. Runs in CI | planned |
+| 3.5 Invalidation | Code page tracking, `mprotect`, `munmap` and writes to code pages invalidate translations and decoded blocks | A self-modifying test program and a JIT-style test program match native | planned |
+| 3.6 Wider lifting | SSE2 through `v128` and scalar floats with the x86 NaN rules, x87 and string instructions through helpers, division with fault exits | Interpreted share under 5 percent in the bulk run cases. Expansion factor recorded | planned |
+| 3.7 Translator worker | Translation off the engine worker, batches of regions per module, lazy instantiation per address space | Manual: the browser shell runs translated. Browser runner passes with translation on | planned |
 
 ## Milestones 4 to 7
 
@@ -102,3 +125,4 @@ milestone 3 is done and the experiment results are in, since both change them.
 | 2026-12-20 | 0.1 to 0.3 | 4 | All nine experiments in Node 22 and Chromium 158; decisions in [experiments.md](experiments.md). Firefox and Safari not run |
 | 2026-12-20 | 2.1 | 5 | `src/wasm-memory.js`; the loader and kernel take addresses from the memory's layout. All 46 bulk cases, 272 BusyBox applets and 182 of 191 sampled `/usr/bin` programs (the same as on the sparse back end) pass on it; unit tests run on both back ends |
 | 2026-12-20 | 2.2 | 5 | `MemoryPool` with slots and slot tenants. 500 live children in 4 memories; all 47 bulk cases, 272 BusyBox applets and the same 182 of 191 sampled `/usr/bin` programs pass with sharing forced on. Swapping tenants happens only once a task runs past its first instruction, so blocked calls that are retried do not swap |
+| 2026-12-21 | 2.3 | 6 | `src/engine.js` and `runProgramAsync`; standard input as a `Source` the host pushes to. All 47 bulk cases pass through the engine with standard input arriving in two parts after the start |

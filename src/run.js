@@ -1,15 +1,18 @@
-// Run one program, and everything it starts, to completion in the reference interpreter.
+// Run one program, and everything it starts, to completion in the reference
+// interpreter: synchronously (runProgram), or through the asynchronous run
+// loop (runProgramAsync, see engine.js).
 
 import { Fault } from './memory.js';
 import { Kernel, Errno } from './linux/kernel.js';
 import { signalName } from './linux/signals.js';
+import { Engine } from './engine.js';
 
 /**
  * @param {object} opts
  * @param {string} opts.path the executable's path inside the guest filesystem
  * @param {string[]} [opts.argv]
  * @param {string[]} [opts.env]
- * @param {Uint8Array} [opts.stdin]
+ * @param {Uint8Array|import('./linux/files.js').Source} [opts.stdin]
  * @param {object} opts.fs filesystem (see linux/memfs.js)
  * @param {string} [opts.cwd]
  * @param {number} [opts.maxInstructions] stop with a timeout after this many, over all processes
@@ -20,7 +23,35 @@ import { signalName } from './linux/signals.js';
  *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean}}
  */
 export function runProgram(opts) {
-  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxInstructions = 5e8, maxOutput = 16 << 20, trace = false, now, createMemory } = opts;
+  const run = start(opts);
+  if (run.result.signal) return run.finish(null);
+  try {
+    return run.finish(run.kernel.run({ maxInstructions: opts.maxInstructions ?? 5e8 }));
+  } catch (e) {
+    return run.finish(null, e);
+  }
+}
+
+/**
+ * runProgram through the asynchronous run loop. Same options and result;
+ * `realTime` makes sleeps take real time.
+ * @param {Parameters<typeof runProgram>[0] & {realTime?: boolean}} opts
+ * @returns {Promise<ReturnType<typeof runProgram>>}
+ */
+export async function runProgramAsync(opts) {
+  const run = start(opts);
+  if (run.result.signal) return run.finish(null);
+  try {
+    const engine = new Engine(run.kernel, { realTime: opts.realTime ?? false });
+    return run.finish(await engine.run({ maxInstructions: opts.maxInstructions ?? 5e8 }));
+  } catch (e) {
+    return run.finish(null, e);
+  }
+}
+
+/** Set up a kernel and start the program. */
+function start(opts) {
+  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxOutput = 16 << 20, trace = false, now, createMemory } = opts;
   const out = { 1: [], 2: [] };
   let outBytes = 0;
   const kernel = new Kernel({ fs, stdin, cwd, trace, now, createMemory, output: (fd, b) => {
@@ -33,31 +64,40 @@ export function runProgram(opts) {
   try {
     proc = kernel.spawn({ path, argv, env, cwd });
     proc.topLevel = true;
-    const r = kernel.run({ maxInstructions });
-    result.timedOut = r.timedOut;
-    if (proc.state !== 'live') {
-      const w = proc.wstatus;
-      if (w & 0x7f) result.signal = signalName(w & 0x7f);
-      else result.status = (w >> 8) & 0xff;
-      const f = proc.fault;
-      if (f) { result.error = f.message; result.unimplemented = f.unimplemented ?? null; }
-    } else if (r.deadlock) {
-      result.signal = 'DEADLOCK';
-      result.error = 'every process is waiting and nothing can wake them';
-    }
   } catch (e) {
-    if (e instanceof Errno) { result.signal = 'EXEC'; result.error = `cannot execute ${path}: errno ${e.code}`; }
-    else { result.signal = 'INTERNAL'; result.error = e && e.stack ? e.stack : String(e); }
+    fail(result, e, path);
   }
-  return {
-    ...result,
-    stdout: join(out[1]),
-    stderr: join(out[2]),
-    instructions: kernel.insns,
-    unknownSyscalls: Object.fromEntries(kernel.unknown),
-    syscalls: kernel.trace,
-    kernel,
+  const finish = (r, e) => {
+    if (e) fail(result, e, path);
+    else if (r) {
+      result.timedOut = !!r.timedOut;
+      if (proc.state !== 'live') {
+        const w = proc.wstatus;
+        if (w & 0x7f) result.signal = signalName(w & 0x7f);
+        else result.status = (w >> 8) & 0xff;
+        const f = proc.fault;
+        if (f) { result.error = f.message; result.unimplemented = f.unimplemented ?? null; }
+      } else if (r.deadlock) {
+        result.signal = 'DEADLOCK';
+        result.error = 'every process is waiting and nothing can wake them';
+      }
+    }
+    return {
+      ...result,
+      stdout: join(out[1]),
+      stderr: join(out[2]),
+      instructions: kernel.insns,
+      unknownSyscalls: Object.fromEntries(kernel.unknown),
+      syscalls: kernel.trace,
+      kernel,
+    };
   };
+  return { kernel, result, finish };
+}
+
+function fail(result, e, path) {
+  if (e instanceof Errno) { result.signal = 'EXEC'; result.error = `cannot execute ${path}: errno ${e.code}`; }
+  else { result.signal = 'INTERNAL'; result.error = e && e.stack ? e.stack : String(e); }
 }
 
 function join(parts) {

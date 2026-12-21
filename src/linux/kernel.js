@@ -122,7 +122,7 @@ export class Kernel {
   /**
    * @param {object} opts
    * @param {object} opts.fs a Vfs, or a read-only filesystem (see memfs.js) to show under a writable one
-   * @param {Uint8Array} [opts.stdin]
+   * @param {Uint8Array|Source} [opts.stdin] all of standard input, or a Source the host pushes to over time
    * @param {(fd: number, bytes: Uint8Array) => void} opts.output called for writes to the host's fd 1 and 2
    * @param {string} [opts.cwd]
    * @param {boolean} [opts.trace] record every system call
@@ -138,7 +138,8 @@ export class Kernel {
     this.cwd = cwd;
     this.rng = seed >>> 0 || 1;
     this.createMemory = createMemory;
-    this.console = [new Source(stdin), new Sink(1, output), new Sink(2, output)];
+    this.console = [stdin instanceof Source ? stdin : new Source(stdin), new Sink(1, output), new Sink(2, output)];
+    this.console[0].onChange = () => this.changed();
     this.procs = new Map();
     this.tasks = [];
     this.nextPid = 1000;
@@ -151,6 +152,8 @@ export class Kernel {
     this.unknown = new Map(); // syscall number -> count
     this.futexWaiters = new Map();
     this.boot = this.now();
+    /** Called on every change that may unblock a task (the engine's wake). */
+    this.onChange = null;
   }
 
   get proc() { return this.task.proc; }
@@ -161,7 +164,7 @@ export class Kernel {
   now() { return this.wallClock() + this.skew; }
 
   /** Something a blocked task may be waiting for has happened. */
-  changed() { this.events++; }
+  changed() { this.events++; this.onChange?.(); }
 
   // ---- processes ----
 
@@ -417,9 +420,14 @@ export class Kernel {
    * Run until every task has ended, or the instruction budget is spent.
    * Sleeps take no real time: when every task waits for a deadline, the
    * clock jumps to it.
-   * @returns {{timedOut: boolean, deadlock: boolean, done?: boolean, idle?: boolean, deadline?: number}}
+   * @param {object} [opts]
+   * @param {number} [opts.maxInstructions] stop with timedOut once this many have run, in all
+   * @param {number} [opts.slice] instructions a task runs before the next has a turn
+   * @param {boolean} [opts.realTime] return when every task waits, instead of jumping the clock
+   * @param {number} [opts.yieldAt] return with `yielded` after the slice that ends past this `performance.now()`
+   * @returns {{timedOut: boolean, deadlock: boolean, done?: boolean, idle?: boolean, deadline?: number, yielded?: boolean}}
    */
-  run({ maxInstructions = Infinity, slice = 50000, realTime = false } = {}) {
+  run({ maxInstructions = Infinity, slice = 50000, realTime = false, yieldAt = Infinity } = {}) {
     while (this.tasks.length) {
       let ran = false;
       const events = this.events;
@@ -436,6 +444,7 @@ export class Kernel {
         ran = true;
         this.runSlice(task, slice);
         if (this.insns >= maxInstructions) return { timedOut: true, deadlock: false };
+        if (yieldAt !== Infinity && performance.now() >= yieldAt) return { timedOut: false, deadlock: false, yielded: true };
       }
       if (!ran && this.events === events) {
         const next = this.nextDeadline();
