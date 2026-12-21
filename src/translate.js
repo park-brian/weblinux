@@ -47,6 +47,7 @@ class Regions {
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
     this.imports = { m: { mem: mem.space.wasm, tab: this.table, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.run = new Map(); // entry rip -> { fn, blocks, checked, slot, owner }
+    this.hits = new Map(); // block start rip -> runs here (memory.js sets it to 0 when the code is written)
     this.slots = 0;
     mem.clearLookup();
   }
@@ -73,7 +74,9 @@ class Regions {
     for (const [rip, r] of this.run) {
       if (!r.blocks.some((b) => b.rip < end && b.rip + b.len > start)) continue;
       this.run.delete(rip);
-      r.owner = null; // its first instruction may still point at it
+      // Its first instruction may still point at it, and outlive this address space.
+      r.owner = null;
+      r.fn = null;
       if (rip >= 2 ** 32 || !this.mem.resident) continue; // a tenant's entries were cleared when it left
       dv ??= new DataView(this.space.wasm.buffer);
       const e = this.lookup + lookupEntry(rip);
@@ -101,35 +104,41 @@ export class Translator {
 
   /** The region at rip, translating it if this execution makes it hot; null if it has none. */
   region(cpu, regions, rip) {
-    // Counts and regions live on the block's first decoded instruction
-    // (memory.js's code cache, dropped when its code changes): one lookup.
+    // A region is found on the block's first decoded instruction (memory.js's
+    // code cache, dropped when its code changes): one lookup.
     let insn = regions.mem.code.get(rip);
     if (!insn) try { insn = cpu.fetch(rip); } catch { return null; } // the interpreter reports the fault
     const r = insn.region;
     if (r?.owner === regions) return r;
-    const n = (insn.hits ?? 0) + 1; // -1 once lifting failed
-    if (n <= 0) return null;
-    insn.hits = n;
-    if (n === 1) { const r = this.reuse(cpu, regions, rip, insn); if (r) return r; }
-    return n < this.threshold ? null : this.translate(cpu, regions, rip, insn);
+    if (insn.failed) return null; // in this address space or another: decodings are shared (cpu.js)
+    // Counts are kept per address space: a region costs an instance in each,
+    // so it is worth one where the code runs often. The first run takes the
+    // region lifted before from the same bytes, if there is one, or this
+    // address space's own when another left its region on the instruction.
+    // Code written since counts again from zero, as new code would.
+    const hits = regions.hits.get(rip);
+    const n = (hits ?? 0) + 1;
+    regions.hits.set(rip, n);
+    if (hits !== undefined && n < this.threshold) return null;
+    return insn.region = regions.run.get(rip) ?? this.reuse(cpu, regions, rip) ?? (n < this.threshold ? null : this.translate(cpu, regions, rip, insn));
   }
 
   /** A region lifted before from the same bytes at rip, instantiated here; null if there is none. */
-  reuse(cpu, regions, rip, insn) {
+  reuse(cpu, regions, rip) {
     const e = lifted.get(rip)?.find((e) => e.blocks.every((b, i) => holds(regions.mem, b.rip, e.code[i])));
     if (!e) return null;
     for (const at of e.stops) try { cpu.fetch(at).blockEnd = true; } catch { /* the interpreter reports the fault */ }
     this.stats.reused++;
-    return this.instantiate(regions, rip, insn, e);
+    return this.instantiate(regions, rip, e);
   }
 
   translate(cpu, regions, rip, insn) {
     // Lifting stops at code that cannot be fetched, and takes in the blocks that have run.
     const fetch = (at) => { try { return cpu.fetch(at); } catch { return null; } };
-    const region = liftRegion(rip, fetch, (at) => regions.mem.code.get(at)?.hits > 0);
+    const region = liftRegion(rip, fetch, (at) => regions.hits.get(at) > 0);
     // The interpreter runs an instruction a block stopped before; a block starts after it.
     for (const stop of region?.stops ?? []) stop.insn.blockEnd = true;
-    if (!region?.bytes) { insn.hits = -1; this.stats.failed++; return null; }
+    if (!region?.bytes) { insn.failed = true; this.stats.failed++; return null; }
     let module = modules.get(region.key);
     if (!module) {
       modules.set(region.key, module = new WebAssembly.Module(region.bytes));
@@ -139,15 +148,14 @@ export class Translator {
       lifted.set(rip, [...list, { module, blocks: region.blocks, code: region.blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) }]);
     }
     this.stats.lifted++;
-    return this.instantiate(regions, rip, insn, { module, blocks: region.blocks });
+    return this.instantiate(regions, rip, { module, blocks: region.blocks });
   }
 
-  instantiate(regions, rip, insn, { module, blocks }) {
+  instantiate(regions, rip, { module, blocks }) {
     // A store to the region's pages exits to the interpreter, which drops the region.
     for (const b of blocks) regions.mem.addCodeRange(b.rip, b.len);
     const r = { fn: new WebAssembly.Instance(module, regions.imports).exports.run, blocks, checked: 0, slot: -1, owner: regions };
     regions.add(rip, r);
-    insn.region = r;
     return r;
   }
 
@@ -193,6 +201,7 @@ export class Translator {
    * than CHECK_BUDGET instructions have run. Returns what the region returned.
    */
   compare(cpu, mem, dv, off, r) {
+    const fn = r.fn; // the interpreter may drop the region
     r.checked++;
     readRegisters(cpu, dv, off);
     const start = snapshot(cpu);
@@ -224,11 +233,12 @@ export class Translator {
     const steps = states.length - 1;
     const written = [...saved.keys()].map((no) => [no, mem.readBytes(no * PAGE_SIZE, PAGE_SIZE)]);
     for (const [no, d] of saved) mem.writeBytes(no * PAGE_SIZE, d);
+    for (const b of r.blocks) mem.addCodeRange(b.rip, b.len); // marked again, if the interpreter's stores cleared them
     mem.lastPageNo = -1;
     cpu.insnCount = insnCount;
     cpu.r = start.r; cpu.rip = start.rip; cpu.flags = start.flags; cpu.xmm.set(start.xmm);
 
-    const ret = r.fn(off, 0, CHECK_BUDGET);
+    const ret = fn(off, 0, CHECK_BUDGET);
     const k = ret >>> 2, status = ret & 3;
     readRegisters(cpu, dv, off);
     const got = snapshot(cpu);

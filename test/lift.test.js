@@ -510,6 +510,25 @@ test('another address space reuses a region lifted from the same bytes, on its f
   assert.equal(tr.stats.reused, 1);
 });
 
+test('address spaces share decodings of the same bytes, and count runs each on their own', () => {
+  // inc rax; int3, at an address no other test uses.
+  const at = CODE + 0x7000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
+  const space = (bytes = code) => { const mem = setup(); mem.writeBytes(at, bytes); return { mem, cpu: new CPU(mem) }; };
+  const a = space(), b = space();
+  assert.equal(a.cpu.fetch(at), b.cpu.fetch(at));
+  const tr = new Translator({ threshold: 3 });
+  const enter = ({ cpu, mem }) => { cpu.rip = at; return tr.enter(cpu, mem, 10); };
+  assert.equal(enter(a) + enter(a) + enter(b), 0); // a third run, but the first in b
+  assert.equal(enter(a), 1);                       // the third in a
+  // A store to the code starts the count again, though the bytes, and so the decoding, are the same.
+  a.mem.writeBytes(at, code.subarray(0, 1));
+  assert.equal(a.cpu.fetch(at), b.cpu.fetch(at));
+  assert.equal(enter(a) + enter(a), 0);
+  assert.equal(enter(a), 1);                       // the region lifted before, from the same bytes
+  assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 1]);
+  assert.notEqual(space(Uint8Array.of(0x48, 0xff, 0xc8, 0xcc)).cpu.fetch(at), a.cpu.fetch(at)); // dec rax
+});
+
 test('regions are dropped when their code is unmapped or written', () => {
   const mem = setup();
   mem.writeBytes(CODE, Uint8Array.of(0x48, 0xff, 0xc0, 0xcc)); // inc rax

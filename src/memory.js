@@ -97,12 +97,15 @@ export class Memory {
     }
   }
 
-  /** Called when a store hits an executable page: drop decodings from it. */
+  /** Called when a store hits an executable page: drop decodings from it, and the translator's counts. */
   onCodeWrite(page) {
     this.regions?.drop(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
     const list = this.codePages.get(page);
     if (!list) return;
-    for (const addr of list) this.code.delete(addr);
+    for (const addr of list) {
+      this.code.delete(addr);
+      if (this.regions?.hits.has(addr)) this.regions.hits.set(addr, 0);
+    }
     this.codePages.delete(page);
   }
 
@@ -160,6 +163,13 @@ export class Memory {
   /** Check access without returning data (used to make multi-byte stores all-or-nothing). */
   page(addr, access) {
     this.pageData(addr, access);
+  }
+
+  /** Page contents for a store at `addr`, after dropping decodings of the page if it holds code. */
+  storePage(addr) {
+    const d = this.pageData(addr, PROT_WRITE);
+    if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+    return d;
   }
 
   // ---- mapping ----
@@ -383,9 +393,7 @@ export class Memory {
   }
 
   write8(addr, v) {
-    const d = this.pageData(addr, PROT_WRITE);
-    if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
-    d[addr & PAGE_MASK] = v;
+    this.storePage(addr)[addr & PAGE_MASK] = v;
   }
 
   write16(addr, v) {
@@ -396,8 +404,7 @@ export class Memory {
   write32(addr, v) {
     const off = addr & PAGE_MASK;
     if (off <= PAGE_SIZE - 4) {
-      const d = this.pageData(addr, PROT_WRITE);
-      if (this.lastProt & PROT_EXEC) this.onCodeWrite(Math.floor(addr / PAGE_SIZE));
+      const d = this.storePage(addr);
       d[off] = v; d[off + 1] = v >>> 8; d[off + 2] = v >>> 16; d[off + 3] = v >>> 24;
       return;
     }

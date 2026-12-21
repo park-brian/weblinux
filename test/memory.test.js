@@ -176,3 +176,17 @@ test('wasm: stores made straight into the WebAssembly memory, as translated code
   p.release();
   assert.ok(new Uint8Array(p.wasm.buffer).subarray(at - BIAS, at - BIAS + 3 * 4096).every((b) => b === 0)); // the slot is clean for the next process
 });
+
+test('wasm: a page is in use when any of its bytes is not zero', () => {
+  const m = new WasmMemory();
+  m.map(B, 64 * 4096, PROT_READ | PROT_WRITE);
+  const u8 = () => new Uint8Array(m.wasm.buffer);
+  const set = [[0, 0], [1, 63], [2, 64], [5, 2048], [6, 4095], [40, 4032], [63, 4095]]; // [page, offset]
+  for (const [p, off] of set) u8()[B + p * 4096 + off - BIAS] = 1;
+  assert.equal(m.pageCount(), set.length);
+  m.dropPages((B >> 12) + 2, (B >> 12) + 40); // pages 2, 5 and 6
+  assert.equal(m.pageCount(), 4);
+  assert.equal(u8()[B + 5 * 4096 + 2048 - BIAS], 0);
+  m.release();
+  assert.ok(u8().subarray(B - BIAS, B + 64 * 4096 - BIAS).every((b) => b === 0));
+});

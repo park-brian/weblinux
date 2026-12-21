@@ -119,3 +119,34 @@ test('rep movsb with a 32-bit address size wraps rsi and rdi at 4 GB', () => {
   assert.equal(c.r[6], 0x600001n);
   assert.equal(c.r[7], 0x600011n);
 });
+
+test('rep movs and rep stos match the same instruction one element at a time', () => {
+  // Three pages with a pattern and an unmapped one after them; copies that
+  // overlap either way, cross pages, straddle a page end, and fault part way.
+  const start = (bytes) => {
+    const mem = new Memory();
+    mem.map(CODE, 4096, PROT_READ | PROT_EXEC);
+    mem.writeBytes(CODE, Uint8Array.from(bytes));
+    mem.map(DATA, 3 * 4096, PROT_READ | PROT_WRITE);
+    mem.writeBytes(DATA, Uint8Array.from({ length: 3 * 4096 }, (_, i) => (i * 7 + 3) & 0xff));
+    const cpu = new CPU(mem);
+    cpu.rip = CODE;
+    return cpu;
+  };
+  const state = (cpu, fault) => ({ rcx: cpu.r[1], rsi: cpu.r[6], rdi: cpu.r[7], rip: cpu.rip, fault, data: cpu.mem.readBytes(DATA, 3 * 4096) });
+  for (const op of [[0xa4], [0x66, 0xa5], [0xa5], [0x48, 0xa5], [0xaa], [0x66, 0xab], [0xab], [0x48, 0xab]]) {
+    for (const [src, dst, count] of [[0, 1, 5000], [0, 3, 3000], [5, 0, 3000], [100, 4090, 9], [4093, 8000, 700], [0, 4096, 2000], [9000, 12000, 300], [0, 8, 0]]) {
+      const regs = (cpu) => { cpu.r[0] = 0x1122334455667788n; cpu.r[1] = BigInt(count); cpu.r[6] = BigInt(DATA + src); cpu.r[7] = BigInt(DATA + dst); };
+      const rep = start([0xf3, ...op]);
+      regs(rep);
+      let fault = null;
+      try { rep.step(); } catch (e) { fault = e.signal; }
+      const one = start(op);
+      regs(one);
+      let faultOne = null;
+      try { for (; one.r[1]; one.r[1]--) { one.step(); one.rip = CODE; } } catch (e) { faultOne = e.signal; }
+      if (!faultOne && rep.rip !== CODE) one.rip = rep.rip; // past the instruction once done
+      assert.deepEqual(state(rep, fault), state(one, faultOne), `${op.map((b) => b.toString(16)).join(' ')} from +${src} to +${dst}, ${count}`);
+    }
+  }
+});
