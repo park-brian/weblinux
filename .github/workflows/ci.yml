@@ -33,6 +33,13 @@ jobs:
           node tools/verify-run.js --translate --memory wasm test/cases.json
       - name: Benchmark, interpreted and translated
         run: node tools/bench.js --runs 1
+      - name: Alpine from `docker save`, built into an image and run from it
+        run: |
+          docker pull -q alpine:3.21
+          docker save alpine:3.21 -o build/alpine.tar
+          node tools/build-image.js --from build/alpine.tar --out build/alpine
+          node tools/wl.js --image build/alpine /bin/sh -c 'cat /etc/alpine-release; echo hi | sed s/h/H/; ls /lib/apk/db' | tee build/alpine.out
+          grep -q '^3\.21\.' build/alpine.out && grep -qx Hi build/alpine.out && grep -qx installed build/alpine.out
       - name: Lockstep against the processor
         run: |
           for p in hello arith strings float longdouble; do node tools/lockstep.js -x build/programs/$p 1 2 3; done
