@@ -150,7 +150,7 @@ numbers are taken by hand by opening the page.
   imports the worker. The image is not in the repository; it comes from the
   Pages site. cdnjs only takes libraries through a pull request to
   `cdnjs/packages`, and asks for an open source license, tagged releases or
-  an npm package, and some popularity; the repository has no license yet.
+  an npm package, and some popularity. The repository is now MIT licensed.
   Neither CDN can be reached from the development container, so the check
   uses a second local origin.
 

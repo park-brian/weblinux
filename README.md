@@ -84,6 +84,11 @@ pin a tag or commit (`@v0.1.0`, `@<sha>`) for a page others rely on.
 library is added by a pull request to
 [cdnjs/packages](https://github.com/cdnjs/packages) with an auto-update
 configuration that follows npm releases or git tags. It asks for an open
-source license (this repository has none yet), tagged releases or an npm
-package, and some popularity (about 800 npm downloads a month or 200 GitHub
-stars, at the maintainers' discretion).
+source license (MIT here), tagged releases or an npm package, and some
+popularity (about 800 npm downloads a month or 200 GitHub stars, at the
+maintainers' discretion).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The BusyBox image the page loads is built from
+Ubuntu's BusyBox binary, which is GPL-2.0.
