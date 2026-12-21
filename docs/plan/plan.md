@@ -95,6 +95,44 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 5.7 (2026-12-21)
+
+- **Measured first.** Each of six BusyBox workloads, run cold, against
+  the same run with every region it lifts already compiled (the most any
+  prebuilt translations can give): a first run takes 2 to 3 times as
+  long cold (`ls -la /usr/bin` 720 ms against 260). Lifting is most of
+  the difference, about 0.5 ms a region in JavaScript; compiling is
+  0.15 ms and instantiating 0.1. So the image should carry lifted
+  regions, and compiling can wait for a region's first use.
+- **Translations from runs, not static discovery.** A region the
+  translator lifts at run time holds the blocks that ran and is entered
+  where the lookup cache misses; regions found statically would start at
+  function entries, take in blocks that never run, and miss the return
+  sites and loop heads that runs enter at. The translation cache's
+  records (5.6) already are what the page needs, checked against memory
+  before use, so the image carries them: `tools/build-translations.js`
+  starts the image's shell as the page does (`startShell`, the same
+  kernel, so the same addresses), types a list of commands, and writes
+  what the translator lifts, gzipped, under the translator version. The
+  Pages site is built with them; the repository's `build/image` is not,
+  so the plain browser check still covers the translation cache alone.
+- **Lazy modules.** `preload` now keeps a region's module as its bytes,
+  compiled at its first instantiation (and passed over if they do not
+  compile), so neither the translation cache nor the image's
+  translations compile anything ahead of use.
+- **After the prompt.** Fetching and decoding the image's translations
+  while the shell starts delayed its prompt by about a third (90 ms), so
+  the page fetches them once the engine first waits (`Engine.waiting`).
+  The prompt's own code is then lifted as before (46 regions), and kept by
+  the translation cache for the next visit.
+- **Result.** 1,850 regions from 11 commands, 0.9 MB gzipped (8 MB
+  unpacked). Commands of the same kind as the trained ones, typed in a
+  fresh shell, take about 25 percent less time (2.0 s to 1.5 s in Node
+  for sort, ls, awk and gzip), all of it lifting not done; the regions
+  are taken at their first run, so code that runs a few times pays an
+  instantiation it would not have, which is why the gain is less than
+  the bound above.
+
 ### Notes from step 5.6 (2026-12-21)
 
 - **What is kept.** Each region the translator compiles for the first
@@ -862,7 +900,7 @@ planned at milestone granularity and split when milestone 5 is done.
 | 4.5 Indirect jumps and returns | A region takes in the block after each of its calls that has run, and a `ret` or an indirect `jmp`/`call` goes on to whichever of the region's blocks its target is (the return-address shortcut). Inline caches across regions were measured first and left out: a chained exit is already cheap (see the notes) | Shell start and the shell loop benchmarks recorded; region check clean; a planted dispatch bug caught | done |
 | 4.6 Flag liveness | Retry lazy flags (the last flag writer's operands kept in locals, flags computed only where read, `jcc`/`setcc`/`cmov` fused with the comparison), now that translated code is the largest share of every long workload | The flag reader test and region check clean; sha256, gzip and the shell loop faster, or dropped again | done (sha256 11 percent less CPU time, gzip 4; the shell loop unchanged) |
 | 4.7 SSE floating point | Scalar `float`/`double` arithmetic (add, sub, mul, div, sqrt, min, max), `ucomis`/`comis`, and conversions to and from integers, with the x86 NaN rules; an MXCSR other than the default (round to nearest, no flush to zero, no denormals as zero) falls back. Packed forms wait for a workload that needs them | Lifting test with NaN, infinity, denormal and conversion-edge inputs and non-default MXCSR; vectors clean | done |
-| 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | planned (after milestone 5's process start steps) |
+| 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | next |
 | 4.9 Benchmarks in CI | A failing check when a long workload's speedup in one cold run falls below a floor, about a third of what CI runners reach (sha256 and gzip 10x, the shell loop 5x); `--json` keeps a run's numbers | Runs in CI; fails with translation off | done (before 4.8) |
 
 Milestone 5, split after milestone 4's fast translator steps:
@@ -875,7 +913,7 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 5.4 Image format | `manifest`, `blobs` and `packs` as in the spec, read lazily over HTTP by a filesystem in the kernel (a system call waits for contents still on their way); the browser shell starts from it instead of the tar archive | Browser shell from an image in CI, also from the assembled site and another origin; first prompt no slower; download size recorded | done |
 | 5.5 Image builder | `tools/build-image.js --from` an OCI layout or archive, or `docker save` output, without Docker, flattening the layers (whiteouts, hard links, the container configuration's command, environment and working directory) | An Alpine image built in CI runs its BusyBox | done |
 | 5.6 Translation cache | Lifted regions kept in origin-private storage, keyed by translator version and their bytes, written when idle, so a reload starts warm | A reload's shell start lifts nothing anew, in the browser check | done |
-| 5.7 Static discovery and sidecars | The builder finds code from the entry point, symbols, unwind tables and init arrays, and writes region modules per file; the runtime loads them at a lookup miss | Bulk cases clean with sidecars; first-run interpreted share recorded | next |
+| 5.7 Translations with the image | `tools/build-translations.js` starts the image's shell as the page does, types commands into it, and writes the regions lifted to `translations/<version>.gz` in the image; the page preloads them once its shell is at its prompt, as it does the translation cache's. Static discovery is left for later (notes) | The browser check on the assembled site loads them and lifts few itself; the first prompt no slower; a first run of the trained commands' kind faster | done |
 
 | Milestone | Steps, in order |
 | --- | --- |
@@ -884,6 +922,7 @@ Milestone 5, split after milestone 4's fast translator steps:
 
 ## Open items outside the steps
 
+- Static discovery and sidecars (spec, "Image layout"): regions found from entry points, symbols, unwind tables and init arrays instead of from runs. Left out of 5.7 (notes) until a workload shows code the image's commands miss.
 - Start-up bundles (spec, "Image layout"): one pack of the files a program reads at start. Left out of 5.5 until a measured start shows many small fetches; BusyBox's shell reads three small files, all in one pack.
 - Run the milestone 0 experiments in Firefox and Safari by hand (`experiments/page.html`).
 - AVX. The deployed page crashed with SIGILL on a VEX `vmovdqa` in `sh`'s start-up: the Pages job built its image on Ubuntu 26.04 (BusyBox 1.37) while CI tested Ubuntu 24.04's BusyBox 1.36. The Pages job now runs on 24.04 and deploys only after the browser check passes on the assembled site, then checks the live page. Whether 1.37 uses AVX unconditionally or after a CPUID check the interpreter answers wrongly is not known yet (the package could not be fetched from the development container); AVX in the interpreter is milestone 6's x86-64-v2 and later work, and the image should move to a BusyBox built here (below) so the runner's release no longer matters.
@@ -927,3 +966,4 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 2026-12-21 | 5.4 | 23 | The image format: a manifest, blobs and packs, read as files are read; the browser shell starts from it instead of a tar archive |
 | 2026-12-21 | 5.5 | 24 | `build-image.js --from` builds an image from an OCI layout or `docker save` archive; Alpine 3.21 runs from one in CI |
 | 2026-12-21 | 5.6 | 25 | Translations kept in origin-private storage between visits: a reload of the page loads the 238 regions the first visit lifted and lifts none |
+| 2026-12-21 | 5.7 | 26 | The image carries translations made by typing commands into its shell (1,850 regions, 0.9 MB); a first visit's commands run about 25 percent faster, and the page lifts 46 regions instead of 238 |

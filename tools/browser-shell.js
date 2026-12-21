@@ -106,20 +106,23 @@ if (!/^status 130$/m.test(s)) await fail('status after ^C');
 if (errors.length) await fail('page errors');
 
 // Translations are kept between visits: once those of this one are saved, a
-// reload loads them and its shell starts with fewer to lift.
+// reload loads them and lifts few itself. An image with translations
+// (tools/build-translations.js) gives them to the first visit.
 let cache = '';
 if (!crossOrigin && !args.includes('--interpret')) {
-  const stats = () => page.evaluate(() => window.stats ?? {});
+  const stats = () => page.evaluate(() => window.stats);
   const end = Date.now() + 15000;
+  const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image/translations'));
   let m;
-  while (!((m = await stats()).lifted > 0 && m.saved >= m.lifted)) { if (Date.now() > end) await fail(`translations not saved: ${JSON.stringify(m)}`); await page.waitForTimeout(100); }
+  while (!((m = await stats()) && m.saved >= m.lifted && (m.prebuilt || !prebuilt))) { if (Date.now() > end) await fail(`translations not saved or loaded: ${JSON.stringify(m)}`); await page.waitForTimeout(100); }
+  const first = m;
   const t1 = Date.now();
   await page.reload();
   await until(/^~ [$#]$/m, 'the first prompt after a reload');
   const again = Date.now() - t1;
-  while (!(m = await stats()).cached) { if (Date.now() > end + 5000) await fail(`no translations loaded: ${JSON.stringify(m)}`); await page.waitForTimeout(100); }
-  if (m.lifted * 4 > m.cached) await fail(`lifted ${m.lifted} with ${m.cached} cached`);
-  cache = `; ${m.cached} translations kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
+  while (!(m = await stats())) await page.waitForTimeout(100);
+  if (m.cached < first.saved || m.lifted * 4 > first.lifted) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
+  cache = `; ${first.prebuilt} translations from the image, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
 }
 
 const speed = await page.evaluate(() => document.getElementById('speed')?.textContent ?? 'embedded');

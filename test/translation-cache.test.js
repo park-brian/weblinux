@@ -53,7 +53,7 @@ test('regions given to onLift come back from their records, up to one cut short'
   data.set(records[1], records[0].length);
   const whole = decode(data);
   assert.equal(whole.length, 2);
-  assert.deepEqual(whole[0], { rip: e.rip, blocks: e.blocks, stops: e.stops, code: e.code, wasm: e.bytes });
+  assert.deepEqual(whole[0], { rip: e.rip, blocks: e.blocks, stops: e.stops, code: e.code, bytes: e.bytes });
   assert.equal(whole[1].rip, at + 1);
   for (const cut of [records[0].length + 3, records[0].length + 20, data.length - 1]) assert.equal(decode(data.subarray(0, cut)).length, 1);
 });
@@ -65,7 +65,7 @@ test('a preloaded region runs at its first run, where memory holds its bytes', (
   const region = liftRegion(at, (rip) => cpu.fetch(rip));
   const code = region.blocks.map((b) => bytes.subarray(b.rip - at, b.rip - at + b.len));
   assert.equal(regionKey(region.blocks, code), region.key);
-  preload({ rip: at, module: new WebAssembly.Module(region.bytes), blocks: region.blocks, code, stops: region.stops.map((s) => s.rip) });
+  preload({ rip: at, bytes: region.bytes, blocks: region.blocks, code, stops: region.stops.map((s) => s.rip) });
 
   const tr = new Translator();
   const a = space(at, bytes);
@@ -74,4 +74,18 @@ test('a preloaded region runs at its first run, where memory holds its bytes', (
   assert.deepEqual([tr.stats.reused, tr.stats.compiled], [1, 0]);
   const b = space(at, Uint8Array.of(0x48, 0x83, 0xc0, 0x06, 0xcc)); // add rax, 6
   assert.equal(tr.enter(b.cpu, b.mem, 10), 0);
+});
+
+test('a preloaded region whose module does not compile is passed over', () => {
+  // add rax, 7; int3, at an address and with bytes no other test uses.
+  const at = CODE + 0xb000, bytes = Uint8Array.of(0x48, 0x83, 0xc0, 0x07, 0xcc);
+  const { cpu } = space(at, bytes);
+  const region = liftRegion(at, (rip) => cpu.fetch(rip));
+  const code = region.blocks.map((b) => bytes.subarray(b.rip - at, b.rip - at + b.len));
+  preload({ rip: at, bytes: region.bytes.subarray(0, 20), blocks: region.blocks, code, stops: [] });
+  const tr = new Translator({ threshold: 1 });
+  const a = space(at, bytes);
+  assert.equal(tr.enter(a.cpu, a.mem, 10), 1); // lifted here instead
+  assert.equal(a.cpu.r[0], 7n);
+  assert.deepEqual([tr.stats.reused, tr.stats.compiled], [0, 1]);
 });

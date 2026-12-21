@@ -51,6 +51,7 @@ The shell in a browser tab:
 node tools/build-image.js        # build/image/ from /usr/bin/busybox (busybox-static)
 node tools/build-image.js --from alpine.tar --out build/alpine   # or from a container (docker save, OCI layout)
 node tools/wl.js --image build/alpine /bin/sh -c 'cat /etc/os-release'   # run from an image
+node tools/build-translations.js build/image   # optional: translations made by typing commands, for first visits
 node tools/serve.js              # then open http://127.0.0.1:8080/
 node tools/browser-shell.js      # the automated check: types into the page in Chromium (needs Playwright)
 node tools/browser-shell.js --url https://park-brian.github.io/weblinux/web/   # the same against the deployed page
