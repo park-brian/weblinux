@@ -1,5 +1,5 @@
 [
   {"name": "go goroutines", "argv": ["../build/runtimes/goroutines"]},
-  {"name": "java -version", "argv": ["/usr/bin/java", "-version"]},
-  {"name": "java hello", "argv": ["/usr/bin/java", "-cp", ".", "Hello"], "cwd": "../build/runtimes"}
+  {"name": "java -version", "argv": ["/usr/bin/java", "-version"], "maxInstructions": 600000000},
+  {"name": "java hello", "argv": ["/usr/bin/java", "-cp", ".", "Hello"], "cwd": "../build/runtimes", "maxInstructions": 600000000}
 ]
