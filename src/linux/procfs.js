@@ -145,10 +145,12 @@ function status(k, proc, tid) {
     else if (a.handler !== 0n) caught |= bit;
   }
   const task = [...proc.tasks].find((t) => t.tid === tid);
+  const ids = ([r, e, s]) => [r, e, s, e].join('\t'); // real, effective, saved, filesystem
   return [
     `Name:\t${proc.comm}`, `Umask:\t${proc.umask.toString(8).padStart(4, '0')}`, `State:\t${state}`,
     `Tgid:\t${proc.pid}`, 'Ngid:\t0', `Pid:\t${tid}`, `PPid:\t${proc.parent?.pid ?? 0}`, 'TracerPid:\t0',
-    'Uid:\t0\t0\t0\t0', 'Gid:\t0\t0\t0\t0', 'FDSize:\t1024', 'Groups:\t',
+    `Uid:\t${ids(proc.creds.uid)}`, `Gid:\t${ids(proc.creds.gid)}`,
+    'FDSize:\t1024', `Groups:\t${proc.creds.groups.join(' ')}`,
     `VmPeak:\t${String(vm >> 10).padStart(8)} kB`, `VmSize:\t${String(vm >> 10).padStart(8)} kB`,
     `VmRSS:\t${String(rss >> 10).padStart(8)} kB`, `Threads:\t${proc.tasks.size || 1}`,
     `SigPnd:\t${hex(task?.pending ?? 0n)}`, `ShdPnd:\t${hex(proc.pending)}`, `SigBlk:\t${hex(task?.sigmask ?? 0n)}`,

@@ -19,6 +19,7 @@
 // bulk run tool what to implement next.
 
 import { procRoot } from './procfs.js';
+import { Creds } from './creds.js';
 import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
 import { DnsServer, RESOLVER, RESOLV_CONF } from './dns.js';
 import { Socket, Ports, NOWHERE, connectOut, connectPair, encodeAddress, decodeAddress, isLocal, sourceFor, isSocketNode, S_IFSOCK, QUEUE_BYTES, AF_UNIX, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
@@ -79,7 +80,7 @@ export const SYSCALL_NAMES = {
   203: 'sched_setaffinity', 204: 'sched_getaffinity', 213: 'epoll_create', 217: 'getdents64', 218: 'set_tid_address', 221: 'fadvise64',
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
-  273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
+  273: 'set_robust_list', 277: 'sync_file_range', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
   286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 299: 'recvmmsg', 302: 'prlimit64', 307: 'sendmmsg', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 324: 'membarrier', 332: 'statx',
   334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
@@ -97,6 +98,7 @@ export class Process {
     this.fds = new Map();
     this.cwd = '/';
     this.umask = 0o022;
+    this.creds = parent ? parent.creds.copy() : new Creds();
     /** Shared by CLONE_SIGHAND: signal -> { handler, flags, restorer, mask } (BigInt fields). */
     this.actions = new Map();
     this.pending = 0n;
@@ -367,6 +369,7 @@ export class Kernel {
       proc.mem = mem;
       proc.cwd = pp.cwd;
       proc.umask = pp.umask;
+      proc.creds = pp.creds.copy(); // the caller's, with CLONE_PARENT too
       proc.exePath = pp.exePath;
       proc.comm = pp.comm;
       proc.brkStart = pp.brkStart;
@@ -914,7 +917,7 @@ export class Kernel {
       case 24: this.resched = true; return 0;
       case 25: return this.roomy(() => this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4)));
       case 26: this.mem.saveShared(this.argNum(0), this.argNum(0) + this.argNum(1)); return 0; // msync
-      case 74: case 75: case 73: case 221: case 162: return 0; // fsync, fdatasync, flock, fadvise64, sync
+      case 74: case 75: case 73: case 221: case 162: case 277: return 0; // fsync, fdatasync, flock, fadvise64, sync, sync_file_range
       case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
       case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
       case 82: return this.sysRename(AT_FDCWD, this.argPtr(0), AT_FDCWD, this.argPtr(1), 0);
@@ -990,10 +993,29 @@ export class Kernel {
       case 98: return this.sysGetrusage(this.argInt(0), this.argPtr(1));
       case 99: return this.sysSysinfo(this.argPtr(0));
       case 100: return this.sysTimes(this.argPtr(0));
-      case 102: case 104: case 107: case 108: return 0;
-      case 105: case 106: case 113: case 114: case 116: case 117: case 119: return 0; // set*id: everyone is root
-      case 118: case 120: for (let i = 0; i < 3; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
-      case 115: return 0; // getgroups: none
+      case 102: return this.proc.creds.uid[0];
+      case 104: return this.proc.creds.gid[0];
+      case 107: return this.proc.creds.uid[1];
+      case 108: return this.proc.creds.gid[1];
+      case 105: this.proc.creds.set('uid', this.argInt(0)); return 0;
+      case 106: this.proc.creds.set('gid', this.argInt(0)); return 0;
+      case 113: this.proc.creds.setReal('uid', this.argInt(0), this.argInt(1)); return 0;
+      case 114: this.proc.creds.setReal('gid', this.argInt(0), this.argInt(1)); return 0;
+      case 117: this.proc.creds.setAll('uid', this.argInt(0), this.argInt(1), this.argInt(2)); return 0;
+      case 119: this.proc.creds.setAll('gid', this.argInt(0), this.argInt(1), this.argInt(2)); return 0;
+      case 118: case 120: {
+        const ids = this.proc.creds[nr === 118 ? 'uid' : 'gid'];
+        for (let i = 0; i < 3; i++) this.copyOut(this.argPtr(i), u32le(ids[i]));
+        return 0;
+      }
+      case 115: return this.sysGetgroups(this.argInt(0), this.argPtr(1));
+      case 116: {
+        const size = this.argInt(0);
+        if (size < 0 || size > 65536) throw errno(E.EINVAL);
+        const dv = new DataView(this.copyIn(this.argPtr(1), size * 4).buffer);
+        this.proc.creds.setGroups(Array.from({ length: size }, (_, i) => dv.getUint32(i * 4, true)));
+        return 0;
+      }
       case 109: return this.sysSetpgid(this.argInt(0), this.argInt(1));
       case 110: return this.proc.parent?.pid ?? INIT_PID;
       case 111: return this.proc.pgid;
@@ -1119,6 +1141,16 @@ export class Kernel {
     if (infop > 0) this.copyOut(infop, S.siginfo(S.SIGCHLD, killed ? (z.wstatus & 0x80 ? S.CLD_DUMPED : S.CLD_KILLED) : S.CLD_EXITED, { pid: z.pid, status: killed ? z.wstatus & 0x7f : z.wstatus >> 8 }));
     if (!(options & WNOWAIT)) this.reap(z);
     return 0;
+  }
+
+  sysGetgroups(size, ptr) {
+    const { groups } = this.proc.creds;
+    if (size === 0) return groups.length;
+    if (size < groups.length) throw errno(E.EINVAL);
+    const out = new Uint8Array(groups.length * 4);
+    groups.forEach((g, i) => new DataView(out.buffer).setUint32(i * 4, g, true));
+    this.copyOut(ptr, out);
+    return groups.length;
   }
 
   sysSetpgid(pid, pgid) {
