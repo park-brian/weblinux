@@ -601,12 +601,12 @@ test('a block hot only over many address spaces is lifted, for the next to take 
   // inc rax; int3, at an address no other test uses.
   const at = CODE + 0x4000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
   const tr = new Translator({ threshold: 3 });
-  const enter = (mem) => { const cpu = new CPU(mem); cpu.rip = at; return tr.enter(cpu, mem, 10); };
-  const twice = () => { const mem = setup(); mem.writeBytes(at, code); return enter(mem) + enter(mem); };
-  assert.equal(twice(), 0);
-  assert.equal(twice(), 0); // the fourth run, the second here: lifted, not instantiated
+  const space = () => { const mem = setup(); mem.writeBytes(at, code); return { mem, cpu: new CPU(mem) }; };
+  const enter = ({ cpu, mem }) => { cpu.rip = at; return tr.enter(cpu, mem, 10); };
+  const a = space();
+  assert.equal(enter(a) + enter(space()) + enter(a), 0); // the third run, the second in a: lifted, not instantiated
   assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 0]);
-  assert.equal(twice(), 2); // taken at the first run
+  assert.equal(enter(space()), 1);                       // taken at the first run
   assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 1]);
 });
 
@@ -618,14 +618,14 @@ test('address spaces share decodings of the same bytes, and count runs each on t
   assert.equal(a.cpu.fetch(at), b.cpu.fetch(at));
   const tr = new Translator({ threshold: 3 });
   const enter = ({ cpu, mem }) => { cpu.rip = at; return tr.enter(cpu, mem, 10); };
-  assert.equal(enter(a) + enter(a) + enter(b), 0); // a third run, but the first in b
-  assert.equal(enter(a), 1);                       // the third in a
+  assert.equal(enter(a) + enter(b) + enter(a), 0); // lifted at the third run, which is the second in a
+  assert.equal(enter(a), 1);                       // instantiated at the third in a
   // A store to the code starts the count again, though the bytes, and so the decoding, are the same.
   a.mem.writeBytes(at, code.subarray(0, 1));
   assert.equal(a.cpu.fetch(at), b.cpu.fetch(at));
   assert.equal(enter(a) + enter(a), 0);
   assert.equal(enter(a), 1);                       // the region lifted before, from the same bytes
-  assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 1]);
+  assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 2]);
   assert.notEqual(space(Uint8Array.of(0x48, 0xff, 0xc8, 0xcc)).cpu.fetch(at), a.cpu.fetch(at)); // dec rax
 });
 

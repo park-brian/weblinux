@@ -502,8 +502,9 @@ export class Kernel {
       if (!(e instanceof Fault)) throw e;
       this.fault(task, e);
     } finally {
-      const n = task.cpu.insnCount - start;
-      if (task.cpu === cpu) { this.insns += n; task.insns += n; }
+      const n = cpu.insnCount - start; // the slice's CPU, though exec replaced it
+      this.insns += n;
+      task.insns += n;
       if (this.recordRoundTrip && !task.dead) {
         const { u8, base } = task.proc.mem.runtimeArea();
         writeRecord(task.cpu, u8, base + recordOffset(0));
