@@ -2,8 +2,11 @@
 //
 // The function takes the byte offset of a CPU record (record.js) in the
 // memory it imports, loads the general registers and flags into locals, runs
-// the block's instructions on them, stores them back with the next rip, and
-// returns (instructions completed << 2) | exit status. Its semantics are
+// the block's instructions on them, and stores them back with the next rip.
+// Then, if it ran to its end and the chain's budget allows, it tail-calls the
+// next rip's region through the address space's table when the lookup cache
+// in the runtime area has it (direct chaining, step 3.8), and otherwise
+// returns (instructions completed by the chain << 2) | exit status. Its semantics are
 // those of the interpreter (cpu.js), case by case, flags included: the region
 // check (step 3.5) compares the two.
 //
@@ -33,16 +36,24 @@ const RSP = 4, RBP = 5, RAX = 0, RDX = 2;
 /** The most instructions in one region. */
 export const MAX_BLOCK = 256;
 
-// Locals. Parameter 0 is the record's offset.
-const REC = 0;
-const G = (n) => 1 + n;          // rax..r15, i64
-const F = 17;                     // flags, i32
-const A = 18, B = 19, RES = 20, ADDR = 21, T = 22, RIP = 23; // i64
-const RET = 24;                   // i32, the return value
-const SPAN = 25;                  // i64, addresses [lo, lo + SPAN) are in range
-const OVF = 26;                   // i32, imul's overflow
-const E1 = 27, E2 = 28;           // i64, more scratch (mul, div)
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64'];
+// Parameters: the record's offset, instructions done so far by the chain
+// of regions this call belongs to, and the chain's budget.
+const REC = 0, DONE = 1, BUDGET = 2;
+// Locals.
+const G = (n) => 3 + n;          // rax..r15, i64
+const F = 19;                     // flags, i32
+const A = 20, B = 21, RES = 22, ADDR = 23, T = 24, RIP = 25; // i64
+const RET = 26;                   // i32, this region's (instructions << 2) | status
+const SPAN = 27;                  // i64, addresses [lo, lo + SPAN) are in range
+const OVF = 28;                   // i32, imul's overflow
+const E1 = 29, E2 = 30;           // i64, more scratch (mul, div)
+const H = 31;                     // i32, the next region's lookup cache entry
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32'];
+
+/** The region lookup cache (RUNTIME.LOOKUP): entries of [rip, table slot + 1], 8 bytes each, direct-mapped. */
+export const LOOKUP_ENTRIES = 0x8000;
+/** The byte offset of rip's entry in the lookup cache (rip below 4 GB). */
+export const lookupEntry = (rip) => (((rip ^ (rip >>> 12)) & (LOOKUP_ENTRIES - 1)) << 3);
 const M32 = 0xffffffffn;
 const ZERO = new Array(16).fill(0);
 
@@ -62,16 +73,18 @@ export function endsBlock(insn) {
   return insn.map === -1;
 }
 
-class Unsupported extends Error {}
-const unsupported = () => { throw new Unsupported(); };
+// Thrown without a stack trace: lifting stops at an unhandled instruction often.
+const UNSUPPORTED = Symbol('unsupported');
+const unsupported = () => { throw UNSUPPORTED; };
 
 /**
  * Lift the block at `rip`.
  * @param {number} rip
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
  * @returns {{bytes?: Uint8Array, count?: number, len?: number, key?: string, stop: object|null} | null} the module (importing
- *   memory `m.mem`, i64 globals `m.lo` and `m.hi` (the address range) and i32 global `m.marks` (the
- *   byte offset of lo's page in the permission table), exporting `run`), the instructions and bytes it
+ *   memory `m.mem`, table `m.tab` (the address space's regions), i64 globals `m.lo` and `m.hi` (the
+ *   address range), i32 globals `m.marks` (the byte offset of lo's page in the permission table) and
+ *   `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget)`), the instructions and bytes it
  *   covers, a cache key, and the unhandled instruction it stopped before, if any (alone when that
  *   is the first; null when nothing can be fetched)
  */
@@ -79,7 +92,7 @@ export function liftBlock(rip, fetch) {
   const c = new Code();
   const lifter = new Lifter(c);
   let at = rip, count = 0, stop = null;
-  const key = [rip.toString(16)];
+  let key = rip.toString(16) + ':'; // then the block's bytes, one character each
   // Entry: registers and flags from the record, and the span of valid addresses.
   for (let n = 0; n < 16; n++) c.localGet(REC).mem('i64_load', R.GPR + 8 * n).localSet(G(n));
   c.localGet(REC).mem('i32_load', R.FLAGS).localSet(F);
@@ -98,12 +111,12 @@ export function liftBlock(rip, fetch) {
     try {
       lifter.insn(insn);
     } catch (e) {
-      if (!(e instanceof Unsupported)) throw e;
+      if (e !== UNSUPPORTED) throw e;
       c.b.length = mark;
       stop = insn;
       break;
     }
-    key.push(Array.from(insn.bytes, (b) => b.toString(16).padStart(2, '0')).join(''));
+    key += String.fromCharCode(...insn.bytes);
     count++;
     at += insn.len;
     if (endsBlock(insn)) { ended = true; break; }
@@ -118,17 +131,37 @@ export function liftBlock(rip, fetch) {
   c.localGet(REC).localGet(F).mem('i32_store', R.FLAGS);
   c.localGet(REC).localGet(RIP).mem('i64_store', R.RIP);
   c.localGet(REC).localGet(RET).i32Const(3).op(OP.i32_and).mem('i32_store', R.STATUS);
-  c.localGet(RET);
+  // Chain: after a normal exit within the budget, tail-call the next rip's
+  // region if the lookup cache has it, else return to JavaScript.
+  c.localGet(DONE).localGet(RET).i32Const(2).op(OP.i32_shr_u).op(OP.i32_add).localSet(DONE);
+  c.localGet(RET).i32Const(3).op(OP.i32_and).op(OP.i32_eqz)
+    .localGet(DONE).localGet(BUDGET).op(OP.i32_lt_u).op(OP.i32_and)
+    .localGet(RIP).i64Const(32).op(OP.i64_shr_u).op(OP.i64_eqz).op(OP.i32_and)
+    .if();
+  // H = lookup + lookupEntry(rip)
+  c.localGet(RIP).op(OP.i32_wrap_i64).localGet(RIP).op(OP.i32_wrap_i64).i32Const(12).op(OP.i32_shr_u).op(OP.i32_xor)
+    .i32Const(LOOKUP_ENTRIES - 1).op(OP.i32_and).i32Const(3).op(OP.i32_shl).globalGet(3).op(OP.i32_add).localSet(H);
+  c.localGet(H).mem('i32_load').localGet(RIP).op(OP.i32_wrap_i64).op(OP.i32_eq)
+    .localGet(H).mem('i32_load', 4).i32Const(0).op(OP.i32_ne).op(OP.i32_and).if();
+  c.localGet(REC).localGet(DONE).localGet(BUDGET).localGet(H).mem('i32_load', 4).i32Const(1).op(OP.i32_sub).returnCallIndirect(RUN_TYPE);
+  c.end().end();
+  c.localGet(DONE).i32Const(2).op(OP.i32_shl).localGet(RET).i32Const(3).op(OP.i32_and).op(OP.i32_or);
 
-  const m = new Module();
-  m.importMemory('m', 'mem', { min: 1, max: 65535 });
-  m.importGlobal('m', 'lo', 'i64');
-  m.importGlobal('m', 'hi', 'i64');
-  m.importGlobal('m', 'marks', 'i32');
-  const f = m.func(m.type(['i32'], ['i32']), LOCALS.slice(), c);
-  m.export('run', 'func', f);
-  return { bytes: m.bytes(), count, len: at - rip, key: key.join(' '), stop };
+  REGION.funcs[0].code = c;
+  return { bytes: REGION.bytes(), count, len: at - rip, key, stop };
 }
+
+// Every region module is the same but for its function's body, so one
+// Module is built once and given each block's body in turn.
+const REGION = new Module();
+const RUN_TYPE = REGION.type(['i32', 'i32', 'i32'], ['i32']);
+REGION.importMemory('m', 'mem', { min: 1, max: 65535 });
+REGION.importTable('m', 'tab', { elem: 'funcref', min: 1 });
+REGION.importGlobal('m', 'lo', 'i64');
+REGION.importGlobal('m', 'hi', 'i64');
+REGION.importGlobal('m', 'marks', 'i32');
+REGION.importGlobal('m', 'lookup', 'i32');
+REGION.export('run', 'func', REGION.func(RUN_TYPE, LOCALS, new Code()));
 
 /** Emits one instruction at a time into a Code, inside the function's exit block. */
 class Lifter {

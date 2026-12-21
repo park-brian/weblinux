@@ -5,8 +5,9 @@ later, translating hot code to WebAssembly. Plain JavaScript modules, no
 dependencies, the same code in Node and the browser.
 
 Status: decoder, reference interpreter, a multi-process Linux kernel, the
-verification tools, and a BusyBox shell in a browser tab (interpreted). No
-translator yet. See
+verification tools, a BusyBox shell in a browser tab, and a first translator:
+hot blocks of integer and SSE code run as WebAssembly modules that call each
+other directly (4x to 17x the interpreter on the benchmarks). See
 [docs/spec/implementation-spec.md](docs/spec/implementation-spec.md) for the design,
 [docs/plan/plan.md](docs/plan/plan.md) for the steps and their status,
 [docs/plan/getting-started.md](docs/plan/getting-started.md) for the measured results, and [docs/research/webvm.md](docs/research/webvm.md) for
@@ -22,7 +23,8 @@ prior art.
 | `src/memory.js`, `src/wasm-memory.js` | Guest memory: sparse 64-bit, or WebAssembly memories shared by small processes |
 | `src/linux/` | System calls, processes, signals, terminals, ELF loader, filesystems, tar images |
 | `src/engine.js`, `src/shell.js` | The asynchronous run loop, and a shell on a terminal from an image |
-| `web/` | The browser page: terminal screen model, terminal, engine worker |
+| `src/translate.js`, `src/x86/lift.js`, `src/wasm/` | The translator: hot blocks to WebAssembly |
+| `web/` | The browser page: terminal screen model, terminal, engine worker, `embed.js` for other pages |
 | `tools/` | Node command-line tools: run a program, and the three bulk verifiers |
 | `test/` | Unit tests (`node --test`), C test programs, run cases |
 
@@ -54,3 +56,34 @@ node tools/browser-run.js test/cases.json   # the bulk cases in Chromium, agains
 
 As a library, import `src/index.js` and call `runProgram({ path, argv, fs })` (or
 `runProgramAsync`) with a `MemFS`, or `startShell({ image, output })`.
+
+## Use from a CDN
+
+The engine is plain modules with relative imports, so any CDN that serves the
+repository's files from GitHub can load it. With
+[jsDelivr](https://www.jsdelivr.com/github):
+
+```html
+<div id="term" style="height: 400px"></div>
+<script type="module">
+  import { mount } from 'https://cdn.jsdelivr.net/gh/park-brian/weblinux@main/web/embed.js';
+  mount(document.getElementById('term'));  // options: image, translate, onStatus, onStats, onCrash, onExit
+</script>
+```
+
+`mount()` starts the engine in a worker (through a small `blob:` module, since
+a page cannot start a worker straight from another origin) and loads the
+BusyBox image from the Pages site, which serves it to any origin. Pass
+`image` to use your own (`tools/build-image.js` makes one); it must be served
+with CORS. `web/embed.html?from=<base URL>` is a page that does just this,
+and `node tools/browser-shell.js --cross-origin` checks it from a second
+origin. A branch URL such as `@main` is cached by the CDN for a while, so
+pin a tag or commit (`@v0.1.0`, `@<sha>`) for a page others rely on.
+
+[cdnjs](https://cdnjs.com) does not serve GitHub repositories directly: a
+library is added by a pull request to
+[cdnjs/packages](https://github.com/cdnjs/packages) with an auto-update
+configuration that follows npm releases or git tags. It asks for an open
+source license (this repository has none yet), tagged releases or an npm
+package, and some popularity (about 800 npm downloads a month or 200 GitHub
+stars, at the maintainers' discretion).

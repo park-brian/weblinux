@@ -5,15 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>weblinux</title>
 <style>
-  :root { --bg: #1e1e1e; --fg: #d4d4d4; color-scheme: dark; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #1e1e1e; }
   body { display: flex; flex-direction: column; }
-  #term { flex: 1; overflow: hidden; padding: 4px 6px; outline: none; }
-  .term { font: 15px/1.25 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; white-space: pre; cursor: text; }
-  .term .measure { position: absolute; visibility: hidden; }
-  .term div { height: 1.25em; }
-  .term .cursor { background: var(--fg); color: var(--bg); }
-  .term:not(:focus) .cursor { background: none; outline: 1px solid var(--fg); color: inherit; }
+  #term { flex: 1; }
   #status { font: 12px system-ui, sans-serif; padding: 3px 8px; color: #999; border-top: 1px solid #333; display: flex; gap: 1em; }
   #status #speed { margin-left: auto; }
   #status a { color: #999; }
@@ -23,31 +18,31 @@
 <div id="term"></div>
 <div id="status"><span id="msg">starting</span><span id="speed"></span><a href="https://github.com/park-brian/weblinux">weblinux</a><a href="https://launchpad.net/ubuntu/+source/busybox">BusyBox source (GPL-2.0)</a></div>
 <script type="module">
-  import { Terminal } from './terminal.js';
+  // ?image=URL loads another image; ?translate=0 runs everything in the interpreter.
+  import { mount } from './embed.js';
 
-  const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  const send = (data) => worker.postMessage({ type: 'input', data });
-  const term = new Terminal(document.getElementById('term'), { send, onResize: (rows, cols) => worker.postMessage({ type: 'resize', rows, cols }) });
-  window.term = term; // for tools/browser-shell.js
+  const params = new URLSearchParams(location.search);
   const msg = document.getElementById('msg'), speed = document.getElementById('speed');
   let last = { instructions: 0, ms: 0 };
-  worker.onmessage = ({ data: m }) => {
-    if (m.type === 'output') term.write(m.data);
-    else if (m.type === 'status') msg.textContent = m.text;
-    else if (m.type === 'exit') msg.textContent = 'the shell exited: reload to start again';
-    else if (m.type === 'crash') {
+  const shell = mount(document.getElementById('term'), {
+    image: params.get('image') ?? '../build/image.tar',
+    translate: params.get('translate') !== '0',
+    onStatus: (text) => { msg.textContent = text; },
+    onExit: () => { msg.textContent = 'the shell exited: reload to start again'; },
+    onCrash: (report) => {
       // The shell reports the signal; the details go to the console.
-      msg.textContent = `${m.report.comm} (pid ${m.report.pid}) was killed by ${m.report.signal}: report in the console`;
-      console.error(m.report.text);
-    }
-    else if (m.type === 'stats') {
+      msg.textContent = `${report.comm} (pid ${report.pid}) was killed by ${report.signal}: report in the console`;
+      console.error(report.text);
+    },
+    onStats: (m) => {
       // The speed over the last busy stretch, so idle time at the prompt does not count.
-      if (m.ms - last.ms > 20) { speed.textContent = `${(m.instructions / 1e6).toFixed(1)}M instructions, ${((m.instructions - last.instructions) / (m.ms - last.ms) / 1000).toFixed(1)}M/s`; last = m; }
-    }
-  };
-  const image = new URLSearchParams(location.search).get('image') ?? '../build/image.tar';
-  worker.postMessage({ type: 'start', image: new URL(image, location.href).href, rows: term.screen.rows, cols: term.screen.cols });
-  document.getElementById('term').focus();
+      if (m.ms - last.ms < 20) return;
+      const share = m.instructions ? ` (${Math.round((m.translated / m.instructions) * 100)}% translated)` : '';
+      speed.textContent = `${(m.instructions / 1e6).toFixed(1)}M instructions${share}, ${((m.instructions - last.instructions) / (m.ms - last.ms) / 1000).toFixed(1)}M/s`;
+      last = m;
+    },
+  });
+  window.term = shell.term; // for tools/browser-shell.js
 </script>
 </body>
 </html>

@@ -173,8 +173,8 @@ export class WasmMemory extends Memory {
     this.slot = slot;
     this.resident = false;
     this.space.tenants[slot ?? 0].add(this);
-    if (resident) this.activate();
     this.layout = this.place();
+    if (resident) this.activate();
   }
 
   get wasm() { return this.space.wasm; }
@@ -208,6 +208,13 @@ export class WasmMemory extends Memory {
     for (const [no, d] of saved) this.getPage(no).set(d);
     this.lastPageNo = -1;
     for (const page of this.codePages.keys()) this.mark(page, true); // the slot's other tenant may have cleared them
+    if (this.regions) this.clearLookup(); // it may hold another tenant's regions (a new Regions clears it too)
+  }
+
+  /** Empty the region lookup cache in the runtime area (translate.js). */
+  clearLookup() {
+    const { u8, base } = this.runtimeArea();
+    u8.fill(0, base + RUNTIME.LOOKUP, base + RUNTIME.LOOKUP + RUNTIME.LOOKUP_SIZE);
   }
 
   /** Move this address space's pages out of its slot, into JavaScript. */

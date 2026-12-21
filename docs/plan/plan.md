@@ -1,6 +1,6 @@
 # Plan: from the reference interpreter to a shell in the browser
 
-Last revised 2026-12-20. This plan implements the [implementation spec](../spec/implementation-spec.md)
+Last revised 2026-12-21. This plan implements the [implementation spec](../spec/implementation-spec.md)
 in pull-request-sized steps. Each step lists what it adds and the check that
 says it is done. The check is always automated and runs in CI unless the step
 says otherwise. Steps are done in the order listed; a later step may start
@@ -91,8 +91,87 @@ numbers are taken by hand by opening the page.
 | 3.5 Region check | `Translator({ check })` and `verify-run --translate --check`: the first entries of every region (4 by default) also run in the interpreter from the same state, and the two must agree on registers, flags, `rip`, instruction count and the contents of every page the interpreter wrote; an exit before a faulting instruction must be followed by a fault in the interpreter. The interpreter's writes are undone from page snapshots taken at its first write to each page | Clean over the bulk cases, in CI. A deliberately broken lifting rule is caught | done |
 | 3.6 Invalidation | Code-page marks in the runtime area (one byte per page; the permission table's first use): set when an instruction on the page is decoded, cleared when the page's decodings are dropped. Every translated store checks the marks of the pages it touches and exits before the store if one is marked, so the interpreter makes the store, which drops the page's decodings and regions as it does today | `test/programs/smc.c` (a function that patches its own immediate in a hot loop) and `test/programs/jit.c` (writes code to an RWX mapping, runs it hot, rewrites it, runs it again) match native, interpreted and translated, and pass the region check | done |
 | 3.7 Lifting for the shell | The forms that stop the shell's blocks most, by the 3.4 profile: SSE2 integer moves and lane ops on `v128` (`movd`/`movq`, `movdqa`/`movdqu`/`movups`/`movaps` loads and stores, `pxor`/`por`/`pand`/`pandn`, `pcmpeqb/w/d`, `pminub`, `psubb`, `pmovmskb`), `bsf`/`bsr`/`tzcnt`, `bt` by register and immediate, shifts and rotates by `cl`, one-operand `mul`/`imul`, and `div`/`idiv` with an exit before a divide fault. XMM registers are copied between the CPU and the record on entry and exit (256 bytes each way); translated code reads and writes them in the record | Interpreted share of the shell loop benchmark under 3 percent, region check clean, bulk cases pass translated | done |
-| 3.8 Direct chaining | Regions call the next region without returning to JavaScript: one function table per address space, a lookup cache in the runtime area mapping `rip` to a table slot (filled by JavaScript when it instantiates a region), and a `return_call_indirect` at each exit whose target is cached, with the instruction budget passed along so a loop still returns | The shell loop benchmark at least 2x faster than in 3.4; budget and signals still honoured (bulk cases, `--async`) | next |
-| 3.9 Translation in the page | The browser shell and `run.html` translate by default (`?translate=0` turns it off); translation stays on the engine worker (it is synchronous and small: a region compiles in well under a millisecond), and moving it to its own worker waits until profiles show compile time matters. SSE floating point, x87 and string instructions follow in milestone 4's wider lifting | Browser shell check passes translated, in CI, and the page shows the share of translated instructions in its stats line | planned |
+| 3.8 Direct chaining | Regions call the next region without returning to JavaScript: one function table per address space, a lookup cache in the runtime area mapping `rip` to a table slot (filled by JavaScript when it instantiates a region), and a `return_call_indirect` at each exit whose target is cached, with the instruction budget passed along so a loop still returns | The shell loop benchmark at least 2x faster than in 3.4; budget and signals still honoured (bulk cases, `--async`) | done |
+| 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
+| 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
+
+### Notes from steps 3.8 to 3.10 (2026-12-21)
+
+- **Chaining.** Each address space has a function table, and a lookup cache
+  of 32,768 entries (`rip`, slot + 1) in its runtime area. A region that
+  exits normally within its budget and finds the next `rip` in the cache
+  tail-calls it; otherwise it returns to the JavaScript loop, which
+  translates or looks up the next region and fills the cache. The cache is
+  only a hint: a new `Regions`, a tenant moving into a slot and a dropped
+  region clear entries. The region check passes a budget of 0, so it still
+  runs one region at a time. The shell loop went from 16 to about 22
+  million instructions a second; the JavaScript loop was cheaper than
+  expected after 3.7, and the remaining cost is the code inside the blocks
+  (every block loads and stores all 16 registers), which is milestone 4.
+- **Translation was slower in the page.** With translation on, the
+  browser shell check ran a scripted session (about 1.2 million
+  instructions) in 440 to 500 ms of engine time against 370 to 410
+  interpreted. Profiles in Node and Chromium put the cost in three places:
+  - Counting block starts in two `Map`s, about 70 ms. Counts and regions
+    now live on the block's first decoded instruction, which the
+    interpreter looks up anyway: about 12 ms.
+  - Lifting, 70 µs a block warm and more cold: the encoder went through
+    `BigInt` for every LEB128 number, a stopped block threw an `Error`
+    with a stack trace, the cache key was built from hex strings, and each
+    block rebuilt the same imports and types. With a 32-bit fast path, a
+    stackless sentinel, a byte-string key and one shared module template,
+    lifting takes 27 µs a block warm (2.5x faster).
+  - Compiling and instantiating: 0.1 to 0.2 ms per region including the
+    first call, which is worth a few hundred interpreted instructions. At
+    50 runs most of the session's 740 regions never repaid it. At 100 runs
+    there are 300, the session takes as long as interpreted, and the
+    benchmarks lose nothing (sha256 12.3x, gzip 16.0x, shell loop 4.4x on
+    a cold module cache); at 200 they lose 5 to 10 percent. The threshold
+    is now 100.
+  - The page's speed figure is the rate over the last busy stretch, which
+    after a new command is mostly lifting; compare total engine time.
+- **Benchmark** (Node 22, best of 3, so mostly a warm module cache; 3.7 in
+  brackets). The interpreted figures vary by 20 percent between runs on
+  this machine; the translated ones are steadier.
+
+  | Workload | Interpreted | Translated | Speedup | Translated share |
+  |---|---:|---:|---:|---:|
+  | sha256sum of 256 KB | 6.8M/s | 104.2M/s | 15.3x (15.2x) | 100% |
+  | gzip -1 of 128 KB | 4.0M/s | 97.3M/s | 24.5x (14.8x) | 100% |
+  | shell loop, 2,000 iterations | 3.5M/s | 21.6M/s | 6.2x (4.1x) | 98% |
+  | shell start | 3.7M/s | 7.7M/s | 2.1x (2.6x) | 84% |
+
+  In Chromium the bulk cases take 7.6 s translated and 9.2 s interpreted
+  (translated was the slower before these changes).
+- **CDN.** jsDelivr serves the repository at
+  `https://cdn.jsdelivr.net/gh/park-brian/weblinux@<ref>/`, with CORS, and
+  the modules' relative imports resolve there. A worker cannot be started
+  straight from another origin, so `embed.js` starts a `blob:` module that
+  imports the worker. The image is not in the repository; it comes from the
+  Pages site. cdnjs only takes libraries through a pull request to
+  `cdnjs/packages`, and asks for an open source license, tagged releases or
+  an npm package, and some popularity; the repository has no license yet.
+  Neither CDN can be reached from the development container, so the check
+  uses a second local origin.
+
+### Review of the milestone 4 plan (2026-12-21)
+
+- **Where the time goes now.** On the benchmarks translated code runs at
+  18 to 80 million instructions a second; per block, the 16 register loads
+  and stores and the full flag computation dominate, not the calls between
+  blocks. In short sessions, per-region compile cost dominates. Milestone 4
+  attacks both: bigger regions with less code per instruction, and fewer,
+  cheaper compiles.
+- **Order.** Multi-block regions first, because flag liveness, register
+  allocation across blocks and loops all need a region bigger than a block.
+  Wider lifting (string instructions, SSE floating point, x87) comes after,
+  since each form is cheaper to add once the region shape is settled, and
+  the region check covers each.
+- **Compile cost.** Batching several regions in one module, and compiling
+  asynchronously (`WebAssembly.compile`) while the interpreter carries on,
+  both cut the cost per region; the first is simpler and helps Node too.
+  A translator worker stays deferred.
+- **Pull request 10** takes 3.8, 3.9 and 3.10; 4.1 is next.
 
 ### Notes from steps 3.5 to 3.7 (2026-12-21)
 
@@ -233,12 +312,22 @@ numbers are taken by hand by opening the page.
 
 ## Milestones 4 to 7
 
-These are planned at milestone granularity now and split into steps when
-milestone 3 is done and the experiment results are in, since both change them.
+Milestone 4 is split into steps below. Milestones 5 to 7 are planned at
+milestone granularity and split when milestone 4 is done.
+
+| Step | What | Check | Status |
+| --- | --- | --- | --- |
+| 4.1 Multi-block regions | A region is the blocks reachable from a hot entry within the same pages, up to a size limit, with internal branches as WebAssembly `br`/`loop` and a budget counter on back edges. Registers stay in locals across blocks and are loaded from the record only if read before written, and stored only if written | Region check and bulk cases clean; the shell loop and gzip at least 1.5x faster than after 3.8 | next |
+| 4.2 Flag liveness | Flags computed only where a later instruction in the region reads them or the region may exit before they are overwritten; `cmp`/`test` followed by `jcc` or `setcc` fused into one comparison | Region check clean; fewer instructions per lifted form (bench and module size recorded) | planned |
+| 4.3 Fewer, cheaper compiles | Several hot regions batched into one module, and asynchronous compilation where the engine is asynchronous. Module bytes and compile counts recorded per session | The browser shell session at least 1.3x faster translated than interpreted | planned |
+| 4.4 String instructions | `rep movs` and `rep stos` as `memory.copy` and `memory.fill` when the range is inside the address space and has no code marks, else a loop; `rep cmps`/`scas`, `lods` | Lifting test covers them; bulk cases and region check clean | planned |
+| 4.5 Indirect jumps and returns | Inline caches for `ret` and indirect `jmp`/`call` (compare with the last target, tail-call its slot), and a return-address shortcut | Shell start and the shell loop benchmarks recorded; region check clean | planned |
+| 4.6 SSE floating point | Scalar and packed `float`/`double` arithmetic, conversions and comparisons with the x86 NaN and rounding rules (`mxcsr` round-to-nearest fast path, others fall back) | Lifting test with NaN, infinity and denormal inputs; vectors clean | planned |
+| 4.7 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | planned |
+| 4.8 Benchmarks in CI | `tools/bench.js --json` stored per run, and a failing check when a workload drops by more than a set margin | Runs in CI | planned |
 
 | Milestone | Steps, in order |
 | --- | --- |
-| 4 Fast translator | Multi-block single-entry regions. Lazy flags and flag liveness with compare fusion. Constant and address folding. Tail-call linking and direct calls with the depth limit. Inline caches for indirect jumps, stub devirtualisation, jump tables. `rep movs` and `rep stos` as bulk memory. Host stack suspension. Benchmarks in CI |
 | 5 Images | Image format and manifest. Image builder from an OCI layout or archive, with packs and bundles. Static discovery and sidecars. Origin-private overlay and translation cache. Warm process slots |
 | 6 Real distributions | Threads (`clone` with thread flags, `futex`, robust lists, TLS). `epoll`, `eventfd`, `timerfd`, `signalfd`, `statx`, `msync`, `memfd_create`. Shared anonymous memory across `fork`. Checked variant and check elimination. Checked stores for writable code. x86-64-v2 instructions. Reservations. Alpine and Debian images in CI |
 | 7 Network and persistence | Loopback sockets and local sockets. DNS over HTTPS. WebSocket relay in the development server. Persistent overlay |
@@ -247,7 +336,6 @@ milestone 3 is done and the experiment results are in, since both change them.
 
 - Run the milestone 0 experiments in Firefox and Safari by hand (`experiments/page.html`).
 - Check Chromium's WebAssembly trap handler on a normal machine: in this container it crashes the page.
-- Slot tenants (2.2) swap whole address spaces, the runtime area included. Once translated code runs, a task's memory must be activated before any region call, not only after its first interpreted instruction, and region instances stay bound to the slot's memory.
 - x87 per-instruction vectors (the driver must carry x87 state).
 - The terminal has no input method support (IME composition, phone keyboards) and draws wide characters (CJK, emoji) in one cell.
 - The deployed page ships Ubuntu's BusyBox binary (GPL-2.0). The page links to its source package; an image built from source here would remove the dependency on the distribution's build.
@@ -272,3 +360,4 @@ milestone 3 is done and the experiment results are in, since both change them.
 | 2026-12-21 | 3.2, 3.3 | 8 | `src/x86/record.js`. All bulk cases pass with every slice going through the record (`verify-run --record-roundtrip`, sparse and pool), and lockstep stays clean with a round trip every 1,000 instructions (`-r`), x87 included. The WebAssembly back end is eager: file mappings copied at `mmap`, the memory covers every mapping, and fork, swaps and release work on non-zero mapped pages. A BusyBox shell (10.7 MB mapped, 528 pages held) forks and releases in 3.5 ms |
 | 2026-12-21 | 3.4 | 8 | Block translator: `src/x86/lift.js` lifts a basic block to one WebAssembly function, `src/translate.js` counts block starts, translates at 50 runs and chains regions. All bulk cases pass translated in Node and Chromium; 175 instruction forms match the interpreter from random states. SHA-256 runs 14x faster than interpreted (88M instructions/s), gzip 9x, a shell loop 2.3x |
 | 2026-12-21 | 3.5, 3.6, 3.7 | 9 | Region check (`verify-run --translate --check`) clean over all cases and in CI. Translated stores exit before writing a page with decoded instructions; self-modifying and JIT-style test programs match native. SSE2 integer forms, bit scans and tests, shifts by `cl`, `mul` and `div` lifted, and a block starts after every instruction a block stopped before: the shell loop runs 99% translated, 4.1x the interpreter, gzip 14.8x |
+| 2026-12-21 | 3.8, 3.9, 3.10 | 10 | Regions tail-call each other through a per-address-space table and lookup cache. The page translates by default: lifting 2.5x faster, block counts on decoded instructions, threshold 100, so a short shell session takes as long as interpreted and long workloads keep their speedups. `web/embed.js` mounts the shell in any page, loadable from jsDelivr; checked from a second origin in CI. Milestone 3 done |

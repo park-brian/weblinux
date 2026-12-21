@@ -7,33 +7,68 @@
 // addresses are baked in), and instantiated per address space on its
 // WebAssembly memory.
 //
-// enter() copies the CPU's registers into the task record and calls regions
-// back to back while the next rip has one, copying the record back only when
+// enter() copies the CPU's registers into the task record and runs regions
+// back to back while the next rip has one (they tail-call each other where
+// the lookup cache knows the next one), copying the record back only when
 // it stops: at a block without a region, an exit before an instruction the
 // interpreter must run, or the end of the budget. Only the WebAssembly
 // memory back end can run translated code; with the sparse one the
 // interpreter runs everything.
 
-import { liftBlock } from './x86/lift.js';
-import { EXIT, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
+import { liftBlock, lookupEntry } from './x86/lift.js';
+import { EXIT, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 import { Fault, PAGE_SIZE, PROT_WRITE } from './memory.js';
 
 /** Compiled modules by key, shared by every address space and translator. */
 const modules = new Map();
 
-/** One address space's regions and execution counts. memory.js calls drop() when code changes. */
+/**
+ * One address space's regions, and the table that regions tail-call each
+ * other through. The lookup cache in the runtime
+ * area maps a rip to its region's table slot; it is only a hint, filled
+ * whenever the JavaScript loop meets a region, and cleared whenever another
+ * address space may have filled it (a new Regions, or a slot changing
+ * tenant, wasm-memory.js). memory.js calls drop() when code changes.
+ */
 class Regions {
   constructor(mem) {
+    this.mem = mem;
     this.space = mem.space; // instances are bound to this memory
-    this.imports = { m: { mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase() } };
-    this.run = new Map();    // rip -> { fn, len, count, checked }
-    this.counts = new Map(); // rip -> executions so far; -1 once lifting failed
+    this.table = new WebAssembly.Table({ element: 'anyfunc', initial: 64 });
+    this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
+    this.imports = { m: { mem: mem.space.wasm, tab: this.table, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
+    this.run = new Map(); // rip -> { fn, len, count, checked, slot, owner }
+    this.slots = 0;
+    mem.clearLookup();
   }
 
-  /** Drop regions overlapping [start, end). */
+  /** Give region r a table slot. */
+  add(rip, r) {
+    if (this.slots === this.table.length) this.table.grow(this.table.length);
+    r.slot = this.slots++;
+    this.table.set(r.slot, r.fn);
+    this.run.set(rip, r);
+  }
+
+  /** Put rip's region in the lookup cache, so other regions chain to it. */
+  link(dv, rip, r) {
+    if (rip >= 2 ** 32) return;
+    const e = this.lookup + lookupEntry(rip);
+    dv.setUint32(e, rip, true);
+    dv.setUint32(e + 4, r.slot + 1, true);
+  }
+
+  /** Drop regions overlapping [start, end), and their lookup cache entries. */
   drop(start, end) {
+    let dv = null;
     for (const [rip, r] of this.run) {
-      if (rip < end && rip + r.len > start) { this.run.delete(rip); this.counts.delete(rip); }
+      if (rip >= end || rip + r.len <= start) continue;
+      this.run.delete(rip);
+      r.owner = null; // its first instruction may still point at it
+      if (rip >= 2 ** 32 || !this.mem.resident) continue; // a tenant's entries were cleared when it left
+      dv ??= new DataView(this.space.wasm.buffer);
+      const e = this.lookup + lookupEntry(rip);
+      if (dv.getUint32(e, true) === rip) dv.setUint32(e + 4, 0, true);
     }
   }
 }
@@ -41,10 +76,12 @@ class Regions {
 export class Translator {
   /**
    * @param {object} [opts]
-   * @param {number} [opts.threshold] executions of a block start before it is translated
+   * @param {number} [opts.threshold] executions of a block start before it is translated: lifting,
+   *   compiling and instantiating a block costs about as much as interpreting it a few hundred
+   *   times, so a short-lived block is better left to the interpreter (tools/bench.js, browser-shell.js)
    * @param {number} [opts.check] entries of each region also run in the interpreter and compared (the region check)
    */
-  constructor({ threshold = 50, check = 0 } = {}) {
+  constructor({ threshold = 100, check = 0 } = {}) {
     this.threshold = threshold;
     this.check = check;
     this.stats = { lifted: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
@@ -55,31 +92,38 @@ export class Translator {
 
   /** The region at rip, translating it if this execution makes it hot; null if it has none. */
   region(cpu, regions, rip) {
-    const r = regions.run.get(rip);
-    if (r) return r;
-    const n = (regions.counts.get(rip) ?? 0) + 1;
+    // Counts and regions live on the block's first decoded instruction
+    // (memory.js's code cache, dropped when its code changes): one lookup.
+    let insn = regions.mem.code.get(rip);
+    if (!insn) try { insn = cpu.fetch(rip); } catch { return null; } // the interpreter reports the fault
+    const r = insn.region;
+    if (r?.owner === regions) return r;
+    const n = (insn.hits ?? 0) + 1; // -1 once lifting failed
     if (n <= 0) return null;
-    regions.counts.set(rip, n);
-    return n < this.threshold ? null : this.translate(cpu, regions, rip);
+    insn.hits = n;
+    return n < this.threshold ? null : this.translate(cpu, regions, rip, insn);
   }
 
-  translate(cpu, regions, rip) {
+  translate(cpu, regions, rip, insn) {
     // Lifting stops at code that cannot be fetched.
     const block = liftBlock(rip, (at) => { try { return cpu.fetch(at); } catch { return null; } });
     // The interpreter runs the instruction a block stopped before; a block starts after it.
     if (block?.stop) block.stop.blockEnd = true;
-    if (!block?.bytes) { regions.counts.set(rip, -1); this.stats.failed++; return null; }
+    if (!block?.bytes) { insn.hits = -1; this.stats.failed++; return null; }
     let mod = modules.get(block.key);
     if (!mod) { modules.set(block.key, mod = new WebAssembly.Module(block.bytes)); this.stats.compiled++; }
-    const r = { fn: new WebAssembly.Instance(mod, regions.imports).exports.run, len: block.len, count: block.count, checked: 0 };
-    regions.run.set(rip, r);
+    const r = { fn: new WebAssembly.Instance(mod, regions.imports).exports.run, len: block.len, count: block.count, checked: 0, slot: -1, owner: regions };
+    regions.add(rip, r);
+    insn.region = r;
     this.stats.lifted++;
     return r;
   }
 
   /**
    * Run translated regions from cpu.rip, if it has one (or just became hot),
-   * for at most about `budget` instructions, and return how many ran. The
+   * for at most about `budget` instructions, and return how many ran.
+   * Regions chain to each other directly through the lookup cache; this loop
+   * takes over where the cache misses, and fills it. The
    * interpreter then runs at least one instruction before entering again,
    * so an exit before an instruction it must run makes progress.
    */
@@ -93,11 +137,13 @@ export class Translator {
     const dv = new DataView(u8.buffer);
     const off = base + recordOffset(0);
     writeRegisters(cpu, dv, off);
-    let n = 0;
+    let n = 0, rip = cpu.rip;
     for (;;) {
-      const ret = r.checked < this.check ? this.compare(cpu, mem, dv, off, r) : r.fn(off);
+      regions.link(dv, rip, r);
+      // The region check runs one region at a time (a budget of 0 stops every chain).
+      const ret = r.checked < this.check ? this.compare(cpu, mem, dv, off, r) : r.fn(off, 0, this.check ? 0 : budget - n);
       n += ret >>> 2;
-      if ((ret & 3) !== EXIT.NEXT || n >= budget || !(r = this.region(cpu, regions, recordRip(dv, off)))) break;
+      if ((ret & 3) !== EXIT.NEXT || n >= budget || !(r = this.region(cpu, regions, rip = recordRip(dv, off)))) break;
     }
     readRegisters(cpu, dv, off);
     cpu.insnCount += n;
@@ -142,7 +188,7 @@ export class Translator {
     cpu.insnCount = insnCount;
     cpu.r = start.r; cpu.rip = start.rip; cpu.flags = start.flags; cpu.xmm.set(start.xmm);
 
-    const ret = r.fn(off);
+    const ret = r.fn(off, 0, 0);
     const k = ret >>> 2, status = ret & 3;
     readRegisters(cpu, dv, off);
     const got = snapshot(cpu);

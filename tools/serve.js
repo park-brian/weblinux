@@ -24,7 +24,9 @@ export function serve({ port = 8080, host = '127.0.0.1', root = ROOT, quiet = fa
     let st;
     try { st = statSync(path); if (st.isDirectory()) { path = join(path, 'index.html'); st = statSync(path); } } catch { st = null; }
     if (!st) { res.writeHead(404); res.end('not found'); if (!quiet) console.log(404, url.pathname); return; }
-    res.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'content-length': st.size, 'cache-control': 'no-cache' });
+    // Any origin may load it, as from a CDN (tools/browser-shell.js --cross-origin).
+    res.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'content-length': st.size, 'cache-control': 'no-cache',
+      'access-control-allow-origin': '*' });
     createReadStream(path).pipe(res);
   });
   return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
