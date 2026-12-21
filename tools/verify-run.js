@@ -4,8 +4,9 @@
 //   node tools/verify-run.js [options] [CASES.json ...]
 //
 // Sources of cases (any mix):
-//   CASES.json               [{ "name", "argv": [path, ...], "stdin"?, "cwd"?, "tmpdir"? }, ...]
-//                            (tmpdir: run in a fresh empty directory, for cases that write files)
+//   CASES.json               [{ "name", "argv": [path, ...], "stdin"?, "cwd"?, "tmpdir"?, "xfail"?, "maxInstructions"? }, ...]
+//                            (tmpdir: run in a fresh empty directory, for cases that write files;
+//                            maxInstructions: this case's budget, for the few that need more)
 //                            (paths starting with ./ or ../ are relative to the file)
 //   --busybox PATH           every applet of a BusyBox binary, run with --help
 //   --dir DIR --args "A B"   every x86-64 ELF executable in DIR, run with the given arguments
@@ -180,7 +181,7 @@ function worker() {
     const pool = memory === 'pool' ? new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20, keep: 1 }) : null;
     try {
       const opts = {
-        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions, recordRoundTrip, translate: translator,
+        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions: c.maxInstructions ?? maxInstructions, recordRoundTrip, translate: translator,
         createMemory: pool ? (o) => pool.create(o) : memory === 'wasm' ? () => new WasmMemory() : undefined,
       };
       let r;
