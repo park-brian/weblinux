@@ -8,14 +8,14 @@
 //     mount(document.getElementById('term'));
 //   </script>
 //
-// The image (a tar archive of the guest's files, tools/build-image.js) is not
+// The image (a directory of the guest's files, src/linux/imagefs.js) is not
 // in the repository; by default it comes from the Pages site, which allows
 // any origin to fetch it.
 
 import { Terminal } from './terminal.js';
 
 /** The BusyBox image the Pages workflow publishes. */
-export const DEFAULT_IMAGE = 'https://park-brian.github.io/weblinux/build/image.tar';
+export const DEFAULT_IMAGE = 'https://park-brian.github.io/weblinux/build/image/';
 
 const STYLE = `
 .term { font: 15px/1.25 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; white-space: pre; cursor: text;

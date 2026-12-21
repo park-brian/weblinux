@@ -95,6 +95,36 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 5.4 (2026-12-21)
+
+- **The format.** `manifest.json` (every path's type, mode, size, link
+  target, and its blob or its pack and offset), `blobs/<sha256>` for files
+  of 64 KB or more (chunks of 8 MB past that, for hosts without range
+  requests), and `packs/<sha256>` for smaller files, a directory's at a
+  time, closed at 256 KB. Names by content, so a host can cache them
+  forever. JSON, as the page fetches it compressed anyway; a binary
+  manifest waits until an image's manifest is large enough to matter.
+- **Read lazily.** `ImageFS` answers `stat`, `readdir` and `readlink` from
+  the manifest. `readFile` of contents not yet fetched starts the fetch and
+  throws `Pending`; a system call that meets it waits like a blocked one
+  (the kernel counts such fetches, so the engine knows the host can still
+  wake it) and runs again when they arrive. Every call that reads contents
+  does so before it changes anything, which restarting needs. A pack's
+  arrival fills in all of its files. A fetch that fails is `EIO`.
+- **The shell** prefetches its program before it starts (`spawn` runs
+  outside a system call), and everything after waits where it is read:
+  `/etc/profile` and the other small files come in one pack.
+- **Size and start.** The BusyBox image is a 16 KB manifest, one 2.1 MB
+  blob and one pack of 400 bytes, against a 2.3 MB tar archive. The
+  browser check reached the prompt in 235 to 321 ms over its four runs,
+  against 341 to 362 before: no slower, though the manifest is a second
+  request before the program.
+- **Bundles** (one pack of the files a program reads at start) are moved
+  to 5.5: they need the start-up traces of a distribution's programs, and
+  BusyBox reads three small files.
+- **The tar archive** stays for the browser runner's cases (`run.html`),
+  and as `tarFS`; the image builder no longer writes one.
+
 ### Notes from step 5.3 (2026-12-21)
 
 - **Where a spawn went after 5.2**, measured after the loop had run six
@@ -788,8 +818,8 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 5.1 Warm process slots | The pool keeps a few empty shared memories instead of dropping them, and a released slot keeps its regions: the next address space there running the same program takes each one over at its entry's first run, once its bytes are checked, without instantiating. `exec` asks for a slot that last ran the same file. A spawn workload (a shell loop running `busybox true`) joins the benchmark | Spawn benchmark with a floor, in CI; tests of the pool's choice and of the takeover; region check clean with the pool | done |
 | 5.2 Counts across processes | A block's runs are also counted on its decoding, which every address space with the same bytes shares; at the threshold it is lifted, so later processes take it at their first run. Code that runs a few times in each of many processes is translated once | Spawn and shell start faster; region check clean | done (spawn about 30 percent less CPU time) |
 | 5.3 Spawn costs | The next largest shares of the spawn profile, by function: `exec` copying the whole file in, the scans for pages in use at fork and release, the interpreter's first fetch of each instruction in a process | Spawn within 5 times native (the spec's target), or what stands in the way measured | done (4.4 times, warm) |
-| 5.4 Image format | `manifest`, `blobs` and `packs` as in the spec, read lazily over HTTP by a filesystem in the kernel; the browser shell starts from it instead of the tar archive. Bundles of the files a program reads at start | Browser shell and bulk cases from an image in CI; first prompt no slower; download size recorded | next |
-| 5.5 Image builder | `tools/build-image.js` from an OCI layout or archive without Docker, flattening the layers | An Alpine image built in CI runs its BusyBox | planned |
+| 5.4 Image format | `manifest`, `blobs` and `packs` as in the spec, read lazily over HTTP by a filesystem in the kernel (a system call waits for contents still on their way); the browser shell starts from it instead of the tar archive | Browser shell from an image in CI, also from the assembled site and another origin; first prompt no slower; download size recorded | done |
+| 5.5 Image builder | `tools/build-image.js` from an OCI layout or archive without Docker, flattening the layers (whiteouts, hard links, the container configuration's command, environment and working directory). Bundles: one pack of the files a program reads at start, from a recorded run | An Alpine image built in CI runs its BusyBox | next |
 | 5.6 Translation cache | Lifted regions kept in origin-private storage, keyed by translator version and their bytes, written when idle, so a reload starts warm | A reload's shell start lifts nothing anew, in the browser check | planned |
 | 5.7 Static discovery and sidecars | The builder finds code from the entry point, symbols, unwind tables and init arrays, and writes region modules per file; the runtime loads them at a lookup miss | Bulk cases clean with sidecars; first-run interpreted share recorded | planned |
 
@@ -839,3 +869,4 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 2026-12-21 | 5.1 | 20 | Warm process slots: the pool keeps empty memories, and a slot's regions are taken over by its next process running the same program. A spawn takes 9 ms instead of 47 |
 | 2026-12-21 | 5.2 | 21 | Block runs are also counted over every address space with the same bytes, and lift a block hot only over many processes; a spawn takes about 30 percent less CPU time |
 | 2026-12-21 | 5.3 | 22 | Blocks that run once a process are lifted on the shared count, and a slot's regions are taken over and chained when a process starts: a warm spawn takes 4.4 ms, 4.4 times native |
+| 2026-12-21 | 5.4 | 23 | The image format: a manifest, blobs and packs, read as files are read; the browser shell starts from it instead of a tar archive |

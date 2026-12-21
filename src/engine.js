@@ -54,10 +54,10 @@ export class Engine {
   /** End run() at its next yield. */
   stop() { this.stopped = true; this.wake(); }
 
-  /** Whether the host can still unblock a task that waits forever: a terminal or an open standard input. */
+  /** Whether the host can still unblock a task that waits forever: a terminal, an open standard input, or a fetch. */
   hostCanWake() {
     const k = this.kernel;
-    return !!k.ttys?.length || k.console[0].open;
+    return !!k.ttys?.length || k.console[0].open || k.pending > 0;
   }
 
   /**

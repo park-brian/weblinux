@@ -8,6 +8,7 @@
 //               {type: 'crash', report} (see src/linux/diagnostics.js), {type: 'exit', result}
 
 import { startShell } from '../src/shell.js';
+import { ImageFS } from '../src/linux/imagefs.js';
 
 let shell = null;
 const enc = new TextEncoder();
@@ -15,11 +16,13 @@ const enc = new TextEncoder();
 self.onmessage = async ({ data: m }) => {
   if (m.type === 'start') {
     self.postMessage({ type: 'status', text: `loading ${m.image}` });
-    const res = await fetch(m.image);
-    if (!res.ok) { self.postMessage({ type: 'status', text: `cannot load ${m.image}: ${res.status}` }); return; }
-    const image = new Uint8Array(await res.arrayBuffer());
-    self.postMessage({ type: 'status', text: `image ${(image.length / 1e6).toFixed(1)} MB` });
-    shell = startShell({ image, rows: m.rows, cols: m.cols, translate: m.translate, output: (b) => self.postMessage({ type: 'output', data: b }) });
+    try {
+      const fs = await ImageFS.fromURL(m.image);
+      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate: m.translate, output: (b) => self.postMessage({ type: 'output', data: b }) });
+    } catch (e) {
+      self.postMessage({ type: 'status', text: `cannot load ${m.image}: ${e.message}` });
+      return;
+    }
     shell.kernel.onCrash = (report) => self.postMessage({ type: 'crash', report });
     const stats = setInterval(() => self.postMessage({ type: 'stats', instructions: shell.kernel.insns,
       translated: shell.kernel.translator?.stats.insns ?? 0, ms: shell.engine.busyMs }), 500);

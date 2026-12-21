@@ -12,6 +12,8 @@
 // every blocking call is written to be restartable, which is also what
 // signal restart needs. State a call must keep across retries, such as a
 // sleep's deadline, lives in `task.call` and is cleared when the call returns.
+// A filesystem whose contents are still being fetched throws Pending instead:
+// the call waits the same way, until they arrive.
 //
 // Unknown system calls return ENOSYS and are counted by name, which tells the
 // bulk run tool what to implement next.
@@ -20,7 +22,7 @@ import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../m
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
 import {
-  BLOCK, Errno, errno, OpenFile, RegularFile, Directory, Device, DEVICES, Source, Sink, Pipe, PipeEnd,
+  BLOCK, Pending, Errno, errno, OpenFile, RegularFile, Directory, Device, DEVICES, Source, Sink, Pipe, PipeEnd,
   S_IFMT, S_IFDIR, S_IFREG, S_IFCHR, S_IFLNK, O_ACCMODE, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL,
 } from './files.js';
 import * as S from './signals.js';
@@ -157,6 +159,7 @@ export class Kernel {
     this.task = null;
     this.resched = false;
     this.insns = 0;
+    this.pending = 0; // fetches that system calls wait for (Pending)
     this.trace = trace ? [] : null;
     this.recent = [];
     this.recentNext = 0;
@@ -796,7 +799,12 @@ export class Kernel {
     try {
       ret = this.dispatch(nr);
     } catch (e) {
-      if (e === BLOCK) {
+      if (e instanceof Pending) {
+        this.pending++;
+        const done = () => { this.pending--; this.changed(); };
+        e.promise.then(done, done);
+      }
+      if (e === BLOCK || e instanceof Pending) {
         cpu.rip -= SYSCALL_INSN;
         task.blocked = { events: this.events, deadline: this.blockDeadline };
         this.resched = true;

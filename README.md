@@ -21,7 +21,7 @@ prior art.
 | `src/x86/decode.js` | x86-64 decoder: every user-mode encoding, including VEX, EVEX and XOP |
 | `src/x86/cpu.js`, `src/x86/sse.js`, `src/x86/x87.js` | Reference interpreter: integer, SSE, SSE2 and x87 (exact 80-bit) |
 | `src/memory.js`, `src/wasm-memory.js` | Guest memory: sparse 64-bit, or WebAssembly memories shared by small processes |
-| `src/linux/` | System calls, processes, signals, terminals, ELF loader, filesystems, tar images |
+| `src/linux/` | System calls, processes, signals, terminals, ELF loader, filesystems, images (`imagefs.js`) |
 | `src/engine.js`, `src/shell.js` | The asynchronous run loop, and a shell on a terminal from an image |
 | `src/translate.js`, `src/x86/lift.js`, `src/wasm/` | The translator: hot blocks to WebAssembly |
 | `web/` | The browser page: terminal screen model, terminal, engine worker, `embed.js` for other pages |
@@ -48,7 +48,7 @@ node tools/bench.js                               # instructions per second, int
 The shell in a browser tab:
 
 ```sh
-node tools/build-image.js        # build/image.tar from /usr/bin/busybox (busybox-static)
+node tools/build-image.js        # build/image/ from /usr/bin/busybox (busybox-static)
 node tools/serve.js              # then open http://127.0.0.1:8080/
 node tools/browser-shell.js      # the automated check: types into the page in Chromium (needs Playwright)
 node tools/browser-shell.js --url https://park-brian.github.io/weblinux/web/   # the same against the deployed page
@@ -56,7 +56,8 @@ node tools/browser-run.js test/cases.json   # the bulk cases in Chromium, agains
 ```
 
 As a library, import `src/index.js` and call `runProgram({ path, argv, fs })` (or
-`runProgramAsync`) with a `MemFS`, or `startShell({ image, output })`.
+`runProgramAsync`) with a `MemFS`, or `await startShell({ fs, output })` with
+`fs = await ImageFS.fromURL(url)`.
 
 ## Use from a CDN
 
@@ -75,8 +76,9 @@ repository's files from GitHub can load it. With
 `mount()` starts the engine in a worker (through a small `blob:` module, since
 a page cannot start a worker straight from another origin) and loads the
 BusyBox image from the Pages site, which serves it to any origin. Pass
-`image` to use your own (`tools/build-image.js` makes one); it must be served
-with CORS. `web/embed.html?from=<base URL>` is a page that does just this,
+`image` to use your own, the URL of an image directory (`tools/build-image.js`
+makes one: a manifest, blobs and packs, fetched as files are read); it must be
+served with CORS. `web/embed.html?from=<base URL>` is a page that does just this,
 and `node tools/browser-shell.js --cross-origin` checks it from a second
 origin. A branch URL such as `@main` is cached by the CDN for a while, so
 pin a tag or commit (`@v0.1.0`, `@<sha>`) for a page others rely on.
