@@ -9,3 +9,5 @@ export { loadProgram } from './linux/loader.js';
 export { runProgram, runProgramAsync } from './run.js';
 export { Engine } from './engine.js';
 export { Source } from './linux/files.js';
+export { readTar, writeTar, tarFS } from './linux/tar.js';
+export { startShell } from './shell.js';

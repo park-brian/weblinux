@@ -39,6 +39,8 @@ export class Engine {
     this.slice = slice;
     this.waker = null;
     this.stopped = false;
+    /** Milliseconds spent running guest code, for instructions per second. */
+    this.busyMs = 0;
     kernel.onChange = () => this.wake(); // input to a terminal or standard input
   }
 
@@ -70,7 +72,9 @@ export class Engine {
     this.stopped = false;
     for (;;) {
       if (this.stopped) return { stopped: true };
-      const r = k.run({ maxInstructions, slice: this.slice, realTime: this.realTime, yieldAt: performance.now() + this.sliceMs });
+      const t0 = performance.now();
+      const r = k.run({ maxInstructions, slice: this.slice, realTime: this.realTime, yieldAt: t0 + this.sliceMs });
+      this.busyMs += performance.now() - t0;
       if (r.done) return { done: true };
       if (r.timedOut) return { timedOut: true };
       if (r.yielded) { await tick(); continue; }

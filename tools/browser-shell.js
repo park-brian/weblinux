@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+// Check the browser shell end to end: serve the repository, open the page in
+// Chromium, type commands and read the terminal's screen.
+//
+//   node tools/browser-shell.js [--screenshot FILE]
+//
+// Needs build/image.tar (tools/build-image.js) and Playwright with Chromium.
+// Playwright is not a dependency of the project: the copy installed on the
+// machine (or by CI) is used.
+
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
+import { serve } from './serve.js';
+
+const args = process.argv.slice(2);
+const shot = args.includes('--screenshot') ? args[args.indexOf('--screenshot') + 1] : null;
+if (!existsSync(new URL('../build/image.tar', import.meta.url))) { console.error('build/image.tar is missing: run node tools/build-image.js'); process.exit(2); }
+
+const require = createRequire(import.meta.url);
+let playwright;
+try { playwright = require('playwright'); } catch { playwright = require(require.resolve('playwright', { paths: [process.cwd()] })); }
+const server = await serve({ port: 0, quiet: true });
+// Chromium's WebAssembly trap handler crashes some sandboxed containers (see docs/plan/experiments.md).
+const browser = await playwright.chromium.launch({ args: ['--disable-features=WebAssemblyTrapHandler'] });
+const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+const errors = [];
+page.on('pageerror', (e) => errors.push(String(e)));
+page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+
+const screen = () => page.evaluate(() => window.term.screen.text().join('\n'));
+const fail = async (why) => {
+  console.error(`FAIL: ${why}\n--- screen ---\n${await screen().catch(() => '(none)')}\n--- page errors ---\n${errors.join('\n')}`);
+  if (shot) await page.screenshot({ path: shot });
+  await browser.close();
+  server.close();
+  process.exit(1);
+};
+/** Wait until the screen matches, then return it. */
+const until = async (re, what, ms = 30000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const s = await screen().catch(() => '');
+    if (re.test(s)) return s;
+    if (Date.now() > end) await fail(`timed out waiting for ${what}`);
+    await page.waitForTimeout(50);
+  }
+};
+const prompts = async () => (await screen()).split('\n').filter((l) => /^~ [$#]( |$)/.test(l)).length;
+/** Type a command and wait for the next prompt. */
+const run = async (cmd, ms) => {
+  const before = await prompts();
+  await page.keyboard.type(cmd);
+  await page.keyboard.press('Enter');
+  const end = Date.now() + (ms ?? 30000);
+  while ((await prompts()) <= before) { if (Date.now() > end) await fail(`no prompt after ${JSON.stringify(cmd)}`); await page.waitForTimeout(50); }
+  return screen();
+};
+
+const t0 = Date.now();
+const { port } = server.address();
+await page.goto(`http://127.0.0.1:${port}/web/`);
+await until(/^~ [$#]$/m, 'the first prompt');
+const ready = Date.now() - t0;
+await page.click('#term');
+
+let s = await run('echo hi | tr a-z A-Z');
+if (!/^HI$/m.test(s)) await fail('pipeline output');
+s = await run('ls /bin | wc -l');
+if (!/^\s*\d{2,}$/m.test(s)) await fail('ls | wc');
+// ^C interrupts a foreground job and the shell reports status 130.
+await page.keyboard.type('sleep 100');
+await page.keyboard.press('Enter');
+await page.waitForTimeout(300);
+const before = await prompts();
+await page.keyboard.press('Control+c');
+const end = Date.now() + 10000;
+while ((await prompts()) <= before) { if (Date.now() > end) await fail('^C did not interrupt sleep'); await page.waitForTimeout(50); }
+s = await run('echo status $?');
+if (!/^status 130$/m.test(s)) await fail('status after ^C');
+// Line editing: the cursor moves left and a character goes in mid-line.
+{
+  const before = await prompts();
+  await page.keyboard.type('echo wrld');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowLeft');
+  await page.keyboard.type('o');
+  await page.keyboard.press('Enter');
+  await until(/^world$/m, 'the edited line');
+  while ((await prompts()) <= before) await page.waitForTimeout(50);
+}
+if (errors.length) await fail('page errors');
+
+const speed = await page.textContent('#speed');
+if (shot) await page.screenshot({ path: shot });
+await browser.close();
+server.close();
+console.log(`ok: prompt after ${ready} ms; pipeline, ls | wc, ^C, status and line editing checked (${speed})`);
