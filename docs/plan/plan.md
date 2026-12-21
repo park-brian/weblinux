@@ -95,6 +95,43 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 6.9 (2026-12-21)
+
+- **Checked everywhere, one variant.** The spec planned an unchecked
+  variant of every region and a switch to a checked one when a process
+  installs a fault handler or maps writable code. Go and Java do both at
+  start, so most programs that matter would switch, and the checks cost
+  3 to 8 percent (below); every address space now runs checked code and
+  there is no switch, no second variant and no unchecked limitations to
+  keep (spec, "Switching an address space to checked code").
+- **The table.** The runtime area's permission table, which held only
+  code marks, now has a byte per page from the mappings: `READABLE` for
+  a readable page, `WRITABLE` for a readable and writable one with no
+  decoded instructions; an unmapped page's byte is 0. `WasmMemory`
+  writes it at each mapping change and when an address space becomes
+  resident in its slot, and clears `WRITABLE` where code is decoded.
+- **The checks.** After the range check, a load tests `READABLE` in the
+  bytes of its first and last page, a store `WRITABLE` (which also
+  covers read-modify-write forms); `movs` and `stos` test every page of
+  both ranges. A failed test exits to the interpreter before the
+  instruction, which makes the access and raises the fault, as it did
+  for code marks.
+- **Elimination.** A block remembers the displacements it has checked
+  for each address form (base, index and scale, or a constant address),
+  as an interval no wider than a page, until one of its registers is
+  set. An access inside such an interval is on one of the two pages its
+  ends were checked on, so it needs no test. Only checks made on every
+  path through the block count.
+- **Cost.** Best of 8 runs against main: gzip 7 percent slower, the
+  shell loop 5, sha256 and spawn within noise. Without elimination
+  gzip was 20 percent slower.
+- **Checks.** `test/programs/guard.c` faults on a guard page, a
+  read-only page, an unmapped page and an access straddling into a guard,
+  from hot loops, and resumes; it matches native interpreted, translated,
+  with the region check, and with every block lifted at its second run,
+  and fails translated on main. A unit test follows the table through
+  mappings, code and slot swaps.
+
 ### Notes from step 6.8 (2026-12-21)
 
 - **The survey found nothing missing.** A static Go program and the
@@ -1191,7 +1228,7 @@ Milestone 6, split after a survey of real programs (notes below):
 | 6.6 Distribution images in CI | Alpine and Debian images with Python and git (`docker build` in CI, `docker save`, `build-image.js --from`), running the distribution cases from the image through the asynchronous loop | Those cases pass from both images in CI | done |
 | 6.7 x86-64-v2 | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT in the interpreter (then the lifter for the hot ones), advertised by CPUID; AVX stays unadvertised, and CPUID and XGETBV agree on it. Programs built for newer distribution baselines run | Lockstep vectors for every new form; BusyBox 1.37 (the page crash) runs | done |
 | 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | done |
-| 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | next |
+| 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | done |
 
 | Milestone | Steps, in order |
 | --- | --- |
@@ -1255,3 +1292,4 @@ Milestone 6, split after a survey of real programs (notes below):
 | 2026-12-21 | 6.6 | 34 | The distribution cases run from Alpine and Debian images in CI, against the same images in Docker: 30 of 30 on each, after fixing x87 in regions passed between address spaces and adding /dev/shm |
 | 2026-12-21 | 6.7 | 35 | SSE3, SSSE3, SSE4.1 and SSE4.2 in the interpreter, checked against 924 vectors from the processor, with the forms Python uses most lifted; CPUID advertises x86-64-v2, and BusyBox from Ubuntu 26.04 runs |
 | 2026-12-21 | 6.8 | 36 | Go and Java run as they were; their cases join CI, translated with the region check. Regions are dropped by page, which halves a Java hello world's time |
+| 2026-12-21 | 6.9 | 37 | Translated loads and stores check page permissions in every address space, with checks a block has proved skipped: gzip 7 percent slower, and guard pages, read-only pages and unmapped holes fault translated as natively. Milestone 6 is done |

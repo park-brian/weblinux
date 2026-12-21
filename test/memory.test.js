@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC } from '../src/memory.js';
-import { WasmMemory, MemoryPool, BIAS } from '../src/wasm-memory.js';
+import { WasmMemory, MemoryPool, BIAS, READABLE, WRITABLE } from '../src/wasm-memory.js';
 import { SharedPages } from '../src/shared.js';
 
 // Every test runs on both back ends, at addresses both can map.
@@ -249,6 +249,28 @@ test('wasm: stores made straight into the WebAssembly memory, as translated code
   p.activate();
   p.release();
   assert.ok(new Uint8Array(p.wasm.buffer).subarray(at - BIAS, at - BIAS + 3 * 4096).every((b) => b === 0)); // the slot is clean for the next process
+});
+
+test('pool: the permission table follows mappings, code and slot swaps', () => {
+  const pool = new MemoryPool({ maxMemories: 1, sliceSize: 64 << 20, keep: 0 });
+  const p = pool.create();
+  const at = p.layout.floor, RW = READABLE | WRITABLE;
+  const table = (m) => [0, 1, 2, 3].map((i) => m.space.u8[m.marksBase() + i]);
+  p.map(at, 3 * 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+  assert.deepEqual(table(p), [RW, RW, RW, 0]);
+  p.protect(at + 4096, 4096, PROT_READ);
+  p.protect(at + 8192, 4096, 0);
+  assert.deepEqual(table(p), [RW, READABLE, 0, 0]);
+  p.addCodeRange(at + 2, 1); // decoded code: stores exit, loads do not
+  assert.deepEqual(table(p), [READABLE, READABLE, 0, 0]);
+  p.write8(at + 2, 1);       // the interpreter's store drops it
+  assert.deepEqual(table(p), [RW, READABLE, 0, 0]);
+  const k = p.clone();       // no memory left: a second tenant, with its own mappings
+  k.activate();
+  k.unmap(at, 4096);
+  assert.deepEqual(table(k), [0, READABLE, 0, 0]);
+  p.activate();
+  assert.deepEqual(table(p), [RW, READABLE, 0, 0]);
 });
 
 test('wasm: a page is in use when any of its bytes is not zero', () => {
