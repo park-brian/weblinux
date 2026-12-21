@@ -21,7 +21,7 @@ prior art.
 | `src/x86/decode.js` | x86-64 decoder: every user-mode encoding, including VEX, EVEX and XOP |
 | `src/x86/cpu.js`, `src/x86/sse.js`, `src/x86/x87.js` | Reference interpreter: integer, SSE, SSE2 and x87 (exact 80-bit) |
 | `src/memory.js`, `src/wasm-memory.js` | Guest memory: sparse 64-bit, or WebAssembly memories shared by small processes |
-| `src/linux/` | System calls, processes, signals, terminals, ELF loader, filesystems, images (`imagefs.js`) |
+| `src/linux/` | System calls, processes, signals, terminals, ELF loader, filesystems, images (`imagefs.js`), `/proc` (`procfs.js`) |
 | `src/engine.js`, `src/shell.js` | The asynchronous run loop, and a shell on a terminal from an image |
 | `src/translate.js`, `src/x86/lift.js`, `src/wasm/` | The translator: hot blocks to WebAssembly |
 | `web/` | The browser page: terminal screen model, terminal, engine worker, translations kept between visits, `embed.js` for other pages |
