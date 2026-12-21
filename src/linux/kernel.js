@@ -42,12 +42,8 @@ const CLONE_VM = 0x100, CLONE_FS = 0x200, CLONE_FILES = 0x400, CLONE_SIGHAND = 0
 const WNOHANG = 1, WUNTRACED = 2, WEXITED = 4, WCONTINUED = 8, WNOWAIT = 0x1000000;
 const SYSCALL_INSN = 2;
 const NORETURN = Symbol('noreturn');
+const NO_ROOM = Symbol('no room'); // ENOMEM for want of address space: see roomy()
 const INIT_PID = 1;
-
-/** Thrown out of the run loop when the whole system must stop. */
-export class Exit {
-  constructor(status) { this.status = status; }
-}
 
 export const SYSCALL_NAMES = {
   0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat', 6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap',
@@ -247,12 +243,7 @@ export class Kernel {
     }
     if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw errno(E.ENOEXEC);
 
-    let mem;
-    try {
-      mem = this.createMemory({ low: bytes[16] === 2 }); // ET_EXEC: linked at fixed, low addresses
-    } catch (e) {
-      throw e.errno !== undefined ? errno(e.errno) : e;
-    }
+    const mem = this.createMemory({ low: bytes[16] === 2 }); // ET_EXEC: linked at fixed, low addresses
     const cpu = this.newCpu(mem);
     const image = {};
     try {
@@ -301,9 +292,7 @@ export class Kernel {
     const tid = this.allocPid();
     let proc;
     let mem;
-    if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else {
-      try { mem = pp.mem.clone(); } catch (e) { throw e.errno !== undefined ? errno(e.errno) : e; }
-    }
+    if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else mem = pp.mem.clone();
     if (flags & CLONE_THREAD) {
       proc = pp;
     } else {
@@ -1763,14 +1752,14 @@ export class Kernel {
   // ---- memory ----
 
   /**
-   * Run a memory syscall; if the address space is out of room and can move to
-   * a larger one (a WebAssembly memory of its own, see wasm-memory.js), move
-   * it and try once more.
+   * Run a memory syscall; if it found no room in the address space and the
+   * address space can move to a larger one (a WebAssembly memory of its own,
+   * see wasm-memory.js), move it and try once more.
    */
   roomy(fn) {
     try { return fn(); } catch (e) {
-      if (e instanceof Errno && e.code === E.ENOMEM && this.mem.expand?.()) return fn();
-      throw e;
+      if (e === NO_ROOM && this.mem.expand?.()) return fn();
+      throw e === NO_ROOM ? errno(E.ENOMEM) : e;
     }
   }
 
@@ -1804,14 +1793,15 @@ export class Kernel {
     let at;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
       if (addr % PAGE_SIZE) throw errno(E.EINVAL);
-      if (addr < this.mem.layout.floor || addr + size > this.mem.layout.limit) throw errno(E.ENOMEM);
+      if (addr < this.mem.layout.floor || addr + size > this.mem.layout.limit) throw NO_ROOM;
       if (flags & MAP_FIXED_NOREPLACE && this.mem.overlaps(addr, size)) throw errno(E.EEXIST);
       at = addr;
     } else {
       // A free hint is honoured; otherwise the lowest free range above the mmap base.
-      const free = addr >= this.mem.layout.floor && addr > 0 && addr % PAGE_SIZE === 0 && addr + size <= this.mem.layout.limit && !this.mem.overlaps(addr, size);
-      at = free ? addr : this.mem.findFree(size, this.mem.layout.mmapBase);
-      if (at < 0) throw errno(E.ENOMEM);
+      const L = this.mem.layout;
+      const free = addr > 0 && addr >= L.floor && addr % PAGE_SIZE === 0 && addr + size <= L.limit && !this.mem.overlaps(addr, size);
+      at = free ? addr : this.mem.findFree(size, L.mmapBase);
+      if (at < 0) throw NO_ROOM;
     }
     // File pages are copied on first touch, so mapping a large library costs
     // only the pages the program uses.
@@ -1841,7 +1831,7 @@ export class Kernel {
       if (!(flags & MREMAP_MAYMOVE)) throw errno(E.ENOMEM);
     }
     const at = flags & MREMAP_FIXED ? newAddr : mem.findFree(newSize, mem.layout.mmapBase);
-    if (at < 0 || at + newSize > mem.layout.limit) throw errno(E.ENOMEM);
+    if (at < 0 || at < mem.layout.floor || at + newSize > mem.layout.limit) throw NO_ROOM;
     const keep = Math.min(oldSize, newSize);
     const pages = [];
     for (let a = 0; a < keep; a += PAGE_SIZE) pages.push(mem.pageData(addr + a, 0).slice());

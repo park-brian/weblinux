@@ -88,7 +88,7 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
     const at = fits ? low : mem.findFree(STACK_SIZE, next);
     if (at < 0) throw Object.assign(new Error('no room for the stack'), { errno: 12 });
     stackTop = at + STACK_SIZE;
-    mem.mmapBase = Math.max(next, fits ? 0 : stackTop);
+    L.mmapBase = Math.max(next, fits ? 0 : stackTop);
   }
   mem.map(stackTop - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE);
   const enc = new TextEncoder();

@@ -28,6 +28,7 @@ export const LINUX_LAYOUT = {
   mmapBase: 0x7f0000000000,
   bottomUp: false,
 };
+
 export class Fault extends Error {
   /**
    * @param {string} signal e.g. 'SIGSEGV'
@@ -64,9 +65,10 @@ export class Memory {
     this.maxPages = (512 << 20) / PAGE_SIZE;
     /** Number of processes and vfork children using this address space. */
     this.users = 1;
+    /** Where the loader and kernel place things. */
+    this.layout = LINUX_LAYOUT;
   }
 
-  get layout() { return LINUX_LAYOUT; }
 
   /** A private copy for fork. File-backed pages not yet touched stay lazy. */
   clone() {
@@ -423,5 +425,4 @@ export class Memory {
   copyPages(from) { for (const [no, d] of from.data) this.data.set(no, d.slice()); }
   /** Drop everything, when the last user of the address space is gone. */
   release() { this.vmas = []; this.data.clear(); this.flushCode(); this.lastPageNo = -1; }
-
 }

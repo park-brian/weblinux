@@ -64,6 +64,7 @@ export class MemoryPool {
    * @param {number} [opts.keep] empty memories of one slot kept for reuse rather than dropped
    */
   constructor({ maxMemories = 100, sliceSize = 256 << 20, keep = 8 } = {}) {
+    if (!(maxMemories >= 1)) throw new RangeError('a pool needs at least one memory');
     this.maxMemories = maxMemories;
     this.sliceSize = sliceSize;
     this.keep = keep;
@@ -151,13 +152,13 @@ export class WasmMemory extends Memory {
     this.touched = new Set(); // pages in the slot, while resident
     this.space.tenants[slot ?? 0].add(this);
     if (resident) this.activate();
-    this.mmapBase = this.layout.execBase;
+    this.layout = this.place();
   }
 
   get wasm() { return this.space.wasm; }
-  get u8() { return this.space.u8; }
 
-  get layout() {
+  /** The layout of its slot, or of a whole memory. */
+  place() {
     const size = this.slot === null ? FULL : this.pool.sliceSize;
     const base = (this.slot ?? 0) * size + BIAS; // the address space's first guest address
     return {
@@ -167,7 +168,7 @@ export class WasmMemory extends Memory {
       execBase: base - BIAS + 0x1000000,      // PIE executables 16 MB in
       stackBase: base + RUNTIME_AREA,         // the stack right above the runtime area, when it fits
       brkHole: Math.min(64 << 20, size / 8),  // room for the program break above the executable
-      mmapBase: this.mmapBase,                // set by the loader above everything it placed
+      mmapBase: base - BIAS + 0x1000000,      // moved by the loader above everything it placed
       bottomUp: true,
     };
   }
@@ -212,7 +213,7 @@ export class WasmMemory extends Memory {
     const m = new WasmMemory({ pool: this.pool, space, slot, resident });
     m.vmas = this.vmas.map((v) => ({ ...v }));
     m.maxPages = this.maxPages;
-    m.mmapBase = this.mmapBase;
+    m.layout.mmapBase = this.layout.mmapBase;
     m.copyPages(this);
     return m;
   }
@@ -230,6 +231,7 @@ export class WasmMemory extends Memory {
     this.space = s;
     this.slot = null;
     s.tenants[0].add(this);
+    this.layout = { ...this.place(), mmapBase: this.layout.mmapBase };
     this.activate();
     return true;
   }
