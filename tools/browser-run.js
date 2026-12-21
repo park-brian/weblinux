@@ -120,7 +120,7 @@ const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require(require.resolve('playwright', { paths: [process.cwd()] })); }
 const server = await serve({ port: 0, quiet: true });
-const browser = await playwright.chromium.launch({ args: ['--disable-features=WebAssemblyTrapHandler'] });
+const browser = await playwright.chromium.launch();
 const page = await browser.newPage();
 const { port } = server.address();
 await page.goto(`http://127.0.0.1:${port}/web/run.html`);

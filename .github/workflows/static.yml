@@ -27,7 +27,8 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
+    # The release CI tests (ci.yml): the image's BusyBox comes from it.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,6 +45,12 @@ jobs:
           node tools/build-image.js
       - name: Assemble the site
         run: tools/build-site.sh _site
+      # Deploy only a site that works: the shell in Chromium, from these exact files.
+      - name: The shell from the assembled site, in Chromium
+        run: |
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+          node tools/browser-shell.js --root _site
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -51,3 +58,5 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+      - name: The shell from the deployed page
+        run: node tools/browser-shell.js --url "${{ steps.deployment.outputs.page_url }}web/"
