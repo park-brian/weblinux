@@ -21,6 +21,8 @@
   {"name": "procs", "argv": ["../build/programs/procs"]},
   {"name": "signals", "argv": ["../build/programs/signals"]},
   {"name": "threads", "argv": ["../build/programs/threads"]},
+  {"name": "smc", "argv": ["../build/programs/smc"]},
+  {"name": "jit", "argv": ["../build/programs/jit"]},
   {"name": "forks: 200 live children keep their own memory", "argv": ["../build/programs/forks", "200", "64"]},
   {"name": "sh pipeline", "argv": ["/usr/bin/busybox", "sh", "-c", "echo hello world | tr a-z A-Z | rev"]},
   {"name": "sh long pipeline", "argv": ["/usr/bin/busybox", "sh", "-c", "seq 1 200 | grep 7 | sort -rn | head -5 | wc -l"]},

@@ -42,6 +42,8 @@ const MAX_WASM_PAGES = 65535; // 4 GB minus the 64 KB bias
 const FULL = MAX_WASM_PAGES * WASM_PAGE;
 
 const PROT_NONE = 0;
+/** Bit of a page's byte in the runtime area's permission table: the page holds decoded instructions. */
+export const CODE_MARK = 0x80;
 
 /** One WebAssembly.Memory and the address spaces in its slots. */
 class Space {
@@ -205,6 +207,7 @@ export class WasmMemory extends Memory {
     this.cover();
     for (const [no, d] of saved) this.getPage(no).set(d);
     this.lastPageNo = -1;
+    for (const page of this.codePages.keys()) this.mark(page, true); // the slot's other tenant may have cleared them
   }
 
   /** Move this address space's pages out of its slot, into JavaScript. */
@@ -295,6 +298,41 @@ export class WasmMemory extends Memory {
     this.layout = { ...this.place(), mmapBase: this.layout.mmapBase };
     this.activate(); // covers the mappings in the new memory
     return true;
+  }
+
+  // ---- code marks ----
+  //
+  // Translated stores check a page's byte in the permission table and exit
+  // before writing a page that holds decoded instructions, so that the
+  // interpreter makes the store and drops the stale decodings and regions
+  // (memory.js, onCodeWrite). Only a resident address space keeps marks; it
+  // sets them all again when it becomes resident.
+
+  /** Index in the permission table of guest page `page`. */
+  markIndex(page) { return page - this.layout.runtimeArea / PAGE_SIZE; }
+
+  /** The byte offset in the memory of the mark of the first page the guest can use (layout.floor). */
+  marksBase() { return this.runtimeArea().base + RUNTIME.PERMISSIONS + this.markIndex(this.layout.floor / PAGE_SIZE); }
+
+  mark(page, on) {
+    if (!this.resident) return;
+    const { u8, base } = this.runtimeArea();
+    u8[base + RUNTIME.PERMISSIONS + this.markIndex(page)] = on ? CODE_MARK : 0;
+  }
+
+  addCode(addr, insn) {
+    super.addCode(addr, insn);
+    for (let p = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + insn.len - 1) / PAGE_SIZE); p <= last; p++) this.mark(p, true);
+  }
+
+  onCodeWrite(page) {
+    super.onCodeWrite(page);
+    this.mark(page, false);
+  }
+
+  flushCode(start = 0, end = Infinity) {
+    for (const page of this.codePages.keys()) if (page * PAGE_SIZE < end && (page + 1) * PAGE_SIZE > start) this.mark(page, false);
+    super.flushCode(start, end);
   }
 
   /** The runtime area at the bottom of its slot (or memory), grown into existence. Valid until the memory next grows. */

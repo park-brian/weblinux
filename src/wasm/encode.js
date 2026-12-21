@@ -53,9 +53,11 @@ export const SIMD = {
   i8x16_splat: 0x0f, i16x8_splat: 0x10, i32x4_splat: 0x11, i64x2_splat: 0x12, f32x4_splat: 0x13, f64x2_splat: 0x14,
   i32x4_extract_lane: 0x1b, i32x4_replace_lane: 0x1c, i64x2_extract_lane: 0x1d, i64x2_replace_lane: 0x1e,
   f64x2_extract_lane: 0x21, f64x2_replace_lane: 0x22,
-  i8x16_eq: 0x23, v128_not: 0x4d, v128_and: 0x4e, v128_andnot: 0x4f, v128_or: 0x50, v128_xor: 0x51,
-  v128_any_true: 0x53, i8x16_bitmask: 0x64, i8x16_add: 0x6e, i8x16_sub: 0x71, i16x8_add: 0x8e, i16x8_sub: 0x91,
-  i32x4_add: 0xae, i32x4_sub: 0xb1, i32x4_mul: 0xb5, i64x2_add: 0xce, i64x2_sub: 0xd1,
+  i8x16_eq: 0x23, i8x16_gt_s: 0x27, i16x8_eq: 0x2d, i16x8_gt_s: 0x31, i32x4_eq: 0x37, i32x4_gt_s: 0x3b,
+  v128_not: 0x4d, v128_and: 0x4e, v128_andnot: 0x4f, v128_or: 0x50, v128_xor: 0x51,
+  v128_any_true: 0x53, v128_load32_zero: 0x5c, v128_load64_zero: 0x5d, i8x16_bitmask: 0x64,
+  i8x16_min_u: 0x77, i8x16_max_u: 0x79, i8x16_add: 0x6e, i8x16_sub: 0x71, i16x8_add: 0x8e, i16x8_sub: 0x91,
+  i32x4_add: 0xae, i32x4_sub: 0xb1, i32x4_mul: 0xb5, i64x2_shl: 0xcb, i64x2_shr_u: 0xcd, i64x2_add: 0xce, i64x2_sub: 0xd1,
   f32x4_add: 0xe4, f32x4_sub: 0xe5, f32x4_mul: 0xe6, f32x4_div: 0xe7,
   f64x2_add: 0xf0, f64x2_sub: 0xf1, f64x2_mul: 0xf2, f64x2_div: 0xf3,
 };
@@ -140,12 +142,15 @@ export class Code {
   tableSet(t = 0) { this.b.push(0x26); uleb(t, this.b); return this; }
   refFunc(f) { this.b.push(0xd2); uleb(f, this.b); return this; }
   refNull(t = 'funcref') { this.b.push(0xd0, valtype(t)); return this; }
-  /** A 0xfd-prefixed SIMD instruction; loads and stores take a memarg, lane ops a lane index. */
+  /** A 0xfd-prefixed SIMD instruction; loads and stores take a memarg (offset, align), lane ops a lane index. */
   simd(opName, ...imm) {
     const code = SIMD[opName];
     this.b.push(0xfd);
     uleb(code, this.b);
-    if (opName === 'v128_load' || opName === 'v128_store') { uleb(imm[1] ?? 4, this.b); uleb(imm[0] ?? 0, this.b); }
+    if (/^v128_(load|store)/.test(opName)) {
+      const natural = opName.endsWith('32_zero') ? 2 : opName.endsWith('64_zero') ? 3 : 4;
+      uleb(imm[1] ?? natural, this.b); uleb(imm[0] ?? 0, this.b);
+    }
     else if (opName === 'v128_const' || opName === 'i8x16_shuffle') this.b.push(...imm[0]);
     else if (opName.includes('_lane')) this.b.push(imm[0]);
     return this;

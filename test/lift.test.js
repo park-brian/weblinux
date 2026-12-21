@@ -1,7 +1,8 @@
 // The block lifter against the interpreter: each instruction, run from many
 // random states once by cpu.js and once as a translated region, must leave
-// the same registers, flags, rip and memory, or fault in the interpreter
-// where the region exits before it.
+// the same registers, flags, rip, XMM registers and memory, or exit before
+// the instruction (where the interpreter faults, or must run it) and change
+// nothing.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -177,6 +178,136 @@ const CASES = [
   ['49 0f ca', 'bswap r10'],
   ['90', 'nop'],
   ['f3 0f 1e fa', 'endbr64'],
+  ['48 d3 e0', 'shl rax, cl'],
+  ['d3 e2', 'shl edx, cl'],
+  ['d2 e3', 'shl bl, cl'],
+  ['66 d3 e6', 'shl si, cl'],
+  ['48 d3 e8', 'shr rax, cl'],
+  ['d2 e9', 'shr cl, cl'],
+  ['66 d3 ea', 'shr dx, cl'],
+  ['48 d3 f8', 'sar rax, cl'],
+  ['d3 fb', 'sar ebx, cl'],
+  ['d2 fa', 'sar dl, cl'],
+  ['48 d3 c0', 'rol rax, cl'],
+  ['d3 ca', 'ror edx, cl'],
+  ['d2 c3', 'rol bl, cl'],
+  ['66 d3 ce', 'ror si, cl'],
+  ['48 d3 23', 'shl qword ptr [rbx], cl'],
+  ['48 f7 e1', 'mul rcx'],
+  ['f7 e1', 'mul ecx'],
+  ['66 f7 e1', 'mul cx'],
+  ['f6 e1', 'mul cl'],
+  ['48 f7 e9', 'imul rcx'],
+  ['f7 e9', 'imul ecx'],
+  ['66 f7 e9', 'imul cx'],
+  ['f6 e9', 'imul cl'],
+  ['48 f7 23', 'mul qword ptr [rbx]'],
+  ['48 f7 f1', 'div rcx'],
+  ['f7 f1', 'div ecx'],
+  ['66 f7 f1', 'div cx'],
+  ['f6 f1', 'div cl'],
+  ['48 f7 f9', 'idiv rcx'],
+  ['f7 f9', 'idiv ecx'],
+  ['66 f7 f9', 'idiv cx'],
+  ['f6 f9', 'idiv cl'],
+  ['f7 33', 'div dword ptr [rbx]'],
+  ['48 0f bc c1', 'bsf rax, rcx'],
+  ['0f bc c1', 'bsf eax, ecx'],
+  ['66 0f bc c1', 'bsf ax, cx'],
+  ['48 0f bd c1', 'bsr rax, rcx'],
+  ['0f bd 13', 'bsr edx, dword ptr [rbx]'],
+  ['f3 48 0f bc c1', 'tzcnt rax, rcx'],
+  ['f3 0f bc c1', 'tzcnt eax, ecx'],
+  ['66 f3 0f bc c1', 'tzcnt ax, cx'],
+  ['f3 48 0f bd c1', 'lzcnt rax, rcx'],
+  ['f3 0f bd d1', 'lzcnt edx, ecx'],
+  ['66 f3 0f bd c1', 'lzcnt ax, cx'],
+  ['48 0f a3 c8', 'bt rax, rcx'],
+  ['0f a3 d1', 'bt ecx, edx'],
+  ['48 0f ab c8', 'bts rax, rcx'],
+  ['0f b3 ca', 'btr edx, ecx'],
+  ['48 0f bb fe', 'btc rsi, rdi'],
+  ['0f ba e0 05', 'bt eax, 5'],
+  ['48 0f ba e0 3f', 'bt rax, 63'],
+  ['0f ba e9 1f', 'bts ecx, 31'],
+  ['48 0f ba 33 07', 'btr qword ptr [rbx], 7'],
+  ['66 0f ba 3b 03', 'btc word ptr [rbx], 3'],
+  ['0f ba 23 28', 'bt dword ptr [rbx], 40'],
+  ['66 0f ef c1', 'pxor xmm0, xmm1'],
+  ['66 0f ef 13', 'pxor xmm2, xmmword ptr [rbx]'],
+  ['66 0f eb dc', 'por xmm3, xmm4'],
+  ['66 0f db ee', 'pand xmm5, xmm6'],
+  ['66 41 0f df f8', 'pandn xmm7, xmm8'],
+  ['0f 57 ca', 'xorps xmm1, xmm2'],
+  ['44 0f 54 0e', 'andps xmm9, xmmword ptr [rsi]'],
+  ['66 0f 55 c3', 'andnpd xmm0, xmm3'],
+  ['66 0f 56 e5', 'orpd xmm4, xmm5'],
+  ['66 0f 74 c1', 'pcmpeqb xmm0, xmm1'],
+  ['66 0f 75 d3', 'pcmpeqw xmm2, xmm3'],
+  ['66 0f 76 23', 'pcmpeqd xmm4, xmmword ptr [rbx]'],
+  ['66 0f 64 ee', 'pcmpgtb xmm5, xmm6'],
+  ['66 0f 65 f8', 'pcmpgtw xmm7, xmm0'],
+  ['66 0f 66 ca', 'pcmpgtd xmm1, xmm2'],
+  ['66 0f da dc', 'pminub xmm3, xmm4'],
+  ['66 0f de ee', 'pmaxub xmm5, xmm6'],
+  ['66 0f fc c1', 'paddb xmm0, xmm1'],
+  ['66 0f fd d3', 'paddw xmm2, xmm3'],
+  ['66 0f fe e5', 'paddd xmm4, xmm5'],
+  ['66 0f d4 f7', 'paddq xmm6, xmm7'],
+  ['66 0f f8 c1', 'psubb xmm0, xmm1'],
+  ['66 0f f9 d3', 'psubw xmm2, xmm3'],
+  ['66 0f fa e5', 'psubd xmm4, xmm5'],
+  ['66 0f fb 36', 'psubq xmm6, xmmword ptr [rsi]'],
+  ['66 0f d7 c1', 'pmovmskb eax, xmm1'],
+  ['66 45 0f d7 ca', 'pmovmskb r9d, xmm10'],
+  ['0f 10 43 01', 'movups xmm0, xmmword ptr [rbx+1]'],
+  ['0f 11 4b 03', 'movups xmmword ptr [rbx+3], xmm1'],
+  ['0f 10 d3', 'movups xmm2, xmm3'],
+  ['66 0f 10 26', 'movupd xmm4, xmmword ptr [rsi]'],
+  ['0f 28 03', 'movaps xmm0, xmmword ptr [rbx]'],
+  ['0f 29 0e', 'movaps xmmword ptr [rsi], xmm1'],
+  ['0f 28 d3', 'movaps xmm2, xmm3'],
+  ['66 0f 28 63 10', 'movapd xmm4, xmmword ptr [rbx+16]'],
+  ['66 0f 6f 03', 'movdqa xmm0, xmmword ptr [rbx]'],
+  ['66 0f 7f 6b 20', 'movdqa xmmword ptr [rbx+32], xmm5'],
+  ['66 0f 6f f7', 'movdqa xmm6, xmm7'],
+  ['f3 0f 6f 43 05', 'movdqu xmm0, xmmword ptr [rbx+5]'],
+  ['f3 44 0f 7f 46 07', 'movdqu xmmword ptr [rsi+7], xmm8'],
+  ['f3 45 0f 6f ca', 'movdqu xmm9, xmm10'],
+  ['f3 0f 10 03', 'movss xmm0, dword ptr [rbx]'],
+  ['f3 0f 11 4b 04', 'movss dword ptr [rbx+4], xmm1'],
+  ['f3 0f 10 d3', 'movss xmm2, xmm3'],
+  ['f2 0f 10 03', 'movsd xmm0, qword ptr [rbx]'],
+  ['f2 0f 11 4e 08', 'movsd qword ptr [rsi+8], xmm1'],
+  ['f2 0f 10 d3', 'movsd xmm2, xmm3'],
+  ['66 0f 6e c0', 'movd xmm0, eax'],
+  ['66 0f 6e 0b', 'movd xmm1, dword ptr [rbx]'],
+  ['66 48 0f 6e d1', 'movq xmm2, rcx'],
+  ['f3 0f 7e 1b', 'movq xmm3, qword ptr [rbx]'],
+  ['66 0f 7e c0', 'movd eax, xmm0'],
+  ['66 0f 7e 0b', 'movd dword ptr [rbx], xmm1'],
+  ['66 48 0f 7e d1', 'movq rcx, xmm2'],
+  ['f3 0f 7e e5', 'movq xmm4, xmm5'],
+  ['f3 0f 7e 36', 'movq xmm6, qword ptr [rsi]'],
+  ['66 0f d6 7b 08', 'movq qword ptr [rbx+8], xmm7'],
+  ['66 0f 70 c1 1b', 'pshufd xmm0, xmm1, 0x1b'],
+  ['66 0f 70 13 00', 'pshufd xmm2, xmmword ptr [rbx], 0'],
+  ['f2 0f 70 dc b1', 'pshuflw xmm3, xmm4, 0xb1'],
+  ['f3 0f 70 ee 4e', 'pshufhw xmm5, xmm6, 0x4e'],
+  ['66 0f 60 c1', 'punpcklbw xmm0, xmm1'],
+  ['66 0f 61 d3', 'punpcklwd xmm2, xmm3'],
+  ['66 0f 62 e5', 'punpckldq xmm4, xmm5'],
+  ['66 0f 6c f7', 'punpcklqdq xmm6, xmm7'],
+  ['66 0f 68 03', 'punpckhbw xmm0, xmmword ptr [rbx]'],
+  ['66 0f 69 d3', 'punpckhwd xmm2, xmm3'],
+  ['66 0f 6a e5', 'punpckhdq xmm4, xmm5'],
+  ['66 0f 6d f7', 'punpckhqdq xmm6, xmm7'],
+  ['66 0f 73 d8 03', 'psrldq xmm0, 3'],
+  ['66 0f 73 f9 05', 'pslldq xmm1, 5'],
+  ['66 0f 73 da 10', 'psrldq xmm2, 16'],
+  ['66 0f 73 d3 07', 'psrlq xmm3, 7'],
+  ['66 0f 73 f4 3f', 'psllq xmm4, 63'],
+  ['66 0f 73 d5 40', 'psrlq xmm5, 64'],
   ['74 1e', 'jz .+0x20'],
   ['75 1e', 'jnz .+0x20'],
   ['72 ee', 'jb .-0x10'],
@@ -211,20 +342,21 @@ const value = () => {
 
 function setup() {
   const mem = new WasmMemory();
-  mem.map(CODE, 0x4000, PROT_READ | PROT_EXEC);
+  mem.map(CODE, 0x8000, PROT_READ | PROT_EXEC);
   mem.map(DATA, 0x100000, PROT_READ | PROT_WRITE);
   mem.map(STACK, 0x10000, PROT_READ | PROT_WRITE);
   return mem;
 }
 
 function state(cpu, mem) {
-  return { r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, windows: WINDOWS.map(([a, n]) => mem.readBytes(a, n)) };
+  return { r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, xmm: cpu.xmm.slice(), windows: WINDOWS.map(([a, n]) => mem.readBytes(a, n)) };
 }
 
 test('every lifted instruction matches the interpreter from random states', () => {
   const mem = setup();
   const tr = new Translator({ threshold: 1 });
   const hex = (s) => Uint8Array.from(s.split(' '), (b) => parseInt(b, 16));
+  let exits = 0;
   CASES.forEach(([code, text], i) => {
     const at = CODE + i * 64;
     mem.writeBytes(at, Uint8Array.of(...hex(code), 0xcc)); // int3 ends the block
@@ -237,6 +369,10 @@ test('every lifted instruction matches the interpreter from random states', () =
       cpu.r[3] = BigInt(RBX); cpu.r[4] = BigInt(RSP); cpu.r[6] = BigInt(RSI);
       // rcx as an index stays in the windows, or goes far out of range.
       if (indexed) cpu.r[1] = trial % 4 ? rand64() & 0x3fn : rand64() | (1n << 62n);
+      // A dividend that fits rax alone, unsigned or signed, so 64-bit division runs translated.
+      if (trial % 3 === 1) cpu.r[2] = 0n;
+      if (trial % 3 === 2) cpu.r[2] = cpu.r[0] >> 63n ? 0xffffffffffffffffn : 0n;
+      for (let i = 0; i < 256; i++) cpu.xmm[i] = byte();
       cpu.flags = 0x202 | (Number(rand64() & 0xfffn) & 0x8d5);
       cpu.fsBase = BigInt(DATA);
       cpu.rip = at;
@@ -247,20 +383,22 @@ test('every lifted instruction matches the interpreter from random states', () =
       try { cpu.step(); } catch (e) { if (!(e instanceof Fault)) throw e; fault = e; }
       const want = state(cpu, mem);
       // Again from the same state, translated.
-      cpu.r = regs.slice(); cpu.rip = at; cpu.flags = before.flags;
+      cpu.r = regs.slice(); cpu.rip = at; cpu.flags = before.flags; cpu.xmm.set(before.xmm);
       WINDOWS.forEach(([a], k) => mem.writeBytes(a, before.windows[k]));
       const n = tr.enter(cpu, mem, 100);
       const got = state(cpu, mem);
       const where = `${text} (trial ${trial}, regs ${regs.map((v) => v.toString(16)).join(' ')}, flags ${before.flags.toString(16)})`;
-      if (fault) {
+      if (fault || n === 0) {
         assert.equal(n, 0, `${where}: the region exits before the faulting instruction`);
         assert.deepEqual(got, before, `${where}: and changes nothing`);
+        exits++;
       } else {
         assert.equal(n, 1, `${where}: runs one instruction`);
         assert.deepEqual(got, want, where);
       }
     }
   });
+  assert.ok(exits < CASES.length * 150 / 5, `most trials run translated (${exits} exits)`);
 });
 
 test('a block runs to its control transfer; regions chain', () => {
@@ -292,4 +430,17 @@ test('regions are dropped when their code is unmapped or written', () => {
   assert.equal(enter(), 1);
   mem.onCodeWrite(CODE / 4096);     // an interpreted store to the page
   assert.equal(mem.regions.run.size, 0);
+});
+
+test('the region check catches a region that disagrees with the interpreter', () => {
+  const mem = setup();
+  mem.writeBytes(CODE, Uint8Array.of(0x48, 0xff, 0xc0, 0xcc)); // inc rax
+  const cpu = new CPU(mem);
+  const tr = new Translator({ threshold: 1, check: 4 });
+  const enter = () => { cpu.rip = CODE; return tr.enter(cpu, mem, 10); };
+  assert.equal(enter(), 1); // agrees
+  const r = mem.regions.run.get(CODE);
+  const real = r.fn;
+  r.fn = (off) => { const ret = real(off); new DataView(mem.wasm.buffer).setBigUint64(off, 0n, true); return ret; }; // clobbers rax
+  assert.throws(enter, /region check: region at 0x400000 .*register 0/);
 });
