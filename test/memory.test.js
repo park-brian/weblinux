@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC } from '../src/memory.js';
 import { WasmMemory, MemoryPool, BIAS } from '../src/wasm-memory.js';
+import { SharedPages } from '../src/shared.js';
 
 // Every test runs on both back ends, at addresses both can map.
 const B = 0x1000000;
@@ -66,6 +67,33 @@ for (const [name, Back] of [['sparse', Memory], ['wasm', WasmMemory]]) {
     m.unmap(B, 0x3000);
     m.map(B, 0x3000, PROT_READ);
     assert.equal(m.read64(B + 0x1ff8), 0n);
+  });
+
+  test(`${name}: shared pages survive splits, unmapping part, and DONTNEED; a file mapping writes the file`, () => {
+    const a = new Back(), shared = new SharedPages();
+    a.map(B, 3 * 4096, PROT_READ | PROT_WRITE, null, 0, '', shared);
+    shared.holder = a;
+    const b = a.clone();
+    a.protect(B + 4096, 4096, PROT_READ); // split into three
+    a.write8(B + 8192, 3);
+    a.zero(B, 3 * 4096); // shared pages keep their contents
+    a.unmap(B + 8192, 4096); // its page goes to the store on the way out
+    b.syncShared();
+    assert.equal(b.read8(B + 8192), 3);
+    b.write8(B, 7);
+    a.syncShared();
+    assert.equal(a.read8(B), 7);
+
+    const file = { data: new Uint8Array(6000), contents() { return this.data; }, write(off, d) { this.data.set(d, off); } };
+    const f = new SharedPages(file);
+    const c = new Back();
+    c.map(B, 8192, PROT_READ | PROT_WRITE, file.data, 0, '', f);
+    f.holder = c;
+    c.write8(B + 5999, 1);
+    c.write8(B + 6000, 2); // past the end of the file: not kept
+    c.saveShared(B, B + 8192); // msync
+    assert.equal(file.data[5999], 1);
+    assert.equal(file.data.length, 6000);
   });
 
   test(`${name}: decoded code on a page is dropped when the page is written or remapped`, () => {
@@ -133,6 +161,37 @@ test('pool: fork copies into the same slot elsewhere, or shares it and swaps on 
   assert.equal(p.read32(at), 7);
   for (const k of kids) k.release();
   assert.equal(p.space.tenants[p.slot].size, 1);
+});
+
+test('pool: shared pages follow whichever address space runs, resident in a slot or not', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20, keep: 0 });
+  const p = pool.create();
+  const at = p.layout.floor, shared = new SharedPages();
+  p.map(at, 8192, PROT_READ | PROT_WRITE, null, 0, '', shared);
+  shared.holder = p;
+  p.map(at + 8192, 4096, PROT_READ | PROT_WRITE); // private
+  p.write32(at, 1);
+  const kids = [p.clone(), p.clone(), p.clone()];
+  assert.deepEqual(kids.map((k) => k.resident), [true, false, false]);
+  kids.forEach((k, i) => {
+    k.syncShared(); // as the kernel does before a task runs, then activate()
+    k.activate();
+    assert.equal(k.read32(at), 1 + i);
+    k.write32(at, 2 + i);
+    k.write32(at + 4096 + 4 * i, i + 10);
+    k.write32(at + 8192, 99);
+  });
+  p.syncShared();
+  p.activate();
+  assert.equal(p.read32(at), 4);
+  assert.deepEqual([0, 1, 2].map((i) => p.read32(at + 4096 + 4 * i)), [10, 11, 12]);
+  assert.equal(p.read32(at + 8192), 0);
+  p.write32(at, 5);
+  p.release(); // the last holder going saves its pages
+  kids[0].syncShared();
+  kids[0].activate();
+  assert.equal(kids[0].read32(at), 5);
+  for (const k of kids) k.release();
 });
 
 test('pool: a released slot keeps its regions for the next address space running the same program', () => {

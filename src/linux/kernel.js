@@ -21,6 +21,7 @@
 import { procRoot } from './procfs.js';
 import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
 import { UnixSocket, connectPair, encodeAddress, decodeAddress, isSocketNode, S_IFSOCK, QUEUE_BYTES, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
+import { SharedPages, fileShared } from '../shared.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
@@ -78,7 +79,7 @@ export const SYSCALL_NAMES = {
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
   273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
-  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
+  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 332: 'statx',
   334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
 
@@ -509,6 +510,7 @@ export class Kernel {
     const cpu = task.cpu;
     const start = cpu.insnCount;
     const mem = task.proc.mem;
+    if (mem.hasShared) mem.syncShared();
     const tr = this.translator && Translator.supports(mem) ? this.translator : null;
     try {
       // At a block start (after a control transfer, or after an instruction
@@ -894,7 +896,8 @@ export class Kernel {
       case 23: return this.sysSelect(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argPtr(3), this.argPtr(4), false);
       case 24: this.resched = true; return 0;
       case 25: return this.roomy(() => this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4)));
-      case 26: case 74: case 75: case 73: case 221: case 162: return 0; // msync, fsync, fdatasync, flock, fadvise64, sync
+      case 26: this.mem.saveShared(this.argNum(0), this.argNum(0) + this.argNum(1)); return 0; // msync
+      case 74: case 75: case 73: case 221: case 162: return 0; // fsync, fdatasync, flock, fadvise64, sync
       case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
       case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
       case 82: return this.sysRename(AT_FDCWD, this.argPtr(0), AT_FDCWD, this.argPtr(1), 0);
@@ -1014,6 +1017,12 @@ export class Kernel {
       case 293: return this.sysPipe(this.argPtr(0), this.argInt(1));
       case 302: return this.sysPrlimit(this.argInt(1), this.argPtr(2), this.argPtr(3));
       case 309: for (let i = 0; i < 2; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
+      case 319: { // memfd_create: a file in no directory
+        const flags = this.argInt(1);
+        if (flags & ~7) throw errno(E.EINVAL); // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_HUGETLB
+        const f = new RegularFile(`/memfd:${this.str(this.argPtr(0), 250)} (deleted)`, new Inode(this.fs, S_IFREG | 0o777), 2 /* O_RDWR */);
+        return this.allocFd(f, 0, (flags & 1) !== 0);
+      }
       case 318: { const n = this.argNum(1); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
       case 332: case 334: case 434: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, pidfd_open, clone3, openat2, fchmodat2: callers fall back
     }
@@ -1287,6 +1296,12 @@ export class Kernel {
     const cmd = op & 0x7f;
     const mem = this.mem;
     const read = (a) => { try { return mem.read32(a) >>> 0; } catch { throw errno(E.EFAULT); } };
+    // A futex is a word of an address space, or, unless FUTEX_PRIVATE_FLAG,
+    // of the shared pages (shared.js) it is in, which other processes map.
+    const where = (a) => {
+      const v = op & 128 ? null : mem.vmaAt(a);
+      return v?.shared ? [v.shared, v.offset + (a - v.start)] : [mem, a];
+    };
     switch (cmd) {
       case FUTEX_WAIT: case FUTEX_WAIT_BITSET: {
         const t = this.task;
@@ -1302,27 +1317,18 @@ export class Kernel {
         if (!t.call?.waiting) {
           if (read(uaddr) !== val) throw errno(E.EAGAIN);
           (t.call ??= {}).waiting = true;
-          const key = uaddr;
-          if (!this.futexWaiters.has(mem)) this.futexWaiters.set(mem, new Map());
-          const m = this.futexWaiters.get(mem);
-          if (!m.has(key)) m.set(key, []);
-          m.get(key).push(t);
-          t.futexKey = [mem, key];
+          this.futexQueue(t, where(uaddr));
         }
         if (until !== undefined && this.now() >= until) { this.futexUnwait(t); throw errno(E.ETIMEDOUT); }
         return this.block(until);
       }
-      case FUTEX_WAKE: case FUTEX_WAKE_BITSET: return this.futexWake(mem, uaddr, val);
+      case FUTEX_WAKE: case FUTEX_WAKE_BITSET: return this.futexWake(...where(uaddr), val);
       case FUTEX_REQUEUE: case FUTEX_CMP_REQUEUE: {
         if (cmd === FUTEX_CMP_REQUEUE && read(uaddr) !== val3) throw errno(E.EAGAIN);
-        const n = this.futexWake(mem, uaddr, val);
-        const m = this.futexWaiters.get(mem);
-        const rest = m?.get(uaddr) ?? [];
-        const moved = rest.splice(0, timeout >>> 0); // val2 is passed in the timeout argument
-        if (moved.length) {
-          if (!m.has(uaddr2)) m.set(uaddr2, []);
-          for (const t of moved) { t.futexKey = [mem, uaddr2]; m.get(uaddr2).push(t); }
-        }
+        const [space, key] = where(uaddr), to = where(uaddr2);
+        const n = this.futexWake(space, key, val);
+        const moved = this.futexWaiters.get(space)?.get(key)?.splice(0, timeout >>> 0) ?? []; // val2 is passed in the timeout argument
+        for (const t of moved) this.futexQueue(t, to);
         return n + moved.length;
       }
       case FUTEX_WAKE_OP: {
@@ -1331,17 +1337,28 @@ export class Kernel {
         const old = read(uaddr2);
         const nv = [arg, old + arg, old | arg, old & ~arg, old ^ arg][opc];
         mem.write32(uaddr2, nv >>> 0);
-        let n = this.futexWake(mem, uaddr, val);
+        let n = this.futexWake(...where(uaddr), val);
         const c = [old === cmparg, old !== cmparg, old < cmparg, old <= cmparg, old > cmparg, old >= cmparg][cmpc];
-        if (c) n += this.futexWake(mem, uaddr2, timeout >>> 0);
+        if (c) n += this.futexWake(...where(uaddr2), timeout >>> 0);
         return n;
       }
       default: throw errno(E.ENOSYS);
     }
   }
 
-  futexWake(mem, addr, n) {
-    const list = this.futexWaiters.get(mem)?.get(addr);
+  /** Queue task `t` as a waiter on word `key` of `space` (an address space or shared pages). */
+  futexQueue(t, [space, key]) {
+    let m = this.futexWaiters.get(space);
+    if (!m) this.futexWaiters.set(space, (m = new Map()));
+    let list = m.get(key);
+    if (!list) m.set(key, (list = []));
+    list.push(t);
+    t.futexKey = [space, key];
+  }
+
+  /** Wake up to `n` waiters on word `key` of `space`. */
+  futexWake(space, key, n) {
+    const list = this.futexWaiters.get(space)?.get(key);
     if (!list) return 0;
     let woken = 0;
     while (list.length && woken < n) {
@@ -1357,8 +1374,8 @@ export class Kernel {
   futexUnwait(t) {
     t.futexWoken = false;
     if (!t.futexKey) return;
-    const [mem, key] = t.futexKey;
-    const list = this.futexWaiters.get(mem)?.get(key);
+    const [space, key] = t.futexKey;
+    const list = this.futexWaiters.get(space)?.get(key);
     if (list) { const i = list.indexOf(t); if (i >= 0) list.splice(i, 1); }
     t.futexKey = null;
   }
@@ -2197,14 +2214,22 @@ export class Kernel {
   sysMmap(addr, len, prot, flags, fd, off) {
     if (len <= 0 || off % PAGE_SIZE) throw errno(E.EINVAL);
     const size = Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
-    let file = null, name = '';
+    const isShared = (flags & MAP_SHARED) !== 0; // MAP_SHARED, or MAP_SHARED_VALIDATE
+    let file = null, name = '', shared = null;
     if (!(flags & MAP_ANONYMOUS)) {
       const f = this.fd(fd);
       if (!(f instanceof RegularFile)) throw errno(f instanceof Device ? E.ENODEV : E.EACCES);
-      if ((flags & 3) === MAP_SHARED && prot & PROT_WRITE && !f.writable) throw errno(E.EACCES);
-      // A snapshot: shared writable mappings are not written back (an accepted limitation).
+      if (isShared && prot & PROT_WRITE && !f.writable) throw errno(E.EACCES);
+      // A shared mapping of a file opened for writing shares its pages with
+      // every such mapping and writes them back (shared.js). Through a
+      // read-only descriptor it cannot change the file, so it is a private
+      // copy, which misses other processes' later writes.
+      if (isShared && f.writable) (shared = fileShared(f.node)).save();
       file = f.node.contents();
       name = f.path;
+    } else if (isShared) {
+      shared = new SharedPages();
+      name = '/dev/zero (deleted)';
     }
     let at;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
@@ -2221,7 +2246,8 @@ export class Kernel {
     }
     // File pages are copied on first touch, so mapping a large library costs
     // only the pages the program uses.
-    this.mem.map(at, size, prot, file, off, name);
+    this.mem.map(at, size, prot, file, off, name, shared);
+    if (shared) shared.holder = this.mem; // the pages it just mapped are the store's
     return at;
   }
 
@@ -2251,7 +2277,7 @@ export class Kernel {
     const keep = Math.min(oldSize, newSize);
     const pages = [];
     for (let a = 0; a < keep; a += PAGE_SIZE) pages.push(mem.pageData(addr + a, 0).slice());
-    mem.map(at, newSize, vma.prot, null, 0, vma.name);
+    mem.map(at, newSize, vma.prot, null, vma.shared ? vma.offset + (addr - vma.start) : 0, vma.name, vma.shared);
     pages.forEach((d, i) => mem.writeBytes(at + i * PAGE_SIZE, d));
     mem.unmap(addr, oldSize);
     return at;

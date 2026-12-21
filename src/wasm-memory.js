@@ -286,8 +286,8 @@ export class WasmMemory extends Memory {
   // Mapping changes: the base class edits the mapping list and zeroes what
   // was there; here the memory grows to cover it and file contents go in.
 
-  map(addr, len, prot, file = null, offset = 0, name = '') {
-    super.map(addr, len, prot, file, offset, name);
+  map(addr, len, prot, file = null, offset = 0, name = '', shared = null) {
+    super.map(addr, len, prot, file, offset, name, shared);
     this.cover();
     if (file && offset < file.length) {
       const n = Math.min(Math.ceil(len / PAGE_SIZE) * PAGE_SIZE, file.length - offset);
@@ -317,6 +317,7 @@ export class WasmMemory extends Memory {
     const m = new WasmMemory({ pool: this.pool, space, slot, resident, exe: this.exe });
     m.vmas = this.vmas.map((v) => ({ ...v }));
     m.maxPages = this.maxPages;
+    m.hasShared = this.hasShared;
     m.layout.mmapBase = this.layout.mmapBase;
     m.cover();
     m.copyPages(this);
@@ -429,6 +430,7 @@ export class WasmMemory extends Memory {
    * and leave its translated regions there for the next address space.
    */
   release() {
+    this.saveShared(); // before the pages are zeroed
     if (this.resident) {
       const u8 = this.space.u8;
       this.eachHeld((no, host) => u8.fill(0, host, host + PAGE_SIZE));
