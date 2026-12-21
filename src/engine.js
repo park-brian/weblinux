@@ -12,7 +12,17 @@
 // With `realTime: false` the clock jumps over sleeps, exactly as the
 // synchronous run does, so runs are reproducible.
 
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+// A yield to the event loop. Browsers stretch nested setTimeout(0) to 4 ms,
+// half a slice, so they get a message instead. Node has setImmediate (an
+// open MessageChannel there would keep the process alive).
+let tick;
+if (typeof setImmediate === 'function') tick = () => new Promise((resolve) => setImmediate(resolve));
+else {
+  const channel = new MessageChannel();
+  const waiting = [];
+  channel.port1.onmessage = () => waiting.shift()();
+  tick = () => new Promise((resolve) => { waiting.push(resolve); channel.port2.postMessage(0); });
+}
 
 export class Engine {
   /**

@@ -38,9 +38,9 @@ test('a sleeping program wakes in real time, and the event loop runs meanwhile',
 test('a busy program yields to the event loop every few milliseconds', { skip }, async () => {
   let ticks = 0;
   const timer = setInterval(() => ticks++, 1);
-  const r = await runProgramAsync({ path: BUSYBOX, argv: ['sh', '-c', 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo $i'], fs });
+  const r = await runProgramAsync({ path: BUSYBOX, argv: ['sh', '-c', 'i=0; while [ $i -lt 300 ]; do i=$((i+1)); done; echo $i'], fs });
   clearInterval(timer);
-  assert.equal(text(r.stdout), '20000\n');
+  assert.equal(text(r.stdout), '300\n');
   assert.ok(ticks >= 3, `${ticks} ticks`);
 });
 
