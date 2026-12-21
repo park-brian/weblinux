@@ -24,7 +24,7 @@
 // and a read-only page can be written (checked code, milestone 6).
 
 import { Module, Code, OP, push } from '../wasm/encode.js';
-import { MAP_1BYTE, MAP_0F } from './decode.js';
+import { MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
 import { R, EXIT } from './record.js';
 import { BIAS, CODE_MARK } from '../wasm-memory.js';
 
@@ -680,6 +680,7 @@ class Lifter {
     if (insn.vex || insn.map === -1) unsupported();
     if (insn.map === MAP_1BYTE) return this.op1(insn);
     if (insn.map === MAP_0F) return this.op0F(insn);
+    if (this.sse4(insn)) return;
     unsupported();
   }
 
@@ -1317,6 +1318,62 @@ class Lifter {
 
   /** Push a vector with i64 lane 0 from `lo()` and lane 1 zero. */
   lowOnly(lo) { this.c.simd('v128_const', ZERO); lo(); this.c.simd('i64x2_replace_lane', 0); }
+
+  /**
+   * The SSSE3 and SSE4 forms (maps 0F 38 and 0F 3A, step 6.7) that real
+   * programs run often and WebAssembly has: palignr and pshufb (glibc's
+   * memcpy and string functions), and lanewise min, max, abs, compares,
+   * multiply and widening moves. False for the rest, which the interpreter runs.
+   */
+  sse4(insn) {
+    const c = this.c, op = insn.opcode, reg = insn.reg;
+    if (insn.mandatory !== 0x66 || (insn.map !== MAP_0F38 && insn.map !== MAP_0F3A)) return false;
+    if (insn.map === MAP_0F3A) {
+      if (op !== 0x0f) return false;
+      // palignr: bytes n.. of the source, then the destination, then zeros.
+      const n = Number(insn.imm & 0xffn);
+      if (insn.mod !== 3) this.ea16(insn, true);
+      if (n >= 32) this.xset(reg, () => c.simd('v128_const', ZERO));
+      else if (n <= 16) this.xset(reg, () => { this.xsrc(insn); this.xget(reg); c.simd('i8x16_shuffle', Array.from({ length: 16 }, (_, i) => i + n)); });
+      else this.xset(reg, () => { this.xget(reg); c.simd('v128_const', ZERO).simd('i8x16_shuffle', Array.from({ length: 16 }, (_, i) => Math.min(i + n - 16, 16))); });
+      return true;
+    }
+    const BINARY = {
+      0x38: 'i8x16_min_s', 0x39: 'i32x4_min_s', 0x3a: 'i16x8_min_u', 0x3b: 'i32x4_min_u',
+      0x3c: 'i8x16_max_s', 0x3d: 'i32x4_max_s', 0x3e: 'i16x8_max_u', 0x3f: 'i32x4_max_u',
+      0x40: 'i32x4_mul', 0x29: 'i64x2_eq', 0x37: 'i64x2_gt_s',
+    };
+    const UNARY = { 0x1c: ['i8x16_abs'], 0x1d: ['i16x8_abs'], 0x1e: ['i32x4_abs'] };
+    const EXTEND = [[8, 'i16x8_extend_low_i8x16'], [4, 'i16x8_extend_low_i8x16', 'i32x4_extend_low_i16x8'],
+      [2, 'i16x8_extend_low_i8x16', 'i32x4_extend_low_i16x8', 'i64x2_extend_low_i32x4'], [8, 'i32x4_extend_low_i16x8'],
+      [4, 'i32x4_extend_low_i16x8', 'i64x2_extend_low_i32x4'], [8, 'i64x2_extend_low_i32x4']];
+    if (BINARY[op] || op === 0x00) { // ..., pshufb: indexes with bit 7 set read as 16 or more, which give zero
+      if (insn.mod !== 3) this.ea16(insn, true);
+      this.xset(reg, () => {
+        this.xget(reg); this.xsrc(insn);
+        if (op === 0x00) c.simd('v128_const', new Array(16).fill(0x8f)).simd('v128_and').simd('i8x16_swizzle');
+        else c.simd(BINARY[op]);
+      });
+      return true;
+    }
+    if (UNARY[op]) {
+      if (insn.mod !== 3) this.ea16(insn, true);
+      this.xset(reg, () => { this.xsrc(insn); c.simd(UNARY[op][0]); });
+      return true;
+    }
+    if ((op & 0xe8) === 0x20 && (op & 7) < 6) { // pmovsx (2x), pmovzx (3x)
+      const [size, ...steps] = EXTEND[op & 7], sign = op < 0x30 ? '_s' : '_u';
+      if (insn.mod !== 3 && size === 2) return false;
+      if (insn.mod !== 3) this.ea16(insn, false, false, size);
+      this.xset(reg, () => {
+        if (insn.mod === 3) this.xget(insn.rm);
+        else { this.host(); c.simd(size === 8 ? 'v128_load64_zero' : 'v128_load32_zero', 0, 0); }
+        for (const s of steps) c.simd(s + sign);
+      });
+      return true;
+    }
+    return false;
+  }
 
   /** SSE2 integer and move forms; false if the instruction is not one. */
   sse(insn) {

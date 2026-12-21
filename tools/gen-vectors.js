@@ -223,6 +223,45 @@ for (const c of ['pslldq $3, %xmm1', 'psrldq $5, %xmm1', 'pshufd $0x4e, %xmm2, %
   'movsd 8(%rsi), %xmm1', 'movss %xmm2, 12(%rsi)'])
   add('sse-int', c, { kind: 'i', mem: c.includes('(%rsi)') });
 
+// x86-64-v2: SSE3, SSSE3, SSE4.1 and SSE4.2 (step 6.7).
+const rxmm = (kind) => (st) => { st.xmm[0] = xmmBytes(kind); }; // forms that read xmm0 too
+for (const [op, kind] of [['addsubpd', 'd'], ['addsubps', 's'], ['haddpd', 'd'], ['haddps', 's'], ['hsubpd', 'd'], ['hsubps', 's'],
+  ['movddup', 'd'], ['movsldup', 's'], ['movshdup', 's']]) add('sse4', `${op} %xmm2, %xmm1`, { kind });
+for (const c of ['movddup 8(%rsi), %xmm1', 'lddqu 8(%rsi), %xmm1', 'haddps 16(%rsi), %xmm1']) add('sse4', c, { kind: 's', mem: true });
+for (const op of ['pshufb', 'phaddw', 'phaddd', 'phaddsw', 'phsubw', 'phsubd', 'phsubsw', 'pmaddubsw', 'pmulhrsw', 'psignb', 'psignw', 'psignd',
+  'pabsb', 'pabsw', 'pabsd', 'pmuldq', 'pcmpeqq', 'pcmpgtq', 'packusdw', 'pminsb', 'pminsd', 'pminuw', 'pminud', 'pmaxsb', 'pmaxsd', 'pmaxuw',
+  'pmaxud', 'pmulld', 'phminposuw', 'ptest'])
+  add('sse4', `${op} %xmm2, %xmm1`, { kind: 'i', prep: op === 'pcmpeqq' || op === 'ptest' ? (st) => { if (rand32() % 2) st.xmm[2].set(st.xmm[1].subarray(0, 8)); if (op === 'ptest' && rand32() % 3 === 0) st.xmm[2].fill(0); } : undefined });
+for (const k of ['bw', 'bd', 'bq', 'wd', 'wq', 'dq']) for (const x of ['sx', 'zx']) add('sse4', `pmov${x}${k} %xmm2, %xmm1`, { kind: 'i' });
+for (const c of ['pmovzxbw 8(%rsi), %xmm1', 'pmovsxbq 9(%rsi), %xmm1', 'pshufb 16(%rsi), %xmm1', 'movntdqa 16(%rsi), %xmm1', 'pextrb $3, %xmm2, 8(%rsi)',
+  'pextrw $5, %xmm2, 8(%rsi)', 'pextrd $1, %xmm2, 12(%rsi)', 'pinsrb $2, 7(%rsi), %xmm1', 'insertps $0x30, 8(%rsi), %xmm1', 'ptest 16(%rsi), %xmm1'])
+  add('sse4', c, { kind: 'i', mem: true });
+for (const n of [0, 5, 15, 16, 17, 31, 40]) add('sse4', `palignr $${n}, %xmm2, %xmm1`, { kind: 'i' });
+for (const [op, kind] of [['pblendvb', 'i'], ['blendvps', 's'], ['blendvpd', 'd']]) add('sse4', `${op} %xmm0, %xmm2, %xmm1`, { kind, prep: rxmm('i') });
+for (const c of ['blendps $5', 'blendpd $2', 'pblendw $0xa5', 'mpsadbw $0', 'mpsadbw $5', 'mpsadbw $7', 'insertps $0x5a', 'insertps $0x9c', 'insertps $0xe1'])
+  add('sse4', `${c}, %xmm2, %xmm1`, { kind: c.startsWith('blendpd') ? 'd' : c.startsWith('mpsad') || c.startsWith('pblend') ? 'i' : 's' });
+for (const c of ['pextrb $9, %xmm2, %ecx', 'pextrw $5, %xmm2, %ecx', 'pextrd $3, %xmm2, %ecx', 'pextrq $1, %xmm2, %rcx', 'extractps $2, %xmm2, %ecx',
+  'pinsrb $7, %ebx, %xmm1', 'pinsrd $2, %ebx, %xmm1', 'pinsrq $1, %rbx, %xmm1'])
+  add('sse4', c, { kind: 'i' });
+for (const [suf, kind] of [['ps', 's'], ['pd', 'd'], ['ss', 's'], ['sd', 'd']]) for (const imm of [0, 1, 2, 3, 4, 9]) add('sse4', `round${suf} $${imm}, %xmm2, %xmm1`, { kind });
+for (const imm of ['0xff', '0x71', '0xb3', '0x0f']) add('sse4', `dpps $${imm}, %xmm2, %xmm1`, { kind: 's' });
+for (const imm of ['0x31', '0x13', '0x33']) add('sse4', `dppd $${imm}, %xmm2, %xmm1`, { kind: 'd' });
+for (const c of ['crc32b %bl, %ecx', 'crc32w %bx, %ecx', 'crc32l %ebx, %ecx', 'crc32q %rbx, %rcx', 'crc32b %bl, %rcx', 'crc32l 8(%rsi), %ecx'])
+  add('sse4', c, { mem: c.includes('(%rsi)') });
+// Strings over a small alphabet, some with a zero in them, and lengths from -20 to 20.
+const strPrep = (st) => {
+  const alphabet = [0x61, 0x62, 0x63, 0x41, 0x7a, 0x80, 0xff, 0];
+  for (const x of [1, 2]) for (let i = 0; i < 16; i++) st.xmm[x][i] = alphabet[rand32() % (rand32() % 3 ? 7 : 8)];
+  if (rand32() % 3 === 0) st.xmm[2].set(st.xmm[1].subarray(0, 4), rand32() % 12); // the needle somewhere in the string
+  st.r[0] = BigInt(rand32() % 41) - 20n; st.r[2] = BigInt(rand32() % 41) - 20n;
+};
+for (const op of ['pcmpestri', 'pcmpestrm', 'pcmpistri', 'pcmpistrm'])
+  for (const imm of [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x10, 0x14, 0x18, 0x1a, 0x1c, 0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x4d, 0x70, 0x7b])
+    add('sse4', `${op} $${imm}, %xmm2, %xmm1`, { kind: 'i', prep: strPrep });
+add('sse4', 'pcmpestri $0x0c, %xmm2, %xmm1', { kind: 'i', prep: (st) => { strPrep(st); st.r[0] = BigInt(rand32() % 41) - 20n << 32n; } }); // only eax counts
+add('sse4', 'pcmpestriq $0x0c, %xmm2, %xmm1', { kind: 'i', prep: strPrep });
+add('sse4', 'pcmpistri $0x0c, 16(%rsi), %xmm1', { kind: 'i', mem: true, prep: strPrep });
+
 // ---- build and run ----
 
 const forms = Object.entries(groups).flatMap(([g, list]) => list.map((f) => ({ ...f, group: g })));

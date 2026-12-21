@@ -36,6 +36,13 @@ jobs:
         run: node tools/verify-run.js --translate --memory pool test/distro.json
       - name: Benchmark, interpreted and translated
         run: node tools/bench.js --runs 1
+      - name: BusyBox 1.37 from Ubuntu 26.04, whose start-up crashed the page before x86-64-v2
+        run: |
+          docker run --rm ubuntu:26.04 sh -c 'apt-get update -q > /dev/null && apt-get install -y -q busybox-static > /dev/null && cat /bin/busybox' > build/busybox-26.04
+          chmod +x build/busybox-26.04
+          echo "AVX instructions in it: $(objdump -d build/busybox-26.04 | grep -c '%ymm' || true)"
+          node tools/wl.js build/busybox-26.04 sh -c 'busybox | head -1; echo hi | sed s/h/H/; seq 3 | wc -l' | tee build/busybox-26.04.out
+          grep -qx Hi build/busybox-26.04.out && grep -qx 3 build/busybox-26.04.out
       - name: Lockstep against the processor
         run: |
           for p in hello arith strings float longdouble; do node tools/lockstep.js -x build/programs/$p 1 2 3; done
