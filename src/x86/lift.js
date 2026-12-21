@@ -24,7 +24,7 @@
 // holds decoded instructions (step 6.9). A block skips the checks of an
 // access that earlier ones in it proved (Lifter.proven).
 
-import { Module, Code, OP, push } from '../wasm/encode.js';
+import { Module, Code, OP } from '../wasm/encode.js';
 import { MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
 import { R, EXIT } from './record.js';
 import { BIAS, READABLE, WRITABLE } from '../wasm-memory.js';
@@ -113,7 +113,7 @@ export function liftRegion(entry, fetch, seen = () => false) {
   for (const queue = [entry]; queue.length && blocks.length < MAX_BLOCKS && total < MAX_REGION;) {
     const rip = queue.shift();
     if (index.has(rip)) continue;
-    const b = liftBlock(rip, fetch, Math.min(MAX_BLOCK, MAX_REGION - total));
+    const b = cachedBlock(rip, fetch, Math.min(MAX_BLOCK, MAX_REGION - total));
     if (b?.stop) stops.push({ rip: b.stopAt, insn: b.stop });
     if (!b?.count) { if (!blocks.length) return b && { stops }; continue; }
     index.set(rip, blocks.length);
@@ -123,7 +123,7 @@ export function liftRegion(entry, fetch, seen = () => false) {
   }
   // A return or an indirect jump or call may go to any of the region's
   // blocks, most often the one after a call in it: the dispatch compares.
-  for (const b of blocks) b.next = b.indirect ? [...index.keys()] : b.targets.filter((t) => index.has(t));
+  const next = blocks.map((b) => (b.indirect ? [...index.keys()] : b.targets.filter((t) => index.has(t))));
 
   const c = new Code();
   // Entry: the registers the region uses and the flags from the record, and the span of valid addresses.
@@ -141,11 +141,11 @@ export function liftRegion(entry, fetch, seen = () => false) {
   c.block().loop(); // $exit, $top
   blocks.forEach((b, i) => {
     c.localGet(BLK).i32Const(i).op(OP.i32_eq).if();
-    push(c.b, b.code.b);
+    c.splice(b.bytes);
     c.localGet(DONE).i32Const(b.count).op(OP.i32_add).localSet(DONE);
-    if (b.next.length) {
+    if (next[i].length) {
       c.localGet(DONE).localGet(BUDGET).op(OP.i32_lt_u).if();
-      for (const t of b.next) {
+      for (const t of next[i]) {
         c.localGet(RIP).i64Const(t).op(OP.i64_eq).if().i32Const(index.get(t)).localSet(BLK).br(3).end();
       }
       c.end();
@@ -178,7 +178,34 @@ export function liftRegion(entry, fetch, seen = () => false) {
 
   REGION.funcs[0].code = c;
   const key = blocks.map((b) => b.key).join(' ');
-  return { bytes: REGION.bytes(), key, blocks: blocks.map(({ rip, len, count, next }) => ({ rip, len, count, next })), stops };
+  return { bytes: REGION.bytes(), key, blocks: blocks.map(({ rip, len, count }, i) => ({ rip, len, count, next: next[i] })), stops };
+}
+
+/**
+ * liftBlock, once for each block: a block's code does not depend on the
+ * region it is in, and most blocks are lifted into several regions (a
+ * Python run lifts each about three times). A block is taken again only
+ * where fetching gives the same instructions (the decoder's objects, which
+ * it keeps by address and bytes), so code that changed, or other code at
+ * the same address, is lifted again.
+ */
+const blockCache = new Map(); // rip -> [{ max, at, insns (fetched there, null where none), b, used }], the last few
+const BLOCK_CACHE = 1 << 15;  // addresses; past this it starts over
+
+function cachedBlock(rip, fetch, max) {
+  const list = blockCache.get(rip);
+  const hit = list?.find((e) => e.max === max && e.insns.every((insn, i) => fetch(e.at[i]) === insn));
+  if (hit) { used |= hit.used; return hit.b; }
+  const insns = [], at = [];
+  const outer = used;
+  used = 0;
+  const b = liftBlock(rip, (a) => { const insn = fetch(a); insns.push(insn); at.push(a); return insn; }, max);
+  if (b?.code) b.bytes = Uint8Array.from(b.code.b); // liftBlock's code has no spliced parts
+  const e = { max, insns, at, b, used };
+  used |= outer;
+  if (!list && blockCache.size >= BLOCK_CACHE) blockCache.clear();
+  blockCache.set(rip, [...(list ?? []).slice(-3), e]);
+  return b;
 }
 
 /**
