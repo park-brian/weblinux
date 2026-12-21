@@ -314,6 +314,34 @@ const CASES = [
   ['66 0f 73 d3 07', 'psrlq xmm3, 7'],
   ['66 0f 73 f4 3f', 'psllq xmm4, 63'],
   ['66 0f 73 d5 40', 'psrlq xmm5, 64'],
+  ['f2 0f 58 c1', 'addsd xmm0, xmm1'],
+  ['f2 0f 5c 13', 'subsd xmm2, qword ptr [rbx]'],
+  ['f2 0f 59 dc', 'mulsd xmm3, xmm4'],
+  ['f2 0f 5e 2e', 'divsd xmm5, qword ptr [rsi]'],
+  ['f2 0f 51 f7', 'sqrtsd xmm6, xmm7'],
+  ['f2 0f 5d c1', 'minsd xmm0, xmm1'],
+  ['f2 0f 5f 13', 'maxsd xmm2, qword ptr [rbx]'],
+  ['f3 0f 58 c1', 'addss xmm0, xmm1'],
+  ['f3 0f 5c 13', 'subss xmm2, dword ptr [rbx]'],
+  ['f3 0f 59 dc', 'mulss xmm3, xmm4'],
+  ['f3 0f 5e 2e', 'divss xmm5, dword ptr [rsi]'],
+  ['f3 0f 51 f7', 'sqrtss xmm6, xmm7'],
+  ['f3 0f 5d c1', 'minss xmm0, xmm1'],
+  ['f3 0f 5f 13', 'maxss xmm2, dword ptr [rbx]'],
+  ['66 0f 2e c1', 'ucomisd xmm0, xmm1'],
+  ['66 0f 2f 13', 'comisd xmm2, qword ptr [rbx]'],
+  ['0f 2e dc', 'ucomiss xmm3, xmm4'],
+  ['0f 2f 2e', 'comiss xmm5, dword ptr [rsi]'],
+  ['f2 0f 2a c0', 'cvtsi2sd xmm0, eax'],
+  ['f2 48 0f 2a 0b', 'cvtsi2sd xmm1, qword ptr [rbx]'],
+  ['f3 0f 2a d1', 'cvtsi2ss xmm2, ecx'],
+  ['f3 48 0f 2a d8', 'cvtsi2ss xmm3, rax'],
+  ['f2 0f 2c c1', 'cvttsd2si eax, xmm1'],
+  ['f2 48 0f 2c 13', 'cvttsd2si rdx, qword ptr [rbx]'],
+  ['f3 0f 2c c1', 'cvttss2si eax, xmm1'],
+  ['f3 48 0f 2d c1', 'cvtss2si rax, xmm1'],
+  ['f2 0f 2d 0e', 'cvtsd2si ecx, qword ptr [rsi]'],
+  ['f2 48 0f 2d c2', 'cvtsd2si rax, xmm2'],
   ['74 1e', 'jz .+0x20'],
   ['75 1e', 'jnz .+0x20'],
   ['72 ee', 'jb .-0x10'],
@@ -341,6 +369,17 @@ let seed32 = 1;
 const byte = () => { seed32 ^= seed32 << 13; seed32 ^= seed32 >>> 17; seed32 ^= seed32 << 5; return seed32 & 0xff; };
 const EDGES = [0n, 1n, 2n, 7n, 0x7fn, 0x80n, 0xffn, 0x7fffn, 0x8000n, 0xffffn, 0x7fffffffn, 0x80000000n, 0xffffffffn,
   0x7fffffffffffffffn, 0x8000000000000000n, 0xffffffffffffffffn, 0xffffffff80000000n];
+// Floats that take the special paths: zeros, infinities, NaNs (quiet, signalling,
+// negative), denormals, ties, and the edges of the integer conversions.
+const SPECIAL = {
+  8: [0n, 0x8000000000000000n, 0x3ff0000000000000n, 0xbff8000000000000n, 0x7ff0000000000000n, 0xfff0000000000000n,
+    0x7ff8000000000000n, 0x7ff0000000000001n, 0xfff8000000000123n, 1n, 0x800fffffffffffffn, 0x7fefffffffffffffn,
+    0x43e0000000000000n, 0xc3e0000000000000n, 0xc3e0000000000001n, 0x41e0000000000000n, 0xc1e0000000200000n, 0xc1e0000000000000n,
+    0x4004000000000000n, 0x400c000000000000n, 0xc004000000000000n, 0x3fb999999999999an],
+  4: [0n, 0x80000000n, 0x3f800000n, 0xbfc00000n, 0x7f800000n, 0xff800000n, 0x7fc00000n, 0x7f800001n, 0xffc00123n, 1n,
+    0x807fffffn, 0x7f7fffffn, 0x5f000000n, 0xdf000000n, 0x4f000000n, 0xcf000000n, 0x40200000n, 0x40600000n, 0xc0200000n, 0x3dcccccdn],
+};
+const special = (w) => SPECIAL[w][Number(rand64() % BigInt(SPECIAL[w].length))];
 const value = () => {
   const r = Number(rand64() & 3n);
   return r === 0 ? EDGES[Number(rand64() % BigInt(EDGES.length))] : r === 1 ? rand64() & 0xfn : rand64();
@@ -388,13 +427,21 @@ test('every lifted instruction matches the interpreter from random states', () =
       cpu.fsBase = BigInt(DATA);
       cpu.rip = at;
       for (const [a, n] of WINDOWS) mem.writeBytes(a, Uint8Array.from({ length: n }, byte));
+      // Floating point: special operands in most trials, and now and then an MXCSR that is not the default.
+      const w = /sd |sd2|2sd|sd$|ss |ss2|2ss|ss$/.test(text) ? (/sd/.test(text) ? 8 : 4) : 0;
+      if (w && trial % 4) {
+        const put = (bytes, off, v) => { for (let k = 0; k < w; k++) bytes[off + k] = Number((v >> BigInt(8 * k)) & 0xffn); };
+        for (let x = 0; x < 16; x++) put(cpu.xmm, 16 * x, special(w));
+        for (const a of [RBX, RSI]) { const b = new Uint8Array(w); put(b, 0, special(w)); mem.writeBytes(a, b); }
+      }
+      cpu.mxcsr = w && trial % 10 === 9 ? 0x1f80 | [0x2000, 0x4000, 0x6000, 0x8000, 0x40][trial % 5] : 0x1f80;
       const before = state(cpu, mem);
-      const regs = cpu.r.slice();
+      const regs = cpu.r.slice(), mxcsr = cpu.mxcsr;
       let fault = null;
       try { cpu.step(); } catch (e) { if (!(e instanceof Fault)) throw e; fault = e; }
       const want = state(cpu, mem);
       // Again from the same state, translated.
-      cpu.r = regs.slice(); cpu.rip = at; cpu.flags = before.flags; cpu.xmm.set(before.xmm);
+      cpu.r = regs.slice(); cpu.rip = at; cpu.flags = before.flags; cpu.xmm.set(before.xmm); cpu.mxcsr = mxcsr;
       WINDOWS.forEach(([a], k) => mem.writeBytes(a, before.windows[k]));
       const n = tr.enter(cpu, mem, 100);
       const got = state(cpu, mem);
