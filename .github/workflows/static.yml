@@ -43,14 +43,24 @@ jobs:
         run: |
           (sudo apt-get update -q || true) && sudo apt-get install -y -q busybox-static
           node tools/build-image.js
+      # Alpine's and Debian's, from the images CI runs the distribution cases from, for the page to offer.
+      - name: Build the distribution images
+        run: |
+          for d in alpine debian; do
+            docker build -q -t weblinux-$d -f test/images/$d.Dockerfile test/images
+            docker save weblinux-$d -o build/$d.tar
+            node tools/build-image.js --from build/$d.tar --out build/$d
+          done
       - name: Assemble the site
-        run: tools/build-site.sh _site
+        run: tools/build-site.sh _site build/alpine build/debian
       # Deploy only a site that works: the shell in Chromium, from these exact files.
       - name: The shell from the assembled site, in Chromium
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
           node tools/browser-shell.js --root _site
+          node tools/browser-shell.js --root _site --image build/alpine
+          node tools/browser-shell.js --root _site --image build/debian
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:

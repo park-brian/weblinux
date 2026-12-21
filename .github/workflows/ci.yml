@@ -101,9 +101,8 @@ jobs:
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/network.json
       - name: A package installed with the image's package manager, against Docker
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/packages.json
-      - name: The shell from the Alpine image in Chromium, installing a package through the relay and keeping it after a reload
-        if: matrix.distro == 'alpine'
+      - name: The shell from the image in Chromium; from Alpine's, a package installed through the relay is kept after a reload
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
-          node tools/browser-shell.js --image build/alpine --install jq --screenshot build/alpine-shell.png
+          node tools/browser-shell.js --image build/${{ matrix.distro }} ${{ matrix.distro == 'alpine' && '--install jq' || '' }}
