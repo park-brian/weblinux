@@ -77,8 +77,8 @@ numbers are taken by hand by opening the page.
   with no DOM, so Node tests cover it; the page only draws it.
 - Risks to watch: interpreter speed in Chromium (the page reports
   instructions per second; the shell should be at a prompt within a
-  second), and Chromium's trap handler crashing in this container (tests
-  launch with `--disable-features=WebAssemblyTrapHandler`).
+  second). (Chromium's trap handler once crashed in the development
+  container; the browser checks now run Chromium with default settings.)
 
 ## Milestone 3: baseline translator
 
@@ -443,7 +443,7 @@ milestone granularity and split when milestone 4 is done.
 ## Open items outside the steps
 
 - Run the milestone 0 experiments in Firefox and Safari by hand (`experiments/page.html`).
-- Check Chromium's WebAssembly trap handler on a normal machine: in this container it crashes the page.
+- AVX. The deployed page crashed with SIGILL on a VEX `vmovdqa` in `sh`'s start-up: the Pages job built its image on Ubuntu 26.04 (BusyBox 1.37) while CI tested Ubuntu 24.04's BusyBox 1.36. The Pages job now runs on 24.04 and deploys only after the browser check passes on the assembled site, then checks the live page. Whether 1.37 uses AVX unconditionally or after a CPUID check the interpreter answers wrongly is not known yet (the package could not be fetched from the development container); AVX in the interpreter is milestone 6's x86-64-v2 and later work, and the image should move to a BusyBox built here (below) so the runner's release no longer matters.
 - x87 per-instruction vectors (the driver must carry x87 state).
 - The terminal has no input method support (IME composition, phone keyboards) and draws wide characters (CJK, emoji) in one cell.
 - The deployed page ships Ubuntu's BusyBox binary (GPL-2.0). The page links to its source package; an image built from source here would remove the dependency on the distribution's build.
@@ -471,3 +471,4 @@ milestone granularity and split when milestone 4 is done.
 | 2026-12-21 | 3.8, 3.9, 3.10 | 10 | Regions tail-call each other through a per-address-space table and lookup cache. The page translates by default: lifting 2.5x faster, block counts on decoded instructions, threshold 100, so a short shell session takes as long as interpreted and long workloads keep their speedups. `web/embed.js` mounts the shell in any page, loadable from jsDelivr; checked from a second origin in CI. Milestone 3 done |
 | 2026-12-21 | 4.1 | 11 | Regions of up to 16 blocks that have run, looping inside WebAssembly within the budget, loading and storing only the registers they use; the region check follows the same blocks. Shell loop 48.8M instructions/s (2.3x after 3.8), gzip 116M/s (1.2x), sha256 unchanged |
 | 2026-12-21 | 4.2 | 12 | `rep movs` and `rep stos` as `memory.copy` and `memory.fill`: sha256 275M instructions/s (2.75x after 4.1), shell loop 69M/s (1.4x). Lazy flags were built and dropped: translated code is a small share of every benchmark's time, so they gained nothing |
+| 2026-12-21 | Page fix | 13 | The deployed page crashed: the Pages job built its image on Ubuntu 26.04, whose BusyBox uses AVX, while CI tested 24.04's. The Pages job now runs on 24.04, deploys only after the browser check passes on the exact site, and checks the live page after deploying; the browser checks run Chromium with default settings and take `--url` |

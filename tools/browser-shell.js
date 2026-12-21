@@ -2,12 +2,14 @@
 // Check the browser shell end to end: serve the repository, open the page in
 // Chromium, type commands and read the terminal's screen.
 //
-//   node tools/browser-shell.js [--screenshot FILE] [--root DIR] [--interpret] [--cross-origin]
+//   node tools/browser-shell.js [--screenshot FILE] [--root DIR | --url URL] [--interpret] [--cross-origin]
 //
 // --root serves another directory laid out like the repository, such as the
-// site the Pages workflow assembles. --interpret turns translation off.
+// site the Pages workflow assembles. --url checks a page that is already
+// served, such as the deployed one. --interpret turns translation off.
 // --cross-origin opens web/embed.html from a second origin, which loads the
 // engine and the image from the first, as a page does from a CDN.
+// Chromium runs with its default settings, as a visitor's browser does.
 // Needs build/image.tar (tools/build-image.js) and Playwright with Chromium.
 // Playwright is not a dependency of the project: the copy installed on the
 // machine (or by CI) is used.
@@ -23,15 +25,15 @@ const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null
 const shot = opt('--screenshot');
 const crossOrigin = args.includes('--cross-origin');
 const root = opt('--root') ? resolve(opt('--root')) + '/' : undefined;
-if (!existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image.tar'))) { console.error('build/image.tar is missing: run node tools/build-image.js'); process.exit(2); }
+const url = opt('--url');
+if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image.tar'))) { console.error('build/image.tar is missing: run node tools/build-image.js'); process.exit(2); }
 
 const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require(require.resolve('playwright', { paths: [process.cwd()] })); }
-const server = await serve({ port: 0, quiet: true, root });
+const server = url ? null : await serve({ port: 0, quiet: true, root });
 const host = crossOrigin ? await serve({ port: 0, quiet: true, root }) : server;
-// Chromium's WebAssembly trap handler crashes some sandboxed containers (see docs/plan/experiments.md).
-const browser = await playwright.chromium.launch({ args: ['--disable-features=WebAssemblyTrapHandler'] });
+const browser = await playwright.chromium.launch();
 const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
@@ -42,7 +44,7 @@ const fail = async (why) => {
   console.error(`FAIL: ${why}\n--- screen ---\n${await screen().catch(() => '(none)')}\n--- page errors ---\n${errors.join('\n')}`);
   if (shot) await page.screenshot({ path: shot });
   await browser.close();
-  server.close(); host.close();
+  server?.close(); host?.close();
   process.exit(1);
 };
 /** Wait until the screen matches, then return it. */
@@ -67,9 +69,9 @@ const run = async (cmd, ms) => {
 };
 
 const t0 = Date.now();
-const { port } = server.address();
-const engine = `http://127.0.0.1:${port}`;
-if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/build/image.tar`);
+const engine = url ? null : `http://127.0.0.1:${server.address().port}`;
+if (url) await page.goto(url);
+else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/build/image.tar`);
 else await page.goto(`${engine}/web/${args.includes('--interpret') ? '?translate=0' : ''}`);
 await until(/^~ [$#]$/m, 'the first prompt');
 const ready = Date.now() - t0;
@@ -104,5 +106,5 @@ if (errors.length) await fail('page errors');
 const speed = await page.evaluate(() => document.getElementById('speed')?.textContent ?? 'embedded');
 if (shot) await page.screenshot({ path: shot });
 await browser.close();
-server.close(); host.close();
+server?.close(); host?.close();
 console.log(`ok: prompt after ${ready} ms; pipeline, ls | wc, ^C, status and line editing checked (${speed})`);
