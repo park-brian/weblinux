@@ -95,6 +95,33 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 6.8 (2026-12-21)
+
+- **The survey found nothing missing.** A static Go program and the
+  runner's OpenJDK ran as they were: what the earlier steps added
+  (threads, futexes, signals with `sigaltstack` and `tgkill`, sparse
+  reservations, `madvise`) is what both runtimes need. Go
+  stops a goroutine that spins without calls by sending its thread
+  SIGURG, and the JVM writes its own code as it runs,
+  both of which already worked interpreted and translated.
+- **The cases.** `test/runtimes.json`: `test/programs/goroutines.go`
+  (goroutines over four threads, a channel, garbage collection with a
+  goroutine that must be preempted), `java -version`, and
+  `test/programs/Hello.java` (a thread, collections, streams and a
+  caught `NullPointerException`). `build-test-programs.sh` builds them
+  where Go and a JDK are installed, as on the CI runner, and CI runs them
+  translated with the region check.
+- **Dropping regions by page.** The JVM writes its code cache all the
+  time, and each store to a page with code dropped regions by scanning
+  every region of the address space: with 9,000 regions that was half
+  of a Java hello world's time. Regions are now indexed by page, and the
+  hello world takes 20 s instead of 42 (158M instructions; `java
+  -version` 52M in 5 s).
+- **Speed.** These programs run 3 to 8M instructions per second, slower
+  than C programs, because control passes between JavaScript and
+  WebAssembly often (about 200 instructions per region entry) and much
+  of the code runs few times.
+
 ### Notes from step 6.7 (2026-12-21)
 
 - **The instructions.** `src/x86/sse.js` gains SSE3 (`addsub`, horizontal
@@ -1163,8 +1190,8 @@ Milestone 6, split after a survey of real programs (notes below):
 | 6.5 Shared memory across processes | `MAP_SHARED` anonymous and file mappings (and so `/dev/shm`, `memfd_create`) seen by every process that maps them: as only one task runs at a time, shared pages are copied out of the memory of the process that last ran and into the next one's when the scheduler switches between them, and written to the file at `msync` and `munmap` | The shared mmap case; a C test of a counter shared by a parent and two children | done |
 | 6.6 Distribution images in CI | Alpine and Debian images with Python and git (`docker build` in CI, `docker save`, `build-image.js --from`), running the distribution cases from the image through the asynchronous loop | Those cases pass from both images in CI | done |
 | 6.7 x86-64-v2 | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT in the interpreter (then the lifter for the hot ones), advertised by CPUID; AVX stays unadvertised, and CPUID and XGETBV agree on it. Programs built for newer distribution baselines run | Lockstep vectors for every new form; BusyBox 1.37 (the page crash) runs | done |
-| 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | next |
-| 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | planned |
+| 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | done |
+| 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | next |
 
 | Milestone | Steps, in order |
 | --- | --- |
@@ -1227,3 +1254,4 @@ Milestone 6, split after a survey of real programs (notes below):
 | 2026-12-21 | 6.6 (first part) | 33 | Regions chain through one small function per table instead of each importing the table, which in V8 gave every instance its own copy of it: translating a Python import of 8,000 regions took 1.6 GB of heap, now 0.2 GB, and runs twice as fast |
 | 2026-12-21 | 6.6 | 34 | The distribution cases run from Alpine and Debian images in CI, against the same images in Docker: 30 of 30 on each, after fixing x87 in regions passed between address spaces and adding /dev/shm |
 | 2026-12-21 | 6.7 | 35 | SSE3, SSSE3, SSE4.1 and SSE4.2 in the interpreter, checked against 924 vectors from the processor, with the forms Python uses most lifted; CPUID advertises x86-64-v2, and BusyBox from Ubuntu 26.04 runs |
+| 2026-12-21 | 6.8 | 36 | Go and Java run as they were; their cases join CI, translated with the region check. Regions are dropped by page, which halves a Java hello world's time |

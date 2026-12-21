@@ -68,6 +68,7 @@ process.stderr.write(r.stderr);
 if (trace) for (const s of r.syscalls) console.error(formatSyscall(s));
 for (const c of r.crashes) console.error(`[wl] ${c.text}`);
 if (r.error && !r.crashes.length) console.error(`[wl] ${r.signal}: ${r.error}`);
+if (r.timedOut) console.error(`[wl] stopped after ${r.instructions.toLocaleString()} instructions, the budget`);
 if (stats || r.error) console.error(`[wl] ${r.instructions.toLocaleString()} instructions in ${ms.toFixed(0)} ms (${(r.instructions / ms / 1000).toFixed(2)} M/s)${Object.keys(r.unknownSyscalls).length ? ', unknown syscalls ' + JSON.stringify(r.unknownSyscalls) : ''}`);
 process.exit(r.status ?? 128 + (SIGNAL_NUMBERS[r.signal] ?? 1));
 }
