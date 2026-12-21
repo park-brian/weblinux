@@ -34,6 +34,8 @@ jobs:
           node tools/verify-run.js --translate --check --threshold 2 --memory pool test/cases.json
       - name: Programs from the runner's distribution (Python, git, perl), translated
         run: node tools/verify-run.js --translate --memory pool test/distro.json
+      - name: Names through the kernel's DNS server, from the runner's resolver
+        run: node tools/verify-run.js --async --translate --memory pool test/network.json
       - name: Go and Java (the runner's toolchains), translated, with the region check
         run: |
           go version && java -version 2>&1 | head -1

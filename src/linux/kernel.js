@@ -20,6 +20,7 @@
 
 import { procRoot } from './procfs.js';
 import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
+import { DnsServer, RESOLVER, RESOLV_CONF } from './dns.js';
 import { Socket, Ports, NOWHERE, connectPair, encodeAddress, decodeAddress, isLocal, sourceFor, isSocketNode, S_IFSOCK, QUEUE_BYTES, AF_UNIX, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
 import { SharedPages, fileShared } from '../shared.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
@@ -79,7 +80,7 @@ export const SYSCALL_NAMES = {
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
   273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
-  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 324: 'membarrier', 332: 'statx',
+  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 299: 'recvmmsg', 302: 'prlimit64', 307: 'sendmmsg', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 324: 'membarrier', 332: 'statx',
   334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
 
@@ -150,8 +151,10 @@ export class Kernel {
    * @param {(opts: {low?: boolean, exe?: string}) => Memory} [opts.createMemory]
    * @param {boolean|Translator} [opts.translate] run hot blocks as WebAssembly (with a WebAssembly memory back end)
    * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
+   * @param {(name: string, type: 'A'|'AAAA') => string[]|null|Promise<string[]|null>} [opts.resolve] name resolution for the guest (dns.js);
+   *   without it, only /etc/hosts and the lower filesystem's resolver configuration apply
    */
-  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false }) {
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null }) {
     this.recordRoundTrip = recordRoundTrip;
     this.translator = translate === true ? new Translator() : translate || null;
     this.wallClock = now;
@@ -186,6 +189,12 @@ export class Kernel {
     this.futexWaiters = new Map();
     this.unixNames = new Map(); // abstract socket name -> listening or bound socket
     this.ports = new Ports();   // internet sockets, by protocol and port
+    if (resolve) {
+      this.ports.bind(new DnsServer(this, resolve), RESOLVER);
+      if (!this.fs.walk('/etc', false).node) this.fs.mkdir('/etc', 0o755);
+      if (this.fs.walk('/etc/resolv.conf', false).node) this.fs.unlink('/etc/resolv.conf'); // often a link, on the host
+      this.fs.create('/etc/resolv.conf', 0o644).write(0, new TextEncoder().encode(RESOLV_CONF));
+    }
     this.boot = this.now();
     /** Called on every change that may unblock a task (the engine's wake). */
     this.onChange = null;
@@ -498,9 +507,10 @@ export class Kernel {
       }
       if (!ran && this.events === events) {
         const next = this.nextDeadline();
-        // Everything waits. With a real clock the host calls again at the
-        // deadline or on input; otherwise time jumps to the deadline.
-        if (realTime || next === Infinity) return { timedOut: false, deadlock: next === Infinity, idle: true, deadline: next };
+        // Everything waits. With a real clock, or while the host works on
+        // something a task waits for (a fetch, a name), the host calls again
+        // at the deadline or on a change; otherwise time jumps to the deadline.
+        if (realTime || this.pending > 0 || next === Infinity) return { timedOut: false, deadlock: next === Infinity, idle: true, deadline: next };
         if (next > this.now()) this.skew += next - this.now();
       }
     }
@@ -946,6 +956,8 @@ export class Kernel {
       case 45: return this.sysRecvfrom(this.argInt(0), this.argPtr(1), this.argNum(2), this.argInt(3), this.argPtr(4), this.argPtr(5));
       case 46: return this.sysSendmsg(this.argInt(0), this.argPtr(1), this.argInt(2));
       case 47: return this.sysRecvmsg(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 299: return this.mmsg(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3), (fd, m, f) => this.sysRecvmsg(fd, m, f));
+      case 307: return this.mmsg(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3), (fd, m, f) => this.sysSendmsg(fd, m, f));
       case 48: { const how = this.argInt(1); if (how < 0 || how > 2) throw errno(E.EINVAL); this.socket(this.argInt(0)).shutdown(how); return 0; }
       case 49: return this.sysBind(this.argInt(0), this.argPtr(1), this.argInt(2));
       case 50: return this.sysListen(this.argInt(0));
@@ -2118,6 +2130,27 @@ export class Kernel {
     dv.setInt32(48, msgFlags, true);
     this.copyOut(msgPtr, b);
     return flags & 0x20 && m.size !== undefined ? m.size : m.data.length;
+  }
+
+  /**
+   * sendmmsg and recvmmsg: `one` for each mmsghdr (a msghdr and its msg_len)
+   * while it succeeds, waiting only for the first (as with MSG_WAITFORONE:
+   * a wait after some went would run the call again from the start).
+   * Returns how many went, or the first one's error.
+   */
+  mmsg(fd, vec, n, flags, one) {
+    let done = 0;
+    for (; done < Math.min(n, 1024); done++) {
+      let len;
+      try {
+        len = one(fd, vec + 64 * done, done ? flags | 0x40 /* MSG_DONTWAIT */ : flags);
+      } catch (e) {
+        if (done && (e === BLOCK || e instanceof Errno)) break;
+        throw e;
+      }
+      this.copyOut(vec + 64 * done + 56, u32le(len));
+    }
+    return done;
   }
 
   sysGetsockopt(fd, level, opt, val, lenPtr) {
