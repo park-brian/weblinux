@@ -231,7 +231,7 @@ export class WasmMemory extends Memory {
     }
   }
 
-  /** Grow the memory to cover every mapping (translated code does not check against its end). */
+  /** Grow the memory to cover every accessible mapping, so its pages are always present. */
   cover() {
     if (!this.resident) return;
     let end = 0;

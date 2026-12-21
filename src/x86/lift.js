@@ -38,7 +38,8 @@ const F = 17;                     // flags, i32
 const A = 18, B = 19, RES = 20, ADDR = 21, T = 22, RIP = 23; // i64
 const RET = 24;                   // i32, the return value
 const SPAN = 25;                  // i64, addresses [lo, lo + SPAN) are in range
-const LOCALS = [...Array(16).fill('i64'), 'i32', 'i64', 'i64', 'i64', 'i64', 'i64', 'i64', 'i32', 'i64'];
+const OVF = 26;                   // i32, imul's overflow
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32'];
 
 /**
  * Whether an instruction transfers control, so the next one starts a block.
@@ -161,30 +162,39 @@ class Lifter {
     this.c.i64Const(rip).localSet(RIP).i32Const((done << 2) | status).localSet(RET).br(this.depth);
   }
 
+  /** Exit before this instruction, with `status`, if the i32 on the stack is true. */
+  exitIf(status) {
+    this.c.if();
+    this.depth++;
+    this.exit(this.rip, this.k, status);
+    this.depth--;
+    this.c.end();
+  }
+
   /** Exit with FAULT, before this instruction, if [ADDR, ADDR + size) is out of range. */
   check(size) {
+    this.c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).i64Const(size).op(OP.i64_sub).op(OP.i64_gt_u);
+    this.exitIf(EXIT.FAULT);
+  }
+
+  /** Push the memory operand's offset (without a segment base), as lea computes it. */
+  offset(insn) {
     const c = this.c;
-    c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).i64Const(size).op(OP.i64_sub).op(OP.i64_gt_u).if();
-    this.depth++;
-    this.exit(this.rip, this.k, EXIT.FAULT);
-    this.depth--;
-    c.end();
+    if (insn.adsize) unsupported();
+    if (insn.ripRel) { c.i64Const(BigInt(this.next) + BigInt(insn.disp)); return; }
+    c.i64Const(insn.disp);
+    if (insn.base >= 0) c.localGet(G(insn.base)).op(OP.i64_add);
+    if (insn.index >= 0) {
+      c.localGet(G(insn.index));
+      if (insn.scale) c.i64Const(insn.scale).op(OP.i64_shl);
+      c.op(OP.i64_add);
+    }
   }
 
   /** Compute the memory operand's address into ADDR and check it for `size` bytes. */
   ea(insn, size) {
     const c = this.c;
-    if (insn.adsize) unsupported();
-    if (insn.ripRel) c.i64Const(BigInt(this.next) + BigInt(insn.disp));
-    else {
-      c.i64Const(insn.disp);
-      if (insn.base >= 0) c.localGet(G(insn.base)).op(OP.i64_add);
-      if (insn.index >= 0) {
-        c.localGet(G(insn.index));
-        if (insn.scale) c.i64Const(insn.scale).op(OP.i64_shl);
-        c.op(OP.i64_add);
-      }
-    }
+    this.offset(insn);
     if (insn.seg === 'fs' || insn.seg === 'gs') c.localGet(REC).mem('i64_load', insn.seg === 'fs' ? R.FS_BASE : R.GS_BASE).op(OP.i64_add);
     c.localSet(ADDR);
     this.check(size);
@@ -343,8 +353,8 @@ class Lifter {
     };
     this.setReg(dst, size, insn, () => c.localGet(RES));
     overflow();
-    c.localSet(RET); // scratch: the overflow bit
-    this.shiftFlags(size, () => c.localGet(RET), () => c.localGet(RET));
+    c.localSet(OVF);
+    this.shiftFlags(size, () => c.localGet(OVF), () => c.localGet(OVF));
   }
 
   /** Push `v` to the stack (the address checked first, then RSP changes). */
@@ -358,13 +368,9 @@ class Lifter {
 
   /** A control transfer to the i64 `target()` pushes: exits with FALLBACK at this instruction if it is not a user address. */
   jumpTo(target) {
-    const c = this.c;
     target();
-    c.localTee(RIP).i64Const(USER_LIMIT).op(OP.i64_ge_u).if();
-    this.depth++;
-    this.exit(this.rip, this.k, EXIT.FALLBACK);
-    this.depth--;
-    c.end();
+    this.c.localTee(RIP).i64Const(USER_LIMIT).op(OP.i64_ge_u);
+    this.exitIf(EXIT.FALLBACK);
   }
 
   /** A relative jump target, known when lifting. */
@@ -372,6 +378,13 @@ class Lifter {
     const t = BigInt(this.next) + insn.imm;
     if (t < 0n || t >= USER_LIMIT) unsupported();
     return t;
+  }
+
+  /** A conditional branch: RIP is the target or the next instruction. */
+  jcc(insn, cc) {
+    this.c.i64Const(this.rel(insn)).i64Const(this.next);
+    this.cond(cc);
+    this.c.op(OP.select).localSet(RIP);
   }
 
   // ---- instructions ----
@@ -444,13 +457,8 @@ class Lifter {
         return;
       }
       case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
-      case 0x78: case 0x79: case 0x7a: case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: {
-        const t = this.rel(insn);
-        c.i64Const(t).i64Const(this.next);
-        this.cond(op & 15);
-        c.op(OP.select).localSet(RIP);
-        return;
-      }
+      case 0x78: case 0x79: case 0x7a: case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f:
+        return this.jcc(insn, op & 15);
       case 0x80: case 0x81: case 0x83: {
         const size = op === 0x80 ? 1 : sz;
         const aop = insn.reg & 7;
@@ -497,17 +505,8 @@ class Lifter {
         return;
       }
       case 0x8d: { // lea
-        if (insn.mod === 3 || insn.adsize) unsupported();
-        this.setReg(insn.reg, sz, insn, () => {
-          if (insn.ripRel) { c.i64Const(BigInt(this.next) + BigInt(insn.disp)); return; }
-          c.i64Const(insn.disp);
-          if (insn.base >= 0) c.localGet(G(insn.base)).op(OP.i64_add);
-          if (insn.index >= 0) {
-            c.localGet(G(insn.index));
-            if (insn.scale) c.i64Const(insn.scale).op(OP.i64_shl);
-            c.op(OP.i64_add);
-          }
-        });
+        if (insn.mod === 3) unsupported();
+        this.setReg(insn.reg, sz, insn, () => this.offset(insn));
         return;
       }
       case 0x90:
@@ -580,9 +579,8 @@ class Lifter {
             d.write(() => c.localGet(RES));
             return;
         }
-        unsupported();
+        return unsupported(); // mul, imul, div, idiv
       }
-      // eslint-disable-next-line no-fallthrough
       case 0xfe: case 0xff: {
         const r = insn.reg & 7;
         const size = op === 0xfe ? 1 : sz;
@@ -617,7 +615,7 @@ class Lifter {
           this.push(() => c.localGet(T));
           return;
         }
-        unsupported();
+        return unsupported();
       }
     }
     unsupported();
@@ -679,13 +677,7 @@ class Lifter {
       this.setReg(insn.reg, sz, insn, () => { s.read(); this.getReg(insn.reg, sz, insn); this.cond(op & 15); c.op(OP.select); });
       return;
     }
-    if (op >= 0x80 && op <= 0x8f) {
-      const t = this.rel(insn);
-      c.i64Const(t).i64Const(this.next);
-      this.cond(op & 15);
-      c.op(OP.select).localSet(RIP);
-      return;
-    }
+    if (op >= 0x80 && op <= 0x8f) return this.jcc(insn, op & 15);
     if (op >= 0x90 && op <= 0x9f) {
       const d = this.rm(insn, 1);
       d.prepare();

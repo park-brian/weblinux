@@ -9,33 +9,30 @@
 //
 // enter() copies the CPU's registers into the task record and calls regions
 // back to back while the next rip has one, copying the record back only when
-// it stops: at a block without a region, an exit before a faulting or
-// unhandled instruction, or the end of the budget. Only the WebAssembly
+// it stops: at a block without a region, an exit before an instruction the
+// interpreter must run, or the end of the budget. Only the WebAssembly
 // memory back end can run translated code; with the sparse one the
 // interpreter runs everything.
 
-import { liftBlock, endsBlock } from './x86/lift.js';
-import { R, EXIT, recordOffset } from './x86/record.js';
-
-export { endsBlock };
+import { liftBlock } from './x86/lift.js';
+import { EXIT, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 
 /** Compiled modules by key, shared by every address space and translator. */
 const modules = new Map();
 
-/** One address space's regions: instances on its memory, and execution counts. */
+/** One address space's regions and execution counts. memory.js calls drop() when code changes. */
 class Regions {
   constructor(mem) {
-    this.space = mem.space;
+    this.space = mem.space; // instances are bound to this memory
     this.imports = { m: { mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit) } };
-    this.run = new Map();    // rip -> exported function
-    this.len = new Map();    // rip -> bytes the region covers
+    this.run = new Map();    // rip -> { fn, len }
     this.counts = new Map(); // rip -> executions so far; -1 once lifting failed
   }
 
   /** Drop regions overlapping [start, end). */
   drop(start, end) {
-    for (const [rip, len] of this.len) {
-      if (rip < end && rip + len > start) { this.run.delete(rip); this.len.delete(rip); this.counts.delete(rip); }
+    for (const [rip, r] of this.run) {
+      if (rip < end && rip + r.len > start) { this.run.delete(rip); this.counts.delete(rip); }
     }
   }
 }
@@ -47,80 +44,59 @@ export class Translator {
    */
   constructor({ threshold = 50 } = {}) {
     this.threshold = threshold;
-    this.stats = { lifted: 0, compiled: 0, instances: 0, failed: 0, entries: 0, insns: 0 };
+    this.stats = { lifted: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
   }
 
   /** Whether this address space can run translated code. */
   static supports(mem) { return !!mem.space; }
 
-  /** The region at rip, translating it if this execution makes it hot; null if it has none yet. */
-  region(cpu, mem, regions, rip) {
-    const fn = regions.run.get(rip);
-    if (fn) return fn;
+  /** The region at rip, translating it if this execution makes it hot; null if it has none. */
+  region(cpu, regions, rip) {
+    const r = regions.run.get(rip);
+    if (r) return r.fn;
     const n = (regions.counts.get(rip) ?? 0) + 1;
     if (n <= 0) return null;
     regions.counts.set(rip, n);
-    if (n < this.threshold) return null;
-    return this.translate(cpu, mem, regions, rip);
+    return n < this.threshold ? null : this.translate(cpu, regions, rip);
   }
 
-  translate(cpu, mem, regions, rip) {
-    const block = liftBlock(rip, (at) => {
-      // Stay on decoded, fetchable code; a block never runs into a page it cannot read.
-      try { return cpu.fetch(at); } catch { return null; }
-    });
+  translate(cpu, regions, rip) {
+    // Lifting stops at code that cannot be fetched.
+    const block = liftBlock(rip, (at) => { try { return cpu.fetch(at); } catch { return null; } });
     if (!block) { regions.counts.set(rip, -1); this.stats.failed++; return null; }
-    this.stats.lifted++;
     let mod = modules.get(block.key);
-    if (!mod) {
-      mod = new WebAssembly.Module(block.bytes);
-      modules.set(block.key, mod);
-      this.stats.compiled++;
-    }
+    if (!mod) { modules.set(block.key, mod = new WebAssembly.Module(block.bytes)); this.stats.compiled++; }
     const fn = new WebAssembly.Instance(mod, regions.imports).exports.run;
-    this.stats.instances++;
-    regions.run.set(rip, fn);
-    regions.len.set(rip, block.len);
+    regions.run.set(rip, { fn, len: block.len });
+    this.stats.lifted++;
     return fn;
   }
 
   /**
    * Run translated regions from cpu.rip, if it has one (or just became hot),
-   * for at most about `budget` instructions. Returns the instructions run; 0
-   * means the interpreter runs the next instruction. Afterwards the
-   * interpreter always runs at least one instruction before entering again,
-   * so an exit before a faulting instruction makes progress.
+   * for at most about `budget` instructions, and return how many ran. The
+   * interpreter then runs at least one instruction before entering again,
+   * so an exit before an instruction it must run makes progress.
    */
   enter(cpu, mem, budget) {
     let regions = mem.regions;
-    if (!regions || regions.space !== mem.space) regions = mem.regions = new Regions(mem);
-    let fn = this.region(cpu, mem, regions, cpu.rip);
+    if (regions?.space !== mem.space) regions = mem.regions = new Regions(mem); // new, or moved by expand()
+    let fn = this.region(cpu, regions, cpu.rip);
     if (!fn) return 0;
     mem.activate();
     const { u8, base } = mem.runtimeArea();
-    const off = base + recordOffset(0);
     const dv = new DataView(u8.buffer);
-    for (let i = 0; i < 16; i++) dv.setBigUint64(off + R.GPR + 8 * i, cpu.r[i], true);
-    dv.setUint32(off + R.RIP, cpu.rip % 0x100000000, true);
-    dv.setUint32(off + R.RIP + 4, Math.floor(cpu.rip / 0x100000000), true);
-    dv.setUint32(off + R.FLAGS, cpu.flags, true);
-    dv.setUint32(off + R.FLAGS + 4, 0, true);
-    dv.setBigUint64(off + R.FS_BASE, cpu.fsBase, true);
-    dv.setBigUint64(off + R.GS_BASE, cpu.gsBase, true);
+    const off = base + recordOffset(0);
+    writeRegisters(cpu, dv, off);
     let n = 0;
-    this.stats.entries++;
     for (;;) {
       const ret = fn(off);
       n += ret >>> 2;
-      if ((ret & 3) !== EXIT.NEXT || n >= budget) break;
-      const rip = dv.getUint32(off + R.RIP, true) + dv.getUint32(off + R.RIP + 4, true) * 0x100000000;
-      fn = this.region(cpu, mem, regions, rip);
-      if (!fn) break;
+      if ((ret & 3) !== EXIT.NEXT || n >= budget || !(fn = this.region(cpu, regions, recordRip(dv, off)))) break;
     }
-    for (let i = 0; i < 16; i++) cpu.r[i] = dv.getBigUint64(off + R.GPR + 8 * i, true);
-    cpu.rip = dv.getUint32(off + R.RIP, true) + dv.getUint32(off + R.RIP + 4, true) * 0x100000000;
-    cpu.flags = dv.getUint32(off + R.FLAGS, true);
+    readRegisters(cpu, dv, off);
     cpu.insnCount += n;
+    this.stats.entries++;
     this.stats.insns += n;
     return n;
   }

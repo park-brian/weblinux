@@ -29,7 +29,8 @@ import { Vfs, normalize } from './vfs.js';
 import { Tty, TtyFile } from './tty.js';
 import { crashReport } from './diagnostics.js';
 import { writeRecord, readRecord, recordOffset } from '../x86/record.js';
-import { Translator, endsBlock } from '../translate.js';
+import { Translator } from '../translate.js';
+import { endsBlock } from '../x86/lift.js';
 
 export { Errno } from './files.js';
 export const { SIGNAL_NAMES } = S;
@@ -488,7 +489,10 @@ export class Kernel {
         // instruction: a blocked call that is retried and blocks again would
         // swap for nothing. (Translated code activates it on entry.)
         if (i === 1) mem.activate?.();
-        if (tr && atStart && (i += tr.enter(cpu, mem, budget - i)) >= budget) break;
+        if (tr && atStart) {
+          i += tr.enter(cpu, mem, budget - i);
+          if (i >= budget) break;
+        }
         const insn = cpu.step();
         if (tr) atStart = insn.ends ??= endsBlock(insn);
       }

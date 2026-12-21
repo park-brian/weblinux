@@ -279,14 +279,17 @@ test('a block runs to its control transfer; regions chain', () => {
   assert.equal(tr.stats.entries, 1);
 });
 
-test('regions are dropped when their code is written by the interpreter or unmapped', () => {
+test('regions are dropped when their code is unmapped or written', () => {
   const mem = setup();
   mem.writeBytes(CODE, Uint8Array.of(0x48, 0xff, 0xc0, 0xcc)); // inc rax
   const cpu = new CPU(mem);
   const tr = new Translator({ threshold: 1 });
-  cpu.rip = CODE;
-  assert.equal(tr.enter(cpu, mem, 10), 1);
+  const enter = () => { cpu.rip = CODE; return tr.enter(cpu, mem, 10); };
+  assert.equal(enter(), 1);
   assert.equal(mem.regions.run.size, 1);
-  mem.flushCode(CODE, CODE + 4096);
+  mem.flushCode(CODE, CODE + 4096); // munmap, mprotect
+  assert.equal(mem.regions.run.size, 0);
+  assert.equal(enter(), 1);
+  mem.onCodeWrite(CODE / 4096);     // an interpreted store to the page
   assert.equal(mem.regions.run.size, 0);
 });
