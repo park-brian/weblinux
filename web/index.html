@@ -19,7 +19,8 @@
 <div id="status"><span id="msg">starting</span><span id="speed"></span><a href="https://github.com/park-brian/weblinux">weblinux</a><a href="https://launchpad.net/ubuntu/+source/busybox">BusyBox source (GPL-2.0)</a></div>
 <script type="module">
   // ?image=URL loads another image; ?translate=0 runs everything in the interpreter;
-  // ?relay=URL lets the guest connect out through a relay (node tools/serve.js --relay serves one at /relay).
+  // ?relay=URL lets the guest connect out through a relay (node tools/serve.js --relay serves one at /relay);
+  // ?reset=1 forgets the files that earlier visits changed.
   import { mount } from './embed.js';
 
   const params = new URLSearchParams(location.search);
@@ -29,6 +30,7 @@
     image: params.get('image') ?? '../build/image/',
     translate: params.get('translate') !== '0',
     relay: params.get('relay'),
+    reset: params.get('reset') === '1',
     onStatus: (text) => { msg.textContent = text; },
     onExit: () => { msg.textContent = 'the shell exited: reload to start again'; },
     onCrash: (report) => {

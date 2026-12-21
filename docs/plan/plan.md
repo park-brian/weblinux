@@ -95,6 +95,45 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 7.4 (2026-12-21)
+
+- **A difference, not a log.** The writable filesystem (vfs.js) already
+  keeps every change in memory over the read-only image, so the overlay
+  is the difference between the two, taken when it is saved
+  (`src/linux/overlay.js`): `changes(vfs)` walks only the entries
+  programs touched and lists, parents first, each one that differs from
+  the image and each image entry that is gone; `restore` puts them over
+  a fresh tree before the shell starts. Nothing in the kernel or the
+  filesystem changed, and there are no whiteout files: a removed entry
+  is an entry of the index.
+- **What is written.** An index (JSON) and one blob for each file whose
+  contents are the session's own, written again only when its size or
+  time changed; blobs no longer named are deleted after the index is
+  written. A file renamed but never written is a reference to where it
+  was in the image, not a copy, so moving a large file costs nothing.
+  `/proc`, `/dev`, `/sys`, `/tmp` and `/run` are not kept.
+- **When.** The worker saves at most every two seconds while the shell
+  waits (`engine.waiting`), and only when the index differs from the
+  last one: what is saved is taken before the first write, so the guest
+  can run during it. A change made in the two seconds before the tab
+  closes can be lost.
+- **Where.** `web/overlay-store.js`: a directory of the origin-private
+  file system for each image, since an overlay means nothing over
+  another image's files. `?reset=1` (`reset` in `mount`) empties it
+  first. Tabs of the same image do not share a session: the last to
+  save wins.
+- **Limits.** Contents are read back whole when the page starts, which
+  is fine for the configuration and small packages of 7.5 but would not
+  be for gigabytes; hard links between changed files come back as
+  separate files.
+- **Checks.** `test/overlay.test.js` saves a session's writes, new
+  files, removals, renames of a file and of a whole directory,
+  directories made and removed, symbolic links and mode changes, and
+  compares the tree it puts back; a second save writes nothing, and a
+  later one only the file that changed. The browser check makes,
+  moves, removes and changes files, reloads, sees them, and sees them
+  gone after `?reset=1`.
+
 ### Notes from step 7.3 (2026-12-21)
 
 - **One function out.** The kernel takes `connect(address, events)`
@@ -1348,8 +1387,8 @@ Milestone 7, split after milestone 6 (review below):
 | 7.1 Loopback sockets | `AF_INET` and `AF_INET6` stream and datagram sockets inside the kernel, on the socket of 6.4: ports with ephemeral ones, `127.0.0.0/8`, `::1` and the wildcard addresses, an IPv6 wildcard listener taking IPv4 connections unless `IPV6_V6ONLY`, `sockaddr_in` and `sockaddr_in6` in every call, a non-blocking connect that reports `EINPROGRESS`, and the TCP and IP socket options programs set. A connection anywhere else fails with `ENETUNREACH` until 7.3 | A C test (TCP and UDP over IPv4 and IPv6, dual stack, refused connections, names); Python's `http.server` with `urllib`, and an asyncio TCP echo, from the host and both images | done |
 | 7.2 Name resolution | The kernel answers DNS queries sent to the resolver address it puts in the guest's `/etc/resolv.conf` (UDP and TCP), from a `resolve(name, type)` the embedder gives: DNS over HTTPS in the page, the host's resolver in Node | `getent hosts`, Python's `getaddrinfo` and BusyBox `nslookup` against a resolver stub in tests, and against the real one in CI | done |
 | 7.3 Relay | A connection to any other address goes through a `connect(host, port)` the embedder gives, as a byte stream: a WebSocket to the relay in the page (the development server has one, with an allow list), a TCP socket in Node. Connecting blocks in the asynchronous loop | `curl` and `git clone` over HTTPS from the images in CI through the development server's relay; the browser check fetches a page through it | done |
-| 7.4 Persistent overlay | Writes to an image's files go to an overlay in origin-private storage (copy-up on first write, whiteouts for deletions, metadata changes), read back after a reload; a page setting clears it | The browser check writes, renames and deletes files, reloads, and sees the changes; a reset clears them | next |
-| 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | planned |
+| 7.4 Persistent overlay | What the session changed in an image's files (contents, new and removed entries, renames, metadata) is kept in origin-private storage, written while the shell waits, and put back over the image after a reload; `?reset=1` forgets it | The browser check writes, moves, removes and changes files, reloads, and sees the changes; a reset clears them | done |
+| 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | next |
 
 ## Open items outside the steps
 
@@ -1413,3 +1452,4 @@ Milestone 7, split after milestone 6 (review below):
 | 2026-12-21 | 7.1 | 38 | Internet sockets inside the guest: TCP and UDP over IPv4 and IPv6 loopback, with dual stack; Python's http.server, asyncio TCP and UDP run from the host and the images |
 | 2026-12-21 | 7.2 | 39 | A DNS server in the kernel answers the guest from DNS over HTTPS in the page and the host's resolver in Node; `sendmmsg` and `recvmmsg` |
 | 2026-12-21 | 7.3 | 40 | TCP out of the guest through the embedder: the host's network in Node, a WebSocket relay in the development server for the page; HTTPS, curl and git clone from the host and both images in CI |
+| 2026-12-21 | 7.4 | 41 | The files a session changes are kept in the browser for each image and put back after a reload, written while the shell waits; `?reset=1` forgets them |

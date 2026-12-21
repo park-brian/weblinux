@@ -9,8 +9,8 @@
 // served, such as the deployed one. --interpret turns translation off.
 // --cross-origin opens web/embed.html from a second origin, which loads the
 // engine and the image from the first, as a page does from a CDN.
-// Translated, the page is then reloaded, to check that it starts with the
-// translations the first visit kept (web/translation-cache.js). Served here,
+// The page is then reloaded, to check that it starts with the files and,
+// translated, the translations the first visit kept. Served here,
 // the page also has the server's relay, and the shell fetches a page from
 // this machine through it (step 7.3).
 // Chromium runs with its default settings, as a visitor's browser does.
@@ -111,28 +111,48 @@ if (server && !crossOrigin) {
   if (!/^<!doctype html>$/m.test(s)) await fail('a page fetched through the relay');
 }
 if (errors.length) await fail('page errors');
+const speed = await page.evaluate(() => document.getElementById('speed')?.textContent ?? 'embedded');
 
-// Translations are kept between visits: once those of this one are saved, a
-// reload loads them and lifts few itself. An image with translations
+// Files and translations are kept between visits. Files the shell changed
+// are there after a reload (web/overlay-store.js), and gone after one with
+// ?reset=1. Once the translations of this visit are saved, a reload loads
+// them and lifts few itself; an image with translations
 // (tools/build-translations.js) gives them to the first visit.
 let cache = '';
-if (!crossOrigin && !args.includes('--interpret')) {
+if (!crossOrigin) {
   const stats = () => page.evaluate(() => window.stats);
+  const was = (await stats()).stored;
+  await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/hostname');
+  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -c -e motd -e shells) $(stat -c %a /etc/hostname) $(test -s /root/kept/motd && echo moved)';
   const end = Date.now() + 15000;
+  const translated = !args.includes('--interpret');
   const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image/translations'));
   let m;
-  while (!((m = await stats()) && m.saved >= m.lifted && (m.prebuilt || !prebuilt))) { if (Date.now() > end) await fail(`translations not saved or loaded: ${JSON.stringify(m)}`); await page.waitForTimeout(100); }
+  while (!((m = await stats()) && m.stored > was && (!translated || (m.saved >= m.lifted && (m.prebuilt || !prebuilt))))) {
+    if (Date.now() > end) await fail(`files or translations not kept: ${JSON.stringify(m)}`);
+    await page.waitForTimeout(100);
+  }
   const first = m;
   const t1 = Date.now();
   await page.reload();
   await until(/^~ [$#]$/m, 'the first prompt after a reload');
   const again = Date.now() - t1;
-  while (!(m = await stats())) await page.waitForTimeout(100);
-  if (m.cached < first.saved || m.lifted * 4 > first.lifted) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
-  cache = `; ${first.prebuilt} translations from the image, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
+  await page.click('#term');
+  if (!/^kept 0 600 moved$/m.test(await run(check))) await fail('files changed before the reload');
+  if (translated) {
+    while (!(m = await stats())) await page.waitForTimeout(100);
+    if (m.cached < first.saved || m.lifted * 4 > first.lifted) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
+    cache = `; ${first.prebuilt} translations from the image, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
+  }
+  const reset = new URL(page.url());
+  reset.searchParams.set('reset', '1');
+  await page.goto(reset.href);
+  await until(/^~ [$#]$/m, 'the first prompt after a reset');
+  await page.click('#term');
+  if (!/^2 644$/m.test(await run(check))) await fail('files after a reset');
+  cache = `; ${first.kept} changed files and directories kept for a reload and forgotten by a reset${cache}`;
 }
 
-const speed = await page.evaluate(() => document.getElementById('speed')?.textContent ?? 'embedded');
 if (shot) await page.screenshot({ path: shot });
 await browser.close();
 server?.close(); host?.close();

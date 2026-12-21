@@ -32,13 +32,14 @@ const STYLE = `
  * @param {string|URL} [opts.image] the image's URL
  * @param {boolean} [opts.translate] run hot code as WebAssembly (default true)
  * @param {string|URL} [opts.relay] a WebSocket relay for connections out of the guest (tools/serve.js --relay); without one they fail
+ * @param {boolean} [opts.reset] forget the files that earlier visits changed (they are kept in the browser, for each image)
  * @param {(text: string) => void} [opts.onStatus] progress and errors
  * @param {(stats: {instructions: number, translated: number, ms: number}) => void} [opts.onStats] every half second while it runs
  * @param {(report: object) => void} [opts.onCrash] a process was killed by a signal (src/linux/diagnostics.js)
  * @param {(result: object) => void} [opts.onExit] the shell exited
  * @returns {{term: Terminal, worker: Worker, stop(): void}}
  */
-export function mount(element, { image = DEFAULT_IMAGE, translate = true, relay = null, onStatus = () => {}, onStats = () => {}, onCrash = (r) => console.error(r.text), onExit = () => {} } = {}) {
+export function mount(element, { image = DEFAULT_IMAGE, translate = true, relay = null, reset = false, onStatus = () => {}, onStats = () => {}, onCrash = (r) => console.error(r.text), onExit = () => {} } = {}) {
   if (!document.getElementById('weblinux-style')) {
     const style = Object.assign(document.createElement('style'), { id: 'weblinux-style', textContent: STYLE });
     document.head.append(style);
@@ -56,7 +57,7 @@ export function mount(element, { image = DEFAULT_IMAGE, translate = true, relay 
     else if (m.type === 'exit') onExit(m.result);
   };
   worker.onerror = (e) => onStatus(`the engine failed to start: ${e.message ?? e}`);
-  worker.postMessage({ type: 'start', image: new URL(image, location.href).href, translate, relay: relay && new URL(relay, location.href).href.replace(/^http/, 'ws'), rows: term.screen.rows, cols: term.screen.cols });
+  worker.postMessage({ type: 'start', image: new URL(image, location.href).href, translate, relay: relay && new URL(relay, location.href).href.replace(/^http/, 'ws'), reset, rows: term.screen.rows, cols: term.screen.cols });
   element.focus();
   return { term, worker, stop: () => worker.terminate() };
 }
