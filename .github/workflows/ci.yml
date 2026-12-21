@@ -100,7 +100,7 @@ jobs:
       - name: Names, HTTPS and git over the network from the image, against Docker
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/network.json
       - name: A package installed with the image's package manager, against Docker
-        run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/packages.json
+        run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool --json build/packages.json test/packages.json || (cat build/packages.json; exit 1)
       - name: The shell from the Alpine image in Chromium, installing a package through the relay and keeping it after a reload
         if: matrix.distro == 'alpine'
         run: |
