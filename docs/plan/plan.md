@@ -95,6 +95,29 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 4.9 (2026-12-21)
+
+- **Done before 4.8**, as it is small and guards everything after it.
+  CI's benchmark step runs each workload once, cold, so its speedups
+  include lifting and compiling: sha256 26x, gzip 23 to 25x, the shell
+  loop 11 to 12x on recent runs. The floors are about a third of that,
+  so a runner's noise does not trip them but losing translation does
+  (a run with translation off fails all three at 0.8 to 1.1x). The shell
+  start has no floor: one cold run is mostly lifting, from 1.1x to 4x.
+- **A stored baseline per run** (the plan's first idea) needs somewhere to
+  keep results between runs; floors in the workload list need nothing.
+
+### Review of the plan after 4.9 (2026-12-21)
+
+- **4.8 x87 helpers** is the last step of milestone 4. Its value for the
+  shell is small: BusyBox's hot code has no x87, and the x87 programs
+  already pass interpreted. It is kept, as the long double code of
+  milestone 6's programs needs it, but after a look at what the shell
+  start spends: 38 percent interpreting code that runs too few times to
+  translate, and 19 percent instantiating regions reused from earlier
+  processes. Milestone 5's warm process slots and translation cache are
+  aimed at exactly those, so milestone 5 may come before 4.8.
+
 ### Notes from step 4.7 (2026-12-21)
 
 - **What is lifted.** The scalar forms only: `addsd`, `subsd`, `mulsd`,
@@ -662,7 +685,7 @@ milestone granularity and split when milestone 4 is done.
 | 4.6 Flag liveness | Retry lazy flags (the last flag writer's operands kept in locals, flags computed only where read, `jcc`/`setcc`/`cmov` fused with the comparison), now that translated code is the largest share of every long workload | The flag reader test and region check clean; sha256, gzip and the shell loop faster, or dropped again | done (sha256 11 percent less CPU time, gzip 4; the shell loop unchanged) |
 | 4.7 SSE floating point | Scalar `float`/`double` arithmetic (add, sub, mul, div, sqrt, min, max), `ucomis`/`comis`, and conversions to and from integers, with the x86 NaN rules; an MXCSR other than the default (round to nearest, no flush to zero, no denormals as zero) falls back. Packed forms wait for a workload that needs them | Lifting test with NaN, infinity, denormal and conversion-edge inputs and non-default MXCSR; vectors clean | done |
 | 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | next |
-| 4.9 Benchmarks in CI | `tools/bench.js --json` stored per run, and a failing check when a workload drops by more than a set margin | Runs in CI | planned |
+| 4.9 Benchmarks in CI | A failing check when a long workload's speedup in one cold run falls below a floor, about a third of what CI runners reach (sha256 and gzip 10x, the shell loop 5x); `--json` keeps a run's numbers | Runs in CI; fails with translation off | done (before 4.8) |
 
 | Milestone | Steps, in order |
 | --- | --- |
@@ -707,3 +730,4 @@ milestone granularity and split when milestone 4 is done.
 | 2026-12-21 | 4.5 | 16 | Returns and indirect jumps go on inside their region when the target is one of its blocks, and a call's region takes in the block after it. Counting region exits showed chained exits are cheap, so inline caches across regions were left out. Flag liveness is next |
 | 2026-12-21 | 4.6 | 17 | Lazy flags: add, sub, cmp and logic leave their operands for a fused condition or a helper that computes the flags where they are read. sha256 takes 11 percent less CPU time, gzip 4 percent |
 | 2026-12-21 | 4.7 | 18 | Scalar SSE floating point lifted with the x86 NaN rules, falling back under a non-default MXCSR; the record now carries MXCSR to translated code |
+| 2026-12-21 | 4.9 | 19 | The benchmark fails CI when a long workload's cold speedup falls below a floor (sha256 and gzip 10x, the shell loop 5x) |
