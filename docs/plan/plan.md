@@ -1451,6 +1451,46 @@ Milestone 7, split after milestone 6 (review below):
 | 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | done |
 | 7.6 Distribution images in the page | The Pages workflow builds the Alpine and Debian images beside BusyBox's, and the page offers them; package installation there needs a relay, which `?relay=` points at, such as the development server's on the visitor's machine | The browser check boots each image from the assembled site; CI installs a package in Alpine's through the relay | done |
 
+## Milestone 8: large programs
+
+Milestones 4 and 5 left the Python benchmark (spec) for real distributions,
+and milestone 7 made installing packages work, slowly. Both are large
+programs whose run is mostly warm-up: Python's `fib(28)` from the host,
+run translated in Node, takes 9.1 s against 0.043 s natively, 587 million
+instructions of which 99.2 percent run translated. Its CPU profile:
+
+| Share | Where |
+| --- | --- |
+| 25 percent | The interpreter: 4.6 million instructions, nearly all of them the first 100 runs of each of about 10,000 blocks before they are lifted |
+| 22 percent | Translation: lifting and encoding (17), V8 compiling the modules (5) |
+| 29 percent | Translated code (21) and entering it from JavaScript (8) |
+| 9 percent | The kernel |
+
+2,866 regions, 13.7 MB of WebAssembly (85 bytes an instruction); most hit
+16 blocks, and the 10,366 different blocks were lifted 34,273 times. A
+lower threshold costs more lifting than it saves interpreting (100, 30, 10
+and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
+
+| Step | What | Check | Status |
+| --- | --- | --- | --- |
+| 8.1 Cheaper lifting | Each block lifted once: a block's code does not depend on its region, so it is kept by address and taken again where fetching gives the same decoded instructions (the decoder's objects, kept by address and bytes). Modules are encoded as lists of byte arrays put together once, and a region takes its blocks' code without copying it | The same bytes for every region of the Python run; tests, bulk cases and region check clean; the Python run faster | next |
+| 8.2 Threshold and Python benchmark | The lift threshold measured again with 8.1, and the spec's Python benchmark (`fib(30)`, against native) in `tools/bench.js` from the host's Python, with its time split | The benchmark in CI's output; the threshold kept or changed by the numbers | planned |
+| 8.3 Prebuilt translations for distributions | `build-translations.js` runs Python and the package manager in the Alpine and Debian page images, so the page starts them warm (5.7) | A reload's Python start in the browser check lifts little | planned |
+
+### Review of the milestone 8 plan (2026-12-21)
+
+- Even with no warm-up, the translated code alone (2 s with its entries)
+  is about 45 times native, so the spec's 4 times target is out of reach
+  for this design; 8.2 records the number and the spec's target is revised
+  then, with the reasons, as the spec says it would be.
+- The block cache must not hand back stale code: self-modifying and
+  reloaded code changes the decoded instructions, which the decoder
+  replaces on a first fetch after a write. Comparing the objects a block
+  was lifted from, at each use, covers both, and costs about a tenth of
+  lifting.
+- 8.3 depends on how much of Python's start-up is the same in each run; if
+  the reload test shows little reuse, it is dropped for a note.
+
 ## Open items outside the steps
 
 - Static discovery and sidecars (spec, "Image layout"): regions found from entry points, symbols, unwind tables and init arrays instead of from runs. Left out of 5.7 (notes) until a workload shows code the image's commands miss.

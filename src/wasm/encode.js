@@ -122,7 +122,9 @@ const blocktype = (bt) => (bt === undefined || bt === 'void' ? [0x40] : typeof b
 
 /** Builds one function body. Every method returns `this`, so calls chain. */
 export class Code {
-  constructor() { this.b = []; }
+  constructor() { this.b = []; this.parts = []; }
+  /** Put `bytes` (another body's code) next, without copying them here. */
+  splice(bytes) { this.parts.push(this.b, bytes); this.b = []; return this; }
   op(...bytes) { this.b.push(...bytes); return this; }
   i32Const(v) { this.b.push(0x41); sleb(typeof v === 'number' ? v | 0 : BigInt.asIntN(32, BigInt(v)), this.b); return this; }
   i64Const(v) { this.b.push(0x42); sleb(typeof v === 'number' && (v | 0) === v ? v : BigInt.asIntN(64, BigInt(v)), this.b); return this; }
@@ -259,25 +261,26 @@ export class Module {
   }
 
   bytes() {
-    const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    const append = (bytes) => push(out, bytes);
-    const section = (id, items, enc = (x) => x) => {
+    // Sections are lists of byte arrays, put together once at the end: a
+    // translated region's code is most of a module, and copying it a byte at
+    // a time cost more than lifting it.
+    const out = [[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]];
+    const size = (parts) => parts.reduce((n, p) => n + p.length, 0);
+    const section = (id, items, enc = (x) => [x]) => {
       if (!items.length) return;
-      const body = vec(items, enc);
-      out.push(id);
-      append(uleb(body.length));
-      append(body);
+      const body = [uleb(items.length), ...items.flatMap(enc)];
+      out.push([id], uleb(size(body)), ...body);
     };
     section(1, this.types);
-    section(2, this.imports, (i) => i.bytes);
-    section(3, this.funcs, (f) => uleb(f.type));
+    section(2, this.imports, (i) => [i.bytes]);
+    section(3, this.funcs, (f) => [uleb(f.type)]);
     section(4, this.tables);
     section(5, this.memories);
     section(6, this.globals);
     section(7, this.exports);
-    if (this.start !== null) { const b = uleb(this.start); out.push(8, ...uleb(b.length), ...b); }
+    if (this.start !== null) { const b = uleb(this.start); out.push([8, ...uleb(b.length), ...b]); }
     section(9, this.elems);
-    if (this.datas.some((d) => d[0] === 1)) { const b = uleb(this.datas.length); out.push(12, ...uleb(b.length), ...b); }
+    if (this.datas.some((d) => d[0] === 1)) { const b = uleb(this.datas.length); out.push([12, ...uleb(b.length), ...b]); }
     section(10, this.funcs, (f) => {
       // Locals are run-length encoded by type.
       const groups = [];
@@ -285,16 +288,18 @@ export class Module {
         const last = groups[groups.length - 1];
         if (last && last[1] === t) last[0]++; else groups.push([1, t]);
       }
-      const head = vec(groups, ([n, t]) => uleb(n).concat(t));
-      const body = uleb(head.length + f.code.b.length + 1);
-      return push(push(push(body, head), f.code.b), [0x0b]);
+      const body = [vec(groups, ([n, t]) => uleb(n).concat(t)), ...f.code.parts, f.code.b, [0x0b]];
+      return [uleb(size(body)), ...body];
     });
     section(11, this.datas);
     if (this.names.length) {
       const sub = vec(this.names, ([i, s]) => [...uleb(i), ...name(s)]);
       const body = [...name('name'), 1, ...uleb(sub.length), ...sub];
-      out.push(0, ...uleb(body.length), ...body);
+      out.push([0, ...uleb(body.length), ...body]);
     }
-    return new Uint8Array(out);
+    const bytes = new Uint8Array(size(out));
+    let at = 0;
+    for (const p of out) { bytes.set(p, at); at += p.length; }
+    return bytes;
   }
 }
