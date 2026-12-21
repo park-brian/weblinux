@@ -95,6 +95,51 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 4.2 (2026-12-21)
+
+- **Flag liveness was tried first and dropped.** Lazy flags (the last
+  add, sub, cmp or logic instruction's operands kept in locals, F computed
+  by a helper only when read, at an exit, or merged into, and `jcc`,
+  `setcc` and `cmov` fused with the comparison) passed every test and the
+  region check, and planted bugs in the fused conditions and the helper
+  were caught. But no benchmark moved, with WebAssembly's baseline
+  compiler or its optimizing one. A CPU profile showed why: translated
+  code was 7 percent of sha256's time and 23 percent of gzip's. The rest
+  was the kernel and memory (about 30 percent), the interpreter, the
+  interpreted `rep movs` and `rep stos`, translation and garbage
+  collection. Lazy flags added about 100 lines for nothing measurable, so
+  they are not in the code; the test of every condition and flag reader
+  after a flag writer, written for them, stays. Flag liveness comes back
+  if translated code becomes the largest share.
+- **String instructions.** One `memory.copy` or `memory.fill` per
+  instruction, after range and code-mark checks over every destination
+  page. Overlapping copies from above (`dst` in `(src, src + n)`), which
+  repeat bytes, fall back; gzip's match copies are mostly of that kind,
+  which is why gzip did not move.
+- **Benchmark** (Node 22, best of 3; after 4.1 in brackets):
+
+  | Workload | Translated | Speedup |
+  |---|---:|---:|
+  | sha256sum of 256 KB | 275.6M/s (100.2M/s) | 40.7x |
+  | gzip -1 of 128 KB | 121.5M/s (116.3M/s) | 30.8x |
+  | shell loop, 2,000 iterations | 68.9M/s (48.8M/s) | 19.9x |
+  | shell start | 7.7M/s (7.3M/s) | 2.2x |
+
+### Review of the plan for 4.3 to 4.8 (2026-12-21)
+
+- **Measure before optimizing.** 4.2's first attempt was a full
+  implementation that gained nothing, because the benchmark's instructions per
+  second hid where the time went. 4.3 makes the split part of every
+  benchmark run, so each later step names the share it attacks.
+- **Order.** The kernel and memory start-up costs (4.3) and compile cost
+  (4.4) are what short-lived processes, and so the interactive shell,
+  pay; they come before more lifting. Indirect jumps and returns (4.5)
+  keep the shell's interpreter loops in translated code. Floating point
+  and x87 (4.6, 4.7) matter for programs the bulk cases barely have yet.
+- **Benchmarks in CI** were 4.8; with the split in 4.3 the benchmark
+  already runs in CI on every pull request, and a regression check waits
+  until the numbers on CI runners are known to be steady.
+
 ### Notes from step 4.1 (2026-12-21)
 
 - **Shape.** Each block is lifted alone into code that runs two levels
@@ -135,6 +180,9 @@ numbers are taken by hand by opening the page.
   as long as interpreted, as after 3.9.
 
 ### Review of the plan for 4.2 to 4.8 (2026-12-21)
+
+(Superseded by the review after 4.2: its premise, that flags were the
+largest cost per instruction, did not survive a profile.)
 
 - **4.2 first.** With loops inside regions, every arithmetic instruction's
   flags (six of them, computed in full) are the largest cost per
@@ -231,6 +279,7 @@ numbers are taken by hand by opening the page.
   A translator worker stays deferred.
 - **Pull request 10** takes 3.8, 3.9 and 3.10; 4.1 is next.
 - **Pull request 11** takes 4.1; 4.2 is next.
+- **Pull request 12** takes 4.2 (string instructions); 4.3 is next.
 
 ### Notes from steps 3.5 to 3.7 (2026-12-21)
 
@@ -377,9 +426,9 @@ milestone granularity and split when milestone 4 is done.
 | Step | What | Check | Status |
 | --- | --- | --- | --- |
 | 4.1 Multi-block regions | A region is its entry block and the blocks reachable from it by direct branches that have already run, up to 16 blocks and 512 instructions. The blocks run in a loop that dispatches on a block number; after each block the region goes on to one of its blocks while the budget allows, else exits. Registers stay in locals across blocks, and only the registers the region uses are loaded and stored. The region check follows the same blocks in the interpreter, with a budget of 100 instructions | Region check and bulk cases clean, and a planted dispatch bug caught; the shell loop and gzip at least 1.5x faster than after 3.8 | done (shell loop 2.3x, gzip 1.2x: see the notes) |
-| 4.2 Flag liveness | Flags computed only where a later instruction in the region reads them or the region may exit before they are overwritten; `cmp`/`test` followed by `jcc` or `setcc` fused into one comparison | Region check clean; fewer instructions per lifted form (bench and module size recorded); gzip at least 1.3x faster than after 4.1 | next |
-| 4.3 Fewer, cheaper compiles | Several hot regions batched into one module, and asynchronous compilation where the engine is asynchronous. Module bytes and compile counts recorded per session | The browser shell session at least 1.3x faster translated than interpreted | planned |
-| 4.4 String instructions | `rep movs` and `rep stos` as `memory.copy` and `memory.fill` when the range is inside the address space and has no code marks, else a loop; `rep cmps`/`scas`, `lods` | Lifting test covers them; bulk cases and region check clean | planned |
+| 4.2 String instructions | `movs` and `stos`, once or with `rep`, as one `memory.copy` or `memory.fill` (a loop of stores for `stos` wider than a byte), after checking that both ranges are in the address space, the destination's pages have no code marks, and a copy does not overlap its source from above; otherwise, or with DF set, the interpreter runs it. `cmps`, `scas` and `lods` stay interpreted | Lifting test covers them from random states, including overlapping copies; bulk cases and region check clean | done |
+| 4.3 Where the time goes | `tools/bench.js` reports each workload's time split into translated code, interpreter, kernel and memory, and translation (from a CPU profile in Node), so later steps aim at the largest share. Then the largest non-translated costs found: the kernel's and memory's start-up work per process | Benchmark table with the split, in CI; the shell start benchmark at least 1.3x faster | next |
+| 4.4 Fewer, cheaper compiles | Several hot regions batched into one module, and asynchronous compilation where the engine is asynchronous. Module bytes and compile counts recorded per session | The browser shell session at least 1.3x faster translated than interpreted | planned |
 | 4.5 Indirect jumps and returns | Inline caches for `ret` and indirect `jmp`/`call` (compare with the last target, tail-call its slot), and a return-address shortcut | Shell start and the shell loop benchmarks recorded; region check clean | planned |
 | 4.6 SSE floating point | Scalar and packed `float`/`double` arithmetic, conversions and comparisons with the x86 NaN and rounding rules (`mxcsr` round-to-nearest fast path, others fall back) | Lifting test with NaN, infinity and denormal inputs; vectors clean | planned |
 | 4.7 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | planned |
@@ -421,3 +470,4 @@ milestone granularity and split when milestone 4 is done.
 | 2026-12-21 | 3.5, 3.6, 3.7 | 9 | Region check (`verify-run --translate --check`) clean over all cases and in CI. Translated stores exit before writing a page with decoded instructions; self-modifying and JIT-style test programs match native. SSE2 integer forms, bit scans and tests, shifts by `cl`, `mul` and `div` lifted, and a block starts after every instruction a block stopped before: the shell loop runs 99% translated, 4.1x the interpreter, gzip 14.8x |
 | 2026-12-21 | 3.8, 3.9, 3.10 | 10 | Regions tail-call each other through a per-address-space table and lookup cache. The page translates by default: lifting 2.5x faster, block counts on decoded instructions, threshold 100, so a short shell session takes as long as interpreted and long workloads keep their speedups. `web/embed.js` mounts the shell in any page, loadable from jsDelivr; checked from a second origin in CI. Milestone 3 done |
 | 2026-12-21 | 4.1 | 11 | Regions of up to 16 blocks that have run, looping inside WebAssembly within the budget, loading and storing only the registers they use; the region check follows the same blocks. Shell loop 48.8M instructions/s (2.3x after 3.8), gzip 116M/s (1.2x), sha256 unchanged |
+| 2026-12-21 | 4.2 | 12 | `rep movs` and `rep stos` as `memory.copy` and `memory.fill`: sha256 275M instructions/s (2.75x after 4.1), shell loop 69M/s (1.4x). Lazy flags were built and dropped: translated code is a small share of every benchmark's time, so they gained nothing |

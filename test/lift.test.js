@@ -56,6 +56,12 @@ const CASES = [
   ['a8 01', 'test al, 1'],
   ['48 85 13', 'test qword ptr [rbx], rdx'],
   ['f7 03 f0 f0 00 00', 'test dword ptr [rbx], 0xf0f0'],
+  ['f3 48 ab', 'rep stos qword ptr [rdi], rax'],
+  ['f3 aa', 'rep stos byte ptr [rdi], al'],
+  ['66 ab', 'stos word ptr [rdi], ax'],
+  ['f3 a4', 'rep movs byte ptr [rdi], byte ptr [rsi]'],
+  ['f3 48 a5', 'rep movs qword ptr [rdi], qword ptr [rsi]'],
+  ['a5', 'movs dword ptr [rdi], dword ptr [rsi]'],
   ['48 ff c0', 'inc rax'],
   ['ff c1', 'inc ecx'],
   ['66 ff ca', 'dec dx'],
@@ -369,6 +375,11 @@ test('every lifted instruction matches the interpreter from random states', () =
       cpu.r[3] = BigInt(RBX); cpu.r[4] = BigInt(RSP); cpu.r[6] = BigInt(RSI);
       // rcx as an index stays in the windows, or goes far out of range.
       if (indexed) cpu.r[1] = trial % 4 ? rand64() & 0x3fn : rand64() | (1n << 62n);
+      // String instructions: rdi in the window, above rsi's elements, or just above rsi (an overlapping copy).
+      if (/movs|stos/.test(text)) {
+        cpu.r[1] = trial % 4 ? rand64() & 0x3fn : rand64() | (1n << 62n);
+        cpu.r[7] = BigInt(trial % 5 ? RSI + 0x300 : RSI + 1);
+      }
       // A dividend that fits rax alone, unsigned or signed, so 64-bit division runs translated.
       if (trial % 3 === 1) cpu.r[2] = 0n;
       if (trial % 3 === 2) cpu.r[2] = cpu.r[0] >> 63n ? 0xffffffffffffffffn : 0n;
@@ -399,6 +410,47 @@ test('every lifted instruction matches the interpreter from random states', () =
     }
   });
   assert.ok(exits < CASES.length * 150 / 5, `most trials run translated (${exits} exits)`);
+});
+
+test('every condition and flag reader after a flag writer matches the interpreter', () => {
+  // A flag writer, then an instruction that reads the flags, merges into
+  // them, or exits before running, in one block.
+  const WRITERS = ['48 01 c8', '48 29 c8', '48 39 c8', '48 85 c8', '48 31 c8', '38 c8', '39 c8', '66 39 c8', '00 c8', '83 e1 0f'];
+  const READERS = [];
+  for (let cc = 0; cc < 16; cc++) {
+    const x = cc.toString(16);
+    READERS.push(`0f 9${x} c2`, `48 0f 4${x} d1`, `7${x} 02`); // setcc dl; cmovcc rdx, rcx; jcc +2
+  }
+  READERS.push('48 11 d1', '48 ff c2', '48 d1 e2', '48 89 04 0b'); // adc rcx, rdx; inc rdx; shl rdx, 1; mov [rbx+rcx], rax
+  const mem = setup();
+  const AT = CODE + 0x10000;
+  mem.map(AT, 0x8000, PROT_READ | PROT_EXEC);
+  const tr = new Translator({ threshold: 1 });
+  const hex = (s) => s.split(' ').map((b) => parseInt(b, 16));
+  let i = 0;
+  for (const w of WRITERS) {
+    for (const r of READERS) {
+      const at = AT + 32 * i++;
+      mem.writeBytes(at, Uint8Array.of(...hex(w), ...hex(r), 0xcc, 0xcc, 0xcc)); // int3 at both of jcc's targets
+      for (let trial = 0; trial < 12; trial++) {
+        const cpu = new CPU(mem);
+        for (let n = 0; n < 16; n++) cpu.r[n] = value();
+        cpu.r[3] = BigInt(RBX); cpu.r[4] = BigInt(RSP);
+        if (trial % 2) cpu.r[1] = rand64() & 0x3fn; // in the window, or anywhere
+        cpu.flags = 0x202 | (Number(rand64() & 0xfffn) & 0x8d5);
+        cpu.rip = at;
+        const before = state(cpu, mem);
+        const states = [before];
+        try { for (let k = 0; k < 2; k++) { cpu.step(); states.push(state(cpu, mem)); } } catch (e) { if (!(e instanceof Fault)) throw e; }
+        cpu.r = before.r.slice(); cpu.rip = at; cpu.flags = before.flags;
+        WINDOWS.forEach(([a], k) => mem.writeBytes(a, before.windows[k]));
+        const n = tr.enter(cpu, mem, 100);
+        const where = `${w} then ${r} (trial ${trial}, regs ${before.r.map((v) => v.toString(16)).join(' ')}, flags ${before.flags.toString(16)})`;
+        assert.equal(n, states.length - 1, `${where}: runs as far as the interpreter`);
+        assert.deepEqual(state(cpu, mem), states[n], where);
+      }
+    }
+  }
 });
 
 test('a block runs to its control transfer; regions chain', () => {

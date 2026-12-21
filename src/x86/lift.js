@@ -31,9 +31,9 @@ import { BIAS, CODE_MARK } from '../wasm-memory.js';
 const M64 = 0xffffffffffffffffn;
 const MASK = [0n, 0xffn, 0xffffn, 0n, 0xffffffffn, 0n, 0n, 0n, M64];
 const USER_LIMIT = 0x800000000000n;
-const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800;
+const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, DF = 0x400, OF = 0x800;
 const SZP = SF | ZF | PF;
-const RSP = 4, RBP = 5, RAX = 0, RDX = 2;
+const RAX = 0, RCX = 1, RDX = 2, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
 
 /** The most instructions in one block, blocks in one region, and instructions in one region. */
 export const MAX_BLOCK = 256, MAX_BLOCKS = 16, MAX_REGION = 512;
@@ -660,6 +660,8 @@ class Lifter {
       case 0x99: // cwd / cdq / cqo
         this.setReg(RDX, sz, insn, () => { c.i64Const(0); this.getReg(RAX, sz, insn); this.signBit(sz, 0); c.op(OP.i64_extend_i32_u).op(OP.i64_sub); });
         return;
+      case 0xa4: case 0xa5: case 0xaa: case 0xab:
+        return this.string(insn);
       case 0xa8: case 0xa9: {
         const size = op === 0xa8 ? 1 : sz;
         this.getReg(RAX, size, insn); c.localSet(A); c.i64Const(insn.imm & MASK[size]).localSet(B);
@@ -763,6 +765,76 @@ class Lifter {
       }
     }
     unsupported();
+  }
+
+  /**
+   * movs and stos, once or with a rep prefix, as one memory.copy or
+   * memory.fill (or a loop of stores, for stos wider than a byte). Exits
+   * with FALLBACK, for the interpreter to run it, when DF is set, a range is
+   * out of the address space or wraps, the destination touches a page with
+   * code marks, or a copy's destination overlaps its source from above
+   * (which repeats bytes, where memory.copy would move them).
+   */
+  string(insn) {
+    const c = this.c;
+    if (insn.adsize) unsupported();
+    const copy = insn.opcode < 0xaa;
+    const size = insn.opcode & 1 ? insn.opsz : 1;
+    const LEN = A, SRC = B, END = T;
+    c.localGet(F).i32Const(DF).op(OP.i32_and);
+    this.exitIf(EXIT.FALLBACK);
+    // LEN = count * size; a count past 2^40 cannot be in range.
+    if (insn.rep) {
+      c.localGet(G(RCX)).i64Const(2n ** 40n).op(OP.i64_ge_u);
+      this.exitIf(EXIT.FALLBACK);
+      c.localGet(G(RCX)).i64Const(Math.log2(size)).op(OP.i64_shl).localSet(LEN);
+    } else c.i64Const(size).localSet(LEN);
+    // [address, address + LEN) in range, as check() for a length known only when running
+    // (the start first, so that adding LEN, below 2^43, cannot wrap).
+    const inRange = (address) => {
+      c.localGet(address).globalGet(0).op(OP.i64_sub).localTee(END).localGet(SPAN).op(OP.i64_gt_u)
+        .localGet(END).localGet(LEN).op(OP.i64_add).localGet(SPAN).op(OP.i64_gt_u).op(OP.i32_or);
+      this.exitIf(EXIT.FALLBACK);
+    };
+    if (copy) {
+      c.localGet(G(RSI));
+      if (insn.seg === 'fs' || insn.seg === 'gs') c.localGet(REC).mem('i64_load', insn.seg === 'fs' ? R.FS_BASE : R.GS_BASE).op(OP.i64_add);
+      c.localSet(SRC);
+      inRange(SRC);
+      // dst in (src, src + LEN): the copy would repeat bytes.
+      c.localGet(G(RDI)).localGet(SRC).op(OP.i64_sub).i64Const(1).op(OP.i64_sub).localGet(LEN).i64Const(1).op(OP.i64_sub).op(OP.i64_lt_u);
+      this.exitIf(EXIT.FALLBACK);
+    }
+    c.localGet(G(RDI)).localSet(ADDR);
+    inRange(ADDR);
+    // No code marks on the destination's pages: from the first page to the last, while LEN > 0.
+    c.localGet(LEN).op(OP.i64_eqz).op(OP.i32_eqz).if();
+    this.depth++;
+    c.localGet(ADDR).localGet(LEN).op(OP.i64_add).i64Const(1).op(OP.i64_sub).globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).localSet(END);
+    c.localGet(ADDR).globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).localSet(RES);
+    c.loop();
+    this.depth++;
+    c.localGet(RES).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u').i32Const(CODE_MARK).op(OP.i32_and);
+    this.exitIf(EXIT.FALLBACK);
+    c.localGet(RES).i64Const(1).op(OP.i64_add).localTee(RES).localGet(END).op(OP.i64_le_u).brIf(0);
+    c.end();
+    this.depth--;
+    if (copy) { this.host(); c.localGet(SRC).op(OP.i32_wrap_i64).i32Const(BIAS).op(OP.i32_sub).localGet(LEN).op(OP.i32_wrap_i64).memoryCopy(); }
+    else if (size === 1) { this.host(); c.localGet(G(RAX)).op(OP.i32_wrap_i64).localGet(LEN).op(OP.i32_wrap_i64).memoryFill(); }
+    else {
+      // ADDR steps to the end, storing rax at each element.
+      c.localGet(ADDR).localGet(LEN).op(OP.i64_add).localSet(END);
+      c.loop();
+      this.store(size, () => c.localGet(G(RAX)));
+      c.localGet(ADDR).i64Const(size).op(OP.i64_add).localTee(ADDR).localGet(END).op(OP.i64_lt_u).brIf(0);
+      c.end();
+    }
+    c.end();
+    this.depth--;
+    // The registers, as after the last iteration.
+    c.localGet(G(RDI)).localGet(LEN).op(OP.i64_add).localSet(G(RDI));
+    if (copy) c.localGet(G(RSI)).localGet(LEN).op(OP.i64_add).localSet(G(RSI));
+    if (insn.rep) c.i64Const(0).localSet(G(RCX));
   }
 
   /** rol, ror, shl, shr, sal, sar by a constant count. */
