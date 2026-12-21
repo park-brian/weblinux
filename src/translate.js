@@ -97,7 +97,8 @@ class Regions {
     this.slots = warm?.slots ?? 0;
     this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
-    this.imports = { m: { mem: mem.space.wasm, tab: this.table, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
+    this.cpu = null; // the CPU running here, set by enter(), for x87Helper
+    this.imports = { m: { x87: (rip, addr, flags) => x87Helper(this.cpu, rip, addr, flags), mem: mem.space.wasm, tab: this.table, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.run = new Map(); // entry rip -> { fn, entry, blocks, checked, slot, owner }
     this.lo = Infinity;   // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
     this.hi = 0;
@@ -284,6 +285,7 @@ export class Translator {
     let r = this.region(cpu, regions, cpu.rip);
     if (!r) return 0;
     mem.activate();
+    regions.cpu = cpu;
     const { u8, base } = mem.runtimeArea();
     const dv = new DataView(u8.buffer);
     const off = base + recordOffset(0);
@@ -347,7 +349,7 @@ export class Translator {
     for (const b of r.blocks) mem.addCodeRange(b.rip, b.len); // marked again, if the interpreter's stores cleared them
     mem.lastPageNo = -1;
     cpu.insnCount = insnCount;
-    cpu.r = start.r; cpu.rip = start.rip; cpu.flags = start.flags; cpu.xmm.set(start.xmm);
+    cpu.r = start.r; cpu.rip = start.rip; cpu.flags = start.flags; cpu.xmm.set(start.xmm); cpu.x87.setState(start.x87);
 
     const ret = fn(off, 0, CHECK_BUDGET);
     const k = ret >>> 2, status = ret & 3;
@@ -401,7 +403,7 @@ function holds(mem, addr, code) {
 /** Instructions the region check lets a region and the interpreter run: loops go round a few times. */
 const CHECK_BUDGET = 100;
 
-const snapshot = (cpu) => ({ r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, xmm: cpu.xmm.slice() });
+const snapshot = (cpu) => ({ r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, xmm: cpu.xmm.slice(), x87: cpu.x87.state() });
 
 /** How two snapshots differ, or null. */
 function differ(want, got) {
@@ -411,5 +413,30 @@ function differ(want, got) {
   if (want.flags !== got.flags) return `flags are ${hex(got.flags)}, the interpreter has ${hex(want.flags)}`;
   const j = want.xmm.findIndex((b, i) => b !== got.xmm[i]);
   if (j >= 0) return `xmm${j >> 4} byte ${j & 15} is ${hex(got.xmm[j])}, the interpreter has ${hex(want.xmm[j])}`;
+  const [a, b] = [want.x87, got.x87].map((s) => JSON.stringify(s, (k, v) => (typeof v === 'bigint' ? hex(v) : v)));
+  if (a !== b) return `the x87 state is ${b}, the interpreter has ${a}`;
   return null;
+}
+
+const NOT_HERE = () => { throw new Fault('SIGILL', null, 'not implemented'); };
+
+/**
+ * m.x87 (lift.js, step 4.8): run the x87 instruction at `rip` on the CPU's
+ * x87 state with the interpreter's exact code, its memory operand at `addr`
+ * (checked by the region) and the flags `flags`. Returns the flags it leaves,
+ * or the status word for fnstsw ax, or -1 with nothing changed if it faults
+ * or is not implemented, for the interpreter to run it.
+ */
+function x87Helper(cpu, rip, addr, flags) {
+  const insn = cpu.fetch(rip), x = cpu.x87;
+  const saved = insn.mod !== 3 ? x.state() : null; // a fault can come after part of the instruction is done
+  cpu.flags = flags;
+  try {
+    x.exec(insn, NOT_HERE, addr);
+  } catch (e) {
+    if (!(e instanceof Fault)) throw e;
+    if (saved) x.setState(saved);
+    return -1;
+  }
+  return insn.opcode === 0xdf && insn.mod === 3 && (insn.reg & 7) === 4 ? x.status() : cpu.flags;
 }

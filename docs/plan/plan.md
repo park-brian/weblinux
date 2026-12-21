@@ -95,6 +95,37 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 4.8 (2026-12-21)
+
+- **One helper, the interpreter's code.** Every region imports `m.x87`.
+  An x87 instruction becomes a call to it with the instruction's rip,
+  its memory operand's address and the flags. The call runs the
+  instruction with x87.js on the CPU's x87 state, which only the
+  interpreter holds: translated code never loads or stores it, so
+  nothing is copied on entry or exit. It returns the flags (fcomi
+  writes them and fcmov reads them), or the status word for
+  `fnstsw ax`. The region still does what it does for its own memory
+  accesses: it checks the operand's range (exiting with FAULT before
+  the instruction) and, for a store, the pages' code marks (exiting with
+  FALLBACK). The helper returns -1 with nothing changed on a page fault
+  (it restores the x87 state if the instruction was part way through)
+  or a form x87.js does not implement, and the region exits for the
+  interpreter to raise it. `fwait` is lifted as nothing.
+- **Checks.** The lifting test runs 41 x87 forms from random stacks, tags
+  and control words, translated and interpreted. A test covers a store
+  that faults after setting the status word. The region check now
+  compares the x87 state too, and CI runs it over the bulk cases with
+  `--threshold 2`, so nearly every block is lifted and checked. Lockstep
+  steps one instruction at a time and cannot run translated code, so it
+  was not used as the plan's first draft said. Planted mistakes in the
+  helper's address, flags and restore were caught.
+- **Measured.** A long double loop (`x = x * 1.0000001L + 1.0L / i`
+  with a comparison) went from 39 to 99.9 percent translated, and from
+  2.28 s to 1.41 s. Before, it was slower translated than interpreted
+  (1.45 s), because each x87 instruction ended a block and every one
+  cost an exit and an entry. Now it runs as fast as the interpreter's
+  80-bit BigInt arithmetic, which is nearly all its time (open items).
+
 ### Notes from step 5.7 (2026-12-21)
 
 - **Measured first.** Each of six BusyBox workloads, run cold, against
@@ -900,7 +931,7 @@ planned at milestone granularity and split when milestone 5 is done.
 | 4.5 Indirect jumps and returns | A region takes in the block after each of its calls that has run, and a `ret` or an indirect `jmp`/`call` goes on to whichever of the region's blocks its target is (the return-address shortcut). Inline caches across regions were measured first and left out: a chained exit is already cheap (see the notes) | Shell start and the shell loop benchmarks recorded; region check clean; a planted dispatch bug caught | done |
 | 4.6 Flag liveness | Retry lazy flags (the last flag writer's operands kept in locals, flags computed only where read, `jcc`/`setcc`/`cmov` fused with the comparison), now that translated code is the largest share of every long workload | The flag reader test and region check clean; sha256, gzip and the shell loop faster, or dropped again | done (sha256 11 percent less CPU time, gzip 4; the shell loop unchanged) |
 | 4.7 SSE floating point | Scalar `float`/`double` arithmetic (add, sub, mul, div, sqrt, min, max), `ucomis`/`comis`, and conversions to and from integers, with the x86 NaN rules; an MXCSR other than the default (round to nearest, no flush to zero, no denormals as zero) falls back. Packed forms wait for a workload that needs them | Lifting test with NaN, infinity, denormal and conversion-edge inputs and non-default MXCSR; vectors clean | done |
-| 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | next |
+| 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Every x87 form matches the interpreter from random states in the lifting test; the region check clean over the bulk cases with every block lifted at its second run, in CI | done |
 | 4.9 Benchmarks in CI | A failing check when a long workload's speedup in one cold run falls below a floor, about a third of what CI runners reach (sha256 and gzip 10x, the shell loop 5x); `--json` keeps a run's numbers | Runs in CI; fails with translation off | done (before 4.8) |
 
 Milestone 5, split after milestone 4's fast translator steps:
@@ -927,6 +958,7 @@ Milestone 5, split after milestone 4's fast translator steps:
 - Run the milestone 0 experiments in Firefox and Safari by hand (`experiments/page.html`).
 - AVX. The deployed page crashed with SIGILL on a VEX `vmovdqa` in `sh`'s start-up: the Pages job built its image on Ubuntu 26.04 (BusyBox 1.37) while CI tested Ubuntu 24.04's BusyBox 1.36. The Pages job now runs on 24.04 and deploys only after the browser check passes on the assembled site, then checks the live page. Whether 1.37 uses AVX unconditionally or after a CPUID check the interpreter answers wrongly is not known yet (the package could not be fetched from the development container); AVX in the interpreter is milestone 6's x86-64-v2 and later work, and the image should move to a BusyBox built here (below) so the runner's release no longer matters.
 - x87 per-instruction vectors (the driver must carry x87 state).
+- Faster x87: with 4.8, x87 code runs translated but no faster than interpreted, as the exact BigInt arithmetic is nearly all its time. Fast paths in doubles where the result is exact or the precision control is 53 bits would be the next step, for a workload that needs it.
 - The terminal has no input method support (IME composition, phone keyboards) and draws wide characters (CJK, emoji) in one cell.
 - The deployed page ships Ubuntu's BusyBox binary (GPL-2.0). The page links to its source package; an image built from source here would remove the dependency on the distribution's build.
 - Lockstep is slow after a million instructions on kernels without soft-dirty tracking; a cheaper way to find pages a system call wrote (per call, from its arguments) would fix it.
@@ -966,4 +998,5 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 2026-12-21 | 5.4 | 23 | The image format: a manifest, blobs and packs, read as files are read; the browser shell starts from it instead of a tar archive |
 | 2026-12-21 | 5.5 | 24 | `build-image.js --from` builds an image from an OCI layout or `docker save` archive; Alpine 3.21 runs from one in CI |
 | 2026-12-21 | 5.6 | 25 | Translations kept in origin-private storage between visits: a reload of the page loads the 238 regions the first visit lifted and lifts none |
+| 2026-12-21 | 4.8 | 27 | x87 instructions run inside translated blocks through one imported helper, the interpreter's exact code: a long double loop goes from 39 to 99.9 percent translated and 1.6 times faster, no longer slower than interpreting it |
 | 2026-12-21 | 5.7 | 26 | The image carries translations made by typing commands into its shell (1,850 regions, 0.9 MB); a first visit's commands run about 25 percent faster, and the page lifts 46 regions instead of 238 |

@@ -22,6 +22,7 @@
 //                            unless pool is given
 //   --check                  with --translate, also run the first 4 entries of every region in the
 //                            interpreter and fail the case where they disagree (the region check)
+//   --threshold N            with --translate, lift a block at its Nth run instead of its 100th
 //   --record-roundtrip       pass each task's state through its CPU record around every slice
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
@@ -60,8 +61,9 @@ async function main() {
     else if (a === '--memory') opt.memory = args[++i];
     else if (a === '--async') opt.async = true;
     else if (a === '--record-roundtrip') opt.recordRoundTrip = true;
-    else if (a === '--translate') opt.translate ||= true;
-    else if (a === '--check') opt.translate = { check: 4 };
+    else if (a === '--translate') opt.translate = { ...opt.translate };
+    else if (a === '--check') opt.translate = { ...opt.translate, check: 4 };
+    else if (a === '--threshold') opt.translate = { ...opt.translate, threshold: +args[++i] };
     else if (a === '--record') opt.record = args[++i];
     else if (a === '--expect') opt.expect = args[++i];
     else if (a === '--json') opt.json = args[++i];
@@ -166,7 +168,7 @@ function worker() {
   process.on('message', async (msg) => {
     const { c, maxInstructions, async, recordRoundTrip, translate } = msg;
     const memory = translate && msg.memory === 'sparse' ? 'wasm' : msg.memory;
-    const translator = translate && new Translator(translate === true ? {} : translate);
+    const translator = translate && new Translator(translate);
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
     // A case that writes files gets a fresh directory. The interpreter runs
     // first: it never writes to the host, so the native run then starts from
