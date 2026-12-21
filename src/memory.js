@@ -1,11 +1,12 @@
-// Guest memory for the reference interpreter.
+// Guest memory: mappings, permissions and page contents.
 //
-// A sparse, paged 64-bit address space with page permissions. Addresses are
-// JavaScript numbers, which hold every canonical user-space address (below
-// 2^47) exactly. This is deliberately the simplest correct model: it lets the
-// interpreter run a process at the same addresses Linux would use, which the
-// lockstep tool needs. The browser runtime will use a WebAssembly memory with
-// the biased 32-bit layout from the spec, behind the same interface.
+// `Memory` is the sparse back end: a paged 64-bit address space whose pages
+// are allocated on first touch. Addresses are JavaScript numbers, which hold
+// every canonical user-space address (below 2^47) exactly. It lets the
+// interpreter run a process at the addresses Linux would use, which lockstep
+// needs. `WasmMemory` (wasm-memory.js) keeps the same mappings over one
+// WebAssembly memory, for the browser and translated code; the two differ
+// only in the page store methods at the end of this class and in `layout`.
 
 export const PAGE_SIZE = 4096;
 const PAGE_SHIFT = 12;
@@ -16,6 +17,17 @@ export const PROT_WRITE = 2;
 export const PROT_EXEC = 4;
 
 const USER_LIMIT = 2 ** 47;
+
+/** Where the loader and kernel place things: Linux's choices with randomisation off. */
+export const LINUX_LAYOUT = {
+  floor: 0,
+  limit: USER_LIMIT,
+  execBase: 0x555555554000,   // ELF_ET_DYN_BASE, for PIE executables
+  interpBase: 0x7ffff7fc3000, // roughly where ld.so lands
+  stackTop: 0x7ffffffff000,
+  mmapBase: 0x7f0000000000,
+  bottomUp: false,
+};
 
 export class Fault extends Error {
   /**
@@ -53,14 +65,17 @@ export class Memory {
     this.maxPages = (512 << 20) / PAGE_SIZE;
     /** Number of processes and vfork children using this address space. */
     this.users = 1;
+    /** Where the loader and kernel place things. */
+    this.layout = LINUX_LAYOUT;
   }
+
 
   /** A private copy for fork. File-backed pages not yet touched stay lazy. */
   clone() {
     const m = new this.constructor();
     m.vmas = this.vmas.map((v) => ({ ...v }));
-    for (const [no, d] of this.data) m.data.set(no, d.slice());
     m.maxPages = this.maxPages;
+    m.copyPages(this);
     return m;
   }
 
@@ -112,16 +127,15 @@ export class Memory {
     if (no !== this.lastPageNo) {
       const vma = this.vmaAt(addr);
       if (!vma) throw new Fault('SIGSEGV', addr, `unmapped address 0x${addr.toString(16)}`);
-      let d = this.data.get(no);
+      let d = this.getPage(no);
       if (!d) {
-        if (this.data.size >= this.maxPages) throw new Fault('SIGKILL', addr, 'out of memory');
-        d = new Uint8Array(PAGE_SIZE);
+        if (this.pageCount() >= this.maxPages) throw new Fault('SIGKILL', addr, 'out of memory');
+        d = this.newPage(no);
         if (vma.file) {
           // Private file mapping: copy this page from the file on first touch.
           const off = vma.offset + (no * PAGE_SIZE - vma.start);
           if (off < vma.file.length) d.set(vma.file.subarray(off, Math.min(off + PAGE_SIZE, vma.file.length)));
         }
-        this.data.set(no, d);
       }
       this.lastPageNo = no;
       this.lastData = d;
@@ -152,12 +166,7 @@ export class Memory {
   }
 
   dropData(start, end) {
-    const first = start / PAGE_SIZE, last = end / PAGE_SIZE;
-    if (last - first < this.data.size) {
-      for (let no = first; no < last; no++) this.data.delete(no);
-    } else {
-      for (const no of this.data.keys()) if (no >= first && no < last) this.data.delete(no);
-    }
+    this.dropPages(start / PAGE_SIZE, end / PAGE_SIZE);
   }
 
   insert(vma) {
@@ -174,6 +183,7 @@ export class Memory {
   map(addr, len, prot, file = null, offset = 0) {
     if (addr % PAGE_SIZE) throw new Error('map: unaligned');
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    if (addr < this.layout.floor || end > this.layout.limit) throw new Fault('SIGSEGV', addr, 'mapping outside the address space');
     this.carve(addr, end);
     this.dropData(addr, end);
     this.insert(file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot });
@@ -256,7 +266,7 @@ export class Memory {
       if (v.start >= a + len) break;
       a = v.end;
     }
-    return a + len <= USER_LIMIT ? a : -1;
+    return a + len <= this.layout.limit ? a : -1;
   }
 
   /** Zero a range in place (MADV_DONTNEED). */
@@ -396,4 +406,23 @@ export class Memory {
       default: throw new Error(`bad size ${size}`);
     }
   }
+
+  // ---- page store: what back ends replace ----
+
+  /** The contents of page `no`, or undefined if it was never touched. */
+  getPage(no) { return this.data.get(no); }
+  /** A zeroed page for `no`, now counted as touched. */
+  newPage(no) { const d = new Uint8Array(PAGE_SIZE); this.data.set(no, d); return d; }
+  pageCount() { return this.data.size; }
+  /** Forget pages [first, last): they read as zero (or as their file) when next touched. */
+  dropPages(first, last) {
+    if (last - first < this.data.size) {
+      for (let no = first; no < last; no++) this.data.delete(no);
+    } else {
+      for (const no of this.data.keys()) if (no >= first && no < last) this.data.delete(no);
+    }
+  }
+  copyPages(from) { for (const [no, d] of from.data) this.data.set(no, d.slice()); }
+  /** Drop everything, when the last user of the address space is gone. */
+  release() { this.vmas = []; this.data.clear(); this.flushCode(); this.lastPageNo = -1; }
 }

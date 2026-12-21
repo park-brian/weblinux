@@ -19,6 +19,10 @@ jobs:
         run: npm test
       - name: Run cases natively and in the interpreter
         run: node tools/verify-run.js test/cases.json
+      - name: The same cases on the WebAssembly memory back end
+        run: node tools/verify-run.js --memory wasm test/cases.json
+      - name: The same cases with processes sharing four small WebAssembly memories
+        run: node tools/verify-run.js --memory pool test/cases.json
       - name: Lockstep against the processor
         run: |
           for p in hello arith strings float longdouble; do node tools/lockstep.js -x build/programs/$p 1 2 3; done

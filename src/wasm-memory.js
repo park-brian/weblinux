@@ -1,0 +1,282 @@
+// The WebAssembly back end of guest memory: the same mappings and checks as
+// the sparse back end (memory.js), with every page stored in a
+// WebAssembly.Memory that translated code can import.
+//
+// Guest address g lives at byte g - 0x10000 of its WebAssembly memory, so the
+// first 64 KB of the guest wrap past the end of memory and trap in unchecked
+// code, and guest addresses stop at 4 GB. Each address space starts with a
+// 2 MB runtime area (CPU records and caches, see the spec) that the kernel
+// never maps for the guest. Programs are laid out bottom-up so a memory stays
+// as small as its processes; it grows as higher pages are touched and never
+// shrinks.
+//
+// Browsers allow only about 124 such memories per page (experiment 7), so a
+// MemoryPool lets small processes share them. A shared memory is cut into
+// slots of `sliceSize` bytes; a process that outgrows its slot moves, at the
+// same addresses, to a memory of its own (a memory with one slot).
+//
+// A copy for fork must keep the parent's addresses, so it needs the same slot
+// in another memory. When no such slot is free, the child becomes a second
+// tenant of its parent's slot: only one task runs at a time, so a slot holds
+// the pages of whichever tenant ran last, and the others keep theirs in
+// JavaScript (the sparse page store of memory.js) until the scheduler calls
+// activate(). Most children exec soon after fork and move to a fresh slot, so
+// the swapping lasts only that long. fork therefore never fails for want of
+// memories.
+
+import { Memory, PAGE_SIZE } from './memory.js';
+
+export const BIAS = 0x10000;
+export const RUNTIME_AREA = 2 << 20;
+const WASM_PAGE = 65536;
+const MAX_WASM_PAGES = 65535; // 4 GB minus the 64 KB bias
+const FULL = MAX_WASM_PAGES * WASM_PAGE;
+
+const hostEnd = (pages) => { let end = 0; for (const no of pages) end = Math.max(end, (no + 1) * PAGE_SIZE - BIAS); return end; };
+
+/** One WebAssembly.Memory and the address spaces in its slots. */
+class Space {
+  constructor(slots) {
+    this.wasm = new WebAssembly.Memory({ initial: 256, maximum: MAX_WASM_PAGES }); // 16 MB to start
+    this.u8 = new Uint8Array(this.wasm.buffer);
+    this.tenants = Array.from({ length: slots }, () => new Set()); // slot -> its address spaces
+    this.resident = new Array(slots).fill(null);                   // slot -> the one whose pages are in it
+  }
+
+  /** Grow so that bytes [0, end) exist. Every resident address space drops its cached page view. */
+  ensure(end) {
+    if (end <= this.u8.length) return;
+    const pages = this.u8.length / WASM_PAGE;
+    const want = Math.min(MAX_WASM_PAGES, Math.max(Math.ceil(end / WASM_PAGE), pages * 2));
+    this.wasm.grow(want - pages);
+    this.u8 = new Uint8Array(this.wasm.buffer);
+    for (const m of this.resident) if (m) m.lastPageNo = -1;
+  }
+
+  get empty() { return this.tenants.every((t) => !t.size); }
+}
+
+export class MemoryPool {
+  /**
+   * @param {object} [opts]
+   * @param {number} [opts.maxMemories] WebAssembly memories this pool may create
+   * @param {number} [opts.sliceSize] bytes of guest address space in each slot of a shared memory
+   * @param {number} [opts.keep] empty memories of one slot kept for reuse rather than dropped
+   */
+  constructor({ maxMemories = 100, sliceSize = 256 << 20, keep = 8 } = {}) {
+    if (!(maxMemories >= 1)) throw new RangeError('a pool needs at least one memory');
+    this.maxMemories = maxMemories;
+    this.sliceSize = sliceSize;
+    this.keep = keep;
+    this.shared = [];    // memories cut into slots
+    this.dedicated = []; // memories of one slot
+    this.spare = [];     // empty memories of one slot, kept for reuse
+  }
+
+  get memories() { return this.shared.length + this.dedicated.length + this.spare.length; }
+
+  newSpace(slots) {
+    if (this.memories >= this.maxMemories) {
+      if (!this.spare.length) return null;
+      this.spare.pop(); // give a spare back rather than fail
+    }
+    return new Space(slots);
+  }
+
+  /**
+   * A free slot in a shared memory: slot `index` if given, else any, keeping
+   * slot 0 (the only one that holds executables linked at low addresses) for last.
+   */
+  slot(index = -1) {
+    const free = (s) => index >= 0 ? (s.tenants[index].size ? -1 : index) : s.tenants.findIndex((t, i) => i && !t.size);
+    for (const s of this.shared) { const i = free(s); if (i >= 0) return [s, i]; }
+    if (index < 0) for (const s of this.shared) if (!s.tenants[0].size) return [s, 0];
+    const s = this.newSpace(Math.floor(FULL / this.sliceSize));
+    if (!s) return null;
+    this.shared.push(s);
+    return [s, index >= 0 ? index : 1];
+  }
+
+  /** A memory of its own. */
+  whole() {
+    const s = this.spare.pop() ?? this.newSpace(1);
+    if (s) this.dedicated.push(s);
+    return s;
+  }
+
+  /**
+   * A new, empty address space. `low` asks for one whose addresses start at
+   * the bottom of the guest range, for executables that are not position
+   * independent. With every memory in use it shares the least crowded slot.
+   */
+  create({ low = false } = {}) {
+    const got = this.slot(low ? 0 : -1);
+    if (got) return new WasmMemory({ pool: this, space: got[0], slot: got[1] });
+    const s = this.whole();
+    if (s) return new WasmMemory({ pool: this, space: s, slot: null });
+    let best = null;
+    for (const sp of [...this.shared, ...this.dedicated]) {
+      const slots = sp.tenants.length > 1 ? (low ? [0] : sp.tenants.keys()) : [0];
+      for (const i of slots) if (!best || sp.tenants[i].size < best[0].tenants[best[1]].size) best = [sp, i];
+    }
+    return new WasmMemory({ pool: this, space: best[0], slot: best[0].tenants.length > 1 ? best[1] : null, resident: false });
+  }
+
+  /** An address space no longer uses its slot. */
+  leave(space, slot, m) {
+    const i = slot ?? 0;
+    space.tenants[i].delete(m);
+    if (space.resident[i] === m) space.resident[i] = null;
+    if (space.tenants[i].size) return;
+    if (slot === null) {
+      this.dedicated.splice(this.dedicated.indexOf(space), 1);
+      if (this.spare.length < this.keep) this.spare.push(space);
+    } else if (space.empty && this.shared.filter((s) => s.empty).length > 1) {
+      this.shared.splice(this.shared.indexOf(space), 1); // keep one empty shared memory, drop others
+    }
+  }
+}
+
+export class WasmMemory extends Memory {
+  /**
+   * Standalone, it has a memory of its own. A MemoryPool passes a space and a
+   * slot (null for a memory of one slot), and `resident: false` for a second
+   * tenant of a slot, whose pages stay in JavaScript until activate().
+   */
+  constructor({ pool = null, space = null, slot = null, resident = true } = {}) {
+    super();
+    this.pool = pool;
+    this.space = space ?? new Space(1);
+    this.slot = slot;
+    this.resident = false;
+    this.touched = new Set(); // pages in the slot, while resident
+    this.space.tenants[slot ?? 0].add(this);
+    if (resident) this.activate();
+    this.layout = this.place();
+  }
+
+  get wasm() { return this.space.wasm; }
+
+  /** The layout of its slot, or of a whole memory. */
+  place() {
+    const size = this.slot === null ? FULL : this.pool.sliceSize;
+    const base = (this.slot ?? 0) * size + BIAS; // the address space's first guest address
+    return {
+      floor: base + RUNTIME_AREA,             // the runtime area comes first
+      limit: base + size,
+      runtimeArea: base,
+      execBase: base - BIAS + 0x1000000,      // PIE executables 16 MB in
+      stackBase: base + RUNTIME_AREA,         // the stack right above the runtime area, when it fits
+      brkHole: Math.min(64 << 20, size / 8),  // room for the program break above the executable
+      mmapBase: base - BIAS + 0x1000000,      // moved by the loader above everything it placed
+      bottomUp: true,
+    };
+  }
+
+  /** Put this address space's pages in its slot, moving the current tenant's out. Called before it runs. */
+  activate() {
+    if (this.resident) return;
+    const i = this.slot ?? 0;
+    this.space.resident[i]?.evict();
+    this.space.resident[i] = this;
+    this.resident = true;
+    const saved = this.data;
+    this.data = new Map();
+    this.space.ensure(hostEnd(saved.keys()));
+    for (const [no, d] of saved) this.newPage(no).set(d);
+    this.lastPageNo = -1;
+  }
+
+  /** Move this address space's pages out of its slot, into JavaScript. */
+  evict() {
+    if (!this.resident) return;
+    const u8 = this.space.u8;
+    for (const no of this.touched) {
+      const host = no * PAGE_SIZE - BIAS;
+      this.data.set(no, u8.slice(host, host + PAGE_SIZE));
+      u8.fill(0, host, host + PAGE_SIZE);
+    }
+    this.touched.clear();
+    this.space.resident[this.slot ?? 0] = null;
+    this.resident = false;
+    this.lastPageNo = -1;
+  }
+
+  /** A copy at the same addresses, for fork. */
+  clone() {
+    let space = null, slot = null, resident = true;
+    if (this.pool) {
+      const got = this.slot !== null ? this.pool.slot(this.slot) : null;
+      if (got) [space, slot] = got;
+      else if (!(space = this.pool.whole())) [space, slot, resident] = [this.space, this.slot, false];
+    }
+    const m = new WasmMemory({ pool: this.pool, space, slot, resident });
+    m.vmas = this.vmas.map((v) => ({ ...v }));
+    m.maxPages = this.maxPages;
+    m.layout.mmapBase = this.layout.mmapBase;
+    m.copyPages(this);
+    return m;
+  }
+
+  /**
+   * Move to a memory of its own, at the same addresses, when the slot is too
+   * small. False if it already has one or none is left.
+   */
+  expand() {
+    if (this.slot === null || !this.pool) return false;
+    const s = this.pool.whole();
+    if (!s) return false;
+    this.evict();
+    this.pool.leave(this.space, this.slot, this);
+    this.space = s;
+    this.slot = null;
+    s.tenants[0].add(this);
+    this.layout = { ...this.place(), mmapBase: this.layout.mmapBase };
+    this.activate();
+    return true;
+  }
+
+  // ---- page store: in the slot while resident, else memory.js's ----
+
+  getPage(no) {
+    if (!this.resident) return super.getPage(no);
+    if (!this.touched.has(no)) return undefined;
+    const host = no * PAGE_SIZE - BIAS;
+    return this.space.u8.subarray(host, host + PAGE_SIZE);
+  }
+
+  newPage(no) {
+    if (!this.resident) return super.newPage(no);
+    const host = no * PAGE_SIZE - BIAS;
+    this.space.ensure(host + PAGE_SIZE);
+    this.touched.add(no);
+    return this.space.u8.subarray(host, host + PAGE_SIZE); // zero: never used, or zeroed when dropped
+  }
+
+  pageCount() { return this.resident ? this.touched.size : super.pageCount(); }
+
+  dropPages(first, last) {
+    if (!this.resident) return super.dropPages(first, last);
+    const u8 = this.space.u8;
+    const drop = (no) => { u8.fill(0, no * PAGE_SIZE - BIAS, (no + 1) * PAGE_SIZE - BIAS); this.touched.delete(no); };
+    if (last - first < this.touched.size) {
+      for (let no = first; no < last; no++) if (this.touched.has(no)) drop(no);
+    } else {
+      for (const no of [...this.touched]) if (no >= first && no < last) drop(no);
+    }
+  }
+
+  /** The pages of `from` (any back end) copied in. */
+  copyPages(from) {
+    const nos = [...(from instanceof WasmMemory && from.resident ? from.touched : from.data.keys())];
+    if (this.resident) this.space.ensure(hostEnd(nos));
+    for (const no of nos) this.newPage(no).set(from.getPage(no));
+  }
+
+  /** The last user is gone: zero what it used, so its slot can be reused. */
+  release() {
+    this.dropPages(0, Infinity);
+    super.release();
+    this.pool?.leave(this.space, this.slot, this);
+  }
+}

@@ -131,6 +131,8 @@ A guest address is an offset into the process’s WebAssembly memory after subtr
 
 `host = wrap32(guest - 0x10000)`. The memory’s maximum size is 4 GB minus 64 KB. Guest addresses in the first 64 KB wrap to the top of the 32-bit range, which is past the end of memory, and trap. Addresses at or above 4 GB are truncated without a trap in unchecked code. Checked code tests the high 32 bits. The kernel never creates a mapping at or above 4 GB: a request for a fixed address there fails with `ENOMEM`.
 
+Experiment 7 found that a browser page holds only about 124 WebAssembly memories, so small processes share them. A shared memory is cut into slots (256 MB by default), and each small process owns one slot at its own guest addresses: its runtime area and mappings stay inside the slot, so the formula above is unchanged. Slot 0 is the only one that can hold an executable linked at a fixed low address, so it is handed out last. A `fork` child must keep its parent's addresses, so it takes the same slot in another memory; when none is free it becomes a second tenant of the parent's slot. Only one task runs at a time, so the slot holds the pages of whichever tenant ran last, and the others keep theirs in JavaScript until the scheduler activates them. Most children call `execve` soon after `fork` and move to a fresh slot, so this lasts only that long. A process whose mappings outgrow its slot moves, at the same addresses, to a memory of its own.
+
 ### Layout
 
 The layout grows upward from low addresses. A conventional layout with the stack at the top would force every memory to its full 4 GB, which some systems charge against memory limits immediately.

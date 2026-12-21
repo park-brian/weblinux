@@ -40,15 +40,10 @@ const CLONE_VM = 0x100, CLONE_FS = 0x200, CLONE_FILES = 0x400, CLONE_SIGHAND = 0
   CLONE_PARENT = 0x8000, CLONE_THREAD = 0x10000, CLONE_SETTLS = 0x80000, CLONE_PARENT_SETTID = 0x100000,
   CLONE_CHILD_CLEARTID = 0x200000, CLONE_CHILD_SETTID = 0x1000000;
 const WNOHANG = 1, WUNTRACED = 2, WEXITED = 4, WCONTINUED = 8, WNOWAIT = 0x1000000;
-const MMAP_BASE = 0x7f0000000000;
 const SYSCALL_INSN = 2;
 const NORETURN = Symbol('noreturn');
+const NO_ROOM = Symbol('no room'); // ENOMEM for want of address space: see roomy()
 const INIT_PID = 1;
-
-/** Thrown out of the run loop when the whole system must stop. */
-export class Exit {
-  constructor(status) { this.status = status; }
-}
 
 export const SYSCALL_NAMES = {
   0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat', 6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap',
@@ -94,7 +89,6 @@ export class Process {
     this.comm = 'weblinux';
     this.brkStart = 0;
     this.brk = 0;
-    this.mmapNext = MMAP_BASE;
     this.state = 'live'; // live, zombie, reaped
     this.wstatus = 0;
     this.fault = null;
@@ -134,7 +128,7 @@ export class Kernel {
    * @param {boolean} [opts.trace] record every system call
    * @param {() => number} [opts.now] wall clock in ms
    * @param {number} [opts.seed] for getrandom and AT_RANDOM
-   * @param {() => Memory} [opts.createMemory]
+   * @param {(opts: {low?: boolean}) => Memory} [opts.createMemory]
    */
   constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory() }) {
     this.wallClock = now;
@@ -249,12 +243,13 @@ export class Kernel {
     }
     if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw errno(E.ENOEXEC);
 
-    const mem = this.createMemory();
+    const mem = this.createMemory({ low: bytes[16] === 2 }); // ET_EXEC: linked at fixed, low addresses
     const cpu = this.newCpu(mem);
     const image = {};
     try {
       loadProgram({ mem, cpu, kernel: this, proc: image, bytes, path, argv, env });
     } catch (e) {
+      mem.release();
       // A malformed file (a fault or a parse error while loading) is not
       // executable; a bug in this code is not hidden behind ENOEXEC.
       if (e instanceof Errno) throw e;
@@ -267,7 +262,6 @@ export class Kernel {
     proc.mem = mem;
     task.cpu = cpu;
     proc.brkStart = proc.brk = image.brk;
-    proc.mmapNext = MMAP_BASE;
     proc.exePath = this.realpath(abs);
     proc.comm = abs.slice(abs.lastIndexOf('/') + 1).slice(0, 15);
     for (const [fd, slot] of proc.fds) if (slot.cloexec) this.closeFd(proc, fd);
@@ -282,7 +276,7 @@ export class Kernel {
   }
 
   dropMemory(mem) {
-    if (mem && --mem.users === 0) { mem.vmas = []; mem.data.clear(); mem.flushCode(); }
+    if (mem && --mem.users === 0) mem.release();
   }
 
   finishVfork(task) {
@@ -311,7 +305,6 @@ export class Kernel {
       proc.comm = pp.comm;
       proc.brkStart = pp.brkStart;
       proc.brk = pp.brk;
-      proc.mmapNext = pp.mmapNext;
       proc.exitSignal = exitSignal;
       if (flags & CLONE_FILES) proc.fds = pp.fds;
       else for (const [fd, slot] of pp.fds) this.installFd(proc, fd, slot.d, slot.cloexec);
@@ -461,7 +454,14 @@ export class Kernel {
     const cpu = task.cpu;
     const start = cpu.insnCount;
     try {
-      for (let i = 0; i < budget && !this.resched; i++) cpu.step();
+      for (let i = 0; i < budget && !this.resched; i++) {
+        // A task sharing a slot of a WebAssembly memory (wasm-memory.js) gets
+        // its pages put back before it runs on. Not before the first
+        // instruction: a blocked call that is retried and blocks again would
+        // swap for nothing.
+        if (i === 1) task.proc.mem.activate?.();
+        cpu.step();
+      }
     } catch (e) {
       if (!(e instanceof Fault)) throw e;
       this.fault(task, e);
@@ -783,7 +783,7 @@ export class Kernel {
       case 6: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), false);
       case 7: return this.sysPoll(this.argPtr(0), this.argNum(1), this.argInt(2));
       case 8: return this.sysLseek(this.argInt(0), this.argNum(1), this.argInt(2));
-      case 9: return this.sysMmap(this.argNum(0), this.argNum(1), this.argInt(2), this.argInt(3), this.argInt(4), this.argNum(5));
+      case 9: return this.roomy(() => this.sysMmap(this.argNum(0), this.argNum(1), this.argInt(2), this.argInt(3), this.argInt(4), this.argNum(5)));
       case 10: return this.sysMprotect(this.argNum(0), this.argNum(1), this.argInt(2));
       case 11: return this.sysMunmap(this.argNum(0), this.argNum(1));
       case 12: return this.sysBrk(this.argNum(0));
@@ -799,7 +799,7 @@ export class Kernel {
       case 22: return this.sysPipe(this.argPtr(0), 0);
       case 23: return this.sysSelect(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argPtr(3), this.argPtr(4), false);
       case 24: this.resched = true; return 0;
-      case 25: return this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4));
+      case 25: return this.roomy(() => this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4)));
       case 26: case 74: case 75: case 73: case 221: case 162: return 0; // msync, fsync, fdatasync, flock, fadvise64, sync
       case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
       case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
@@ -1751,12 +1751,25 @@ export class Kernel {
 
   // ---- memory ----
 
+  /**
+   * Run a memory syscall; if it found no room in the address space and the
+   * address space can move to a larger one (a WebAssembly memory of its own,
+   * see wasm-memory.js), move it and try once more.
+   */
+  roomy(fn) {
+    try { return fn(); } catch (e) {
+      if (e === NO_ROOM && this.mem.expand?.()) return fn();
+      throw e === NO_ROOM ? errno(E.ENOMEM) : e;
+    }
+  }
+
   sysBrk(addr) {
     const p = this.proc;
     if (addr <= p.brkStart) return p.brk;
     const oldTop = Math.ceil(p.brk / PAGE_SIZE) * PAGE_SIZE;
     const newTop = Math.ceil(addr / PAGE_SIZE) * PAGE_SIZE;
     if (newTop > oldTop) {
+      if (newTop > this.mem.layout.limit && !this.mem.expand?.()) return p.brk;
       if (this.mem.overlaps(oldTop, newTop - oldTop)) return p.brk;
       this.mem.map(oldTop, newTop - oldTop, PROT_READ | PROT_WRITE);
     } else if (newTop < oldTop) {
@@ -1777,16 +1790,18 @@ export class Kernel {
       // A snapshot: shared writable mappings are not written back (an accepted limitation).
       file = f.node.contents();
     }
-    const p = this.proc;
     let at;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
       if (addr % PAGE_SIZE) throw errno(E.EINVAL);
+      if (addr < this.mem.layout.floor || addr + size > this.mem.layout.limit) throw NO_ROOM;
       if (flags & MAP_FIXED_NOREPLACE && this.mem.overlaps(addr, size)) throw errno(E.EEXIST);
       at = addr;
     } else {
-      at = this.mem.findFree(size, addr && addr % PAGE_SIZE === 0 && !this.mem.overlaps(addr, size) ? addr : p.mmapNext);
-      if (at < 0) throw errno(E.ENOMEM);
-      if (at >= p.mmapNext) p.mmapNext = at + size;
+      // A free hint is honoured; otherwise the lowest free range above the mmap base.
+      const L = this.mem.layout;
+      const free = addr > 0 && addr >= L.floor && addr % PAGE_SIZE === 0 && addr + size <= L.limit && !this.mem.overlaps(addr, size);
+      at = free ? addr : this.mem.findFree(size, L.mmapBase);
+      if (at < 0) throw NO_ROOM;
     }
     // File pages are copied on first touch, so mapping a large library costs
     // only the pages the program uses.
@@ -1815,14 +1830,13 @@ export class Kernel {
       }
       if (!(flags & MREMAP_MAYMOVE)) throw errno(E.ENOMEM);
     }
-    const at = flags & MREMAP_FIXED ? newAddr : mem.findFree(newSize, this.proc.mmapNext);
-    if (at < 0) throw errno(E.ENOMEM);
-    if (!(flags & MREMAP_FIXED) && at >= this.proc.mmapNext) this.proc.mmapNext = at + newSize;
+    const at = flags & MREMAP_FIXED ? newAddr : mem.findFree(newSize, mem.layout.mmapBase);
+    if (at < 0 || at < mem.layout.floor || at + newSize > mem.layout.limit) throw NO_ROOM;
     const keep = Math.min(oldSize, newSize);
     const pages = [];
     for (let a = 0; a < keep; a += PAGE_SIZE) pages.push(mem.pageData(addr + a, 0).slice());
     mem.map(at, newSize, vma.prot);
-    pages.forEach((d, i) => mem.data.set((at + i * PAGE_SIZE) / PAGE_SIZE, d));
+    pages.forEach((d, i) => mem.writeBytes(at + i * PAGE_SIZE, d));
     mem.unmap(addr, oldSize);
     return at;
   }

@@ -1,51 +1,152 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Memory, PROT_READ, PROT_WRITE } from '../src/memory.js';
+import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC } from '../src/memory.js';
+import { WasmMemory, MemoryPool, BIAS } from '../src/wasm-memory.js';
 
-test('pages are allocated on first touch', () => {
-  const m = new Memory();
-  m.map(0x10000, 1 << 30, PROT_READ | PROT_WRITE); // 1 GB costs nothing until used
-  assert.equal(m.data.size, 0);
-  m.write32(0x10000 + 12345678, 0xdeadbeef);
-  assert.equal(m.read32(0x10000 + 12345678), 0xdeadbeef);
-  assert.equal(m.data.size, 1);
+// Every test runs on both back ends, at addresses both can map.
+const B = 0x1000000;
+
+for (const [name, Back] of [['sparse', Memory], ['wasm', WasmMemory]]) {
+  test(`${name}: pages are allocated on first touch`, () => {
+    const m = new Back();
+    m.map(B, 1 << 30, PROT_READ | PROT_WRITE); // 1 GB costs nothing until used
+    assert.equal(m.pageCount(), 0);
+    m.write32(B + 12345678, 0xdeadbeef);
+    assert.equal(m.read32(B + 12345678), 0xdeadbeef);
+    assert.equal(m.pageCount(), 1);
+  });
+
+  test(`${name}: file mappings copy lazily and keep their offset when split`, () => {
+    const file = Uint8Array.from({ length: 3 * 4096 }, (_, i) => (i >> 12) + 1);
+    const m = new Back();
+    m.map(B, 3 * 4096, PROT_READ, file, 0);
+    m.protect(B + 0x1000, 4096, PROT_READ | PROT_WRITE); // split into three ranges
+    assert.equal(m.vmas.length, 3);
+    assert.equal(m.read8(B), 1);
+    assert.equal(m.read8(B + 0x1000), 2);
+    assert.equal(m.read8(B + 0x2fff), 3);
+    m.write8(B + 0x1000, 9);
+    assert.throws(() => m.write8(B + 0x2000, 9), /protected/);
+  });
+
+  test(`${name}: findFree skips mapped ranges`, () => {
+    const m = new Back();
+    m.map(B + 0x100000, 0x2000, PROT_READ);
+    assert.equal(m.findFree(0x1000, B + 0x100000), B + 0x102000);
+    assert.equal(m.findFree(0x1000, B + 0x0ff000), B + 0x0ff000);
+    assert.equal(m.findFree(0x2000, B + 0x0ff000), B + 0x102000);
+  });
+
+  test(`${name}: unmapped and protected accesses fault`, () => {
+    const m = new Back();
+    assert.throws(() => m.read8(B + 0x5000), (e) => e.signal === 'SIGSEGV');
+    m.map(B + 0x5000, 4096, 0);
+    assert.throws(() => m.read8(B + 0x5000), /protected/);
+  });
+
+  test(`${name}: widen keeps contents and fills gaps`, () => {
+    const m = new Back();
+    m.map(B, 4096, PROT_READ);
+    m.writeBytes(B, Uint8Array.of(7));
+    m.widen(B, 3 * 4096, PROT_WRITE);
+    assert.equal(m.read8(B), 7);
+    m.write8(B, 8);
+    m.write8(B + 0x2000, 9);
+    assert.ok(m.canAccess(B, 3 * 4096, PROT_WRITE));
+  });
+
+  test(`${name}: unmapping zeroes, remapping reads zero, fork copies`, () => {
+    const m = new Back();
+    m.map(B, 0x3000, PROT_READ | PROT_WRITE);
+    m.write64(B + 0x1ff8, 0x1122334455667788n);
+    const child = m.clone();
+    m.write8(B, 1);
+    assert.equal(child.read64(B + 0x1ff8), 0x1122334455667788n);
+    assert.equal(child.read8(B), 0);
+    m.unmap(B, 0x3000);
+    m.map(B, 0x3000, PROT_READ);
+    assert.equal(m.read64(B + 0x1ff8), 0n);
+  });
+
+  test(`${name}: decoded code on a page is dropped when the page is written or remapped`, () => {
+    const m = new Back();
+    m.map(B, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
+    m.addCode(B + 0xffe, { len: 4 }); // crosses into the second page
+    m.write8(B + 0x1000, 0x90);
+    assert.equal(m.code.size, 0);
+    m.addCode(B + 0x10, { len: 2 });
+    m.protect(B + 0x1000, 0x1000, PROT_READ);
+    assert.equal(m.code.size, 1);
+    m.protect(B, 0x1000, PROT_READ);
+    assert.equal(m.code.size, 0);
+  });
+}
+
+test('wasm: guest addresses are biased into one WebAssembly memory, which grows', () => {
+  const m = new WasmMemory();
+  const start = m.wasm.buffer.byteLength;
+  m.map(0x40000000, 4096, PROT_READ | PROT_WRITE);
+  m.write32(0x40000000, 0xcafef00d);
+  assert.ok(m.wasm.buffer.byteLength > start);
+  assert.equal(new DataView(m.wasm.buffer).getUint32(0x40000000 - BIAS, true), 0xcafef00d);
+  assert.throws(() => m.map(0x10000, 4096, PROT_READ), /outside/); // the runtime area
+  assert.throws(() => m.map(2 ** 32, 4096, PROT_READ), /outside/);
 });
 
-test('file mappings copy lazily and keep their offset when split', () => {
-  const file = Uint8Array.from({ length: 3 * 4096 }, (_, i) => (i >> 12) + 1);
-  const m = new Memory();
-  m.map(0x20000, 3 * 4096, PROT_READ, file, 0);
-  m.protect(0x21000, 4096, PROT_READ | PROT_WRITE); // split into three ranges
-  assert.equal(m.vmas.length, 3);
-  assert.equal(m.read8(0x20000), 1);
-  assert.equal(m.read8(0x21000), 2);
-  assert.equal(m.read8(0x22fff), 3);
-  m.write8(0x21000, 9);
-  assert.throws(() => m.write8(0x22000, 9), /protected/);
+test('pool: small address spaces share memories in slots at their own addresses', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
+  const a = pool.create(), b = pool.create(), low = pool.create({ low: true });
+  assert.equal(pool.memories, 1);
+  assert.equal(low.layout.floor, BIAS + (2 << 20)); // slot 0 starts at the bottom
+  for (const m of [a, b]) assert.ok(m.layout.floor >= 64 << 20 && m.layout.limit - m.layout.floor === (64 << 20) - (2 << 20));
+  a.map(a.layout.floor, 4096, PROT_READ | PROT_WRITE);
+  b.map(b.layout.floor, 4096, PROT_READ | PROT_WRITE);
+  a.write32(a.layout.floor, 1);
+  b.write32(b.layout.floor, 2);
+  assert.equal(a.read32(a.layout.floor), 1);
+  assert.throws(() => a.map(a.layout.limit, 4096, PROT_READ), /outside/);
+  b.release();
+  const c = pool.create();
+  assert.equal(c.layout.floor, b.layout.floor); // the slot is reused, and was zeroed
+  c.map(c.layout.floor, 4096, PROT_READ);
+  assert.equal(c.read32(c.layout.floor), 0);
 });
 
-test('findFree skips mapped ranges', () => {
-  const m = new Memory();
-  m.map(0x100000, 0x2000, PROT_READ);
-  assert.equal(m.findFree(0x1000, 0x100000), 0x102000);
-  assert.equal(m.findFree(0x1000, 0x0ff000), 0x0ff000);
-  assert.equal(m.findFree(0x2000, 0x0ff000), 0x102000);
+test('pool: fork copies into the same slot elsewhere, or shares it and swaps on activate', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20, keep: 0 });
+  const p = pool.create();
+  const at = p.layout.floor;
+  p.map(at, 8192, PROT_READ | PROT_WRITE);
+  p.write32(at, 7);
+  const kids = [];
+  for (let i = 0; i < 5; i++) { const k = p.clone(); k.write32(at + 4096, i); kids.push(k); }
+  assert.equal(pool.memories, 2);
+  assert.equal(kids[0].resident, true);  // the same slot in a second memory
+  assert.equal(kids[1].resident, false); // no memory left: a second tenant of the parent's slot
+  for (const k of kids) assert.equal(k.layout.floor, at);
+  kids.forEach((k, i) => { k.activate(); assert.equal(k.read32(at), 7); assert.equal(k.read32(at + 4096), i); });
+  assert.equal(p.resident, false);
+  p.activate();
+  assert.equal(p.read32(at + 4096), 0);
+  assert.equal(new DataView(p.wasm.buffer).getUint32(at - BIAS, true), 7); // its pages are back in the slot
+  kids[3].write32(at, 9); // writes to a tenant that is not resident go to its own pages
+  assert.equal(p.read32(at), 7);
+  for (const k of kids) k.release();
+  assert.equal(p.space.tenants[p.slot].size, 1);
 });
 
-test('unmapped and protected accesses fault', () => {
-  const m = new Memory();
-  assert.throws(() => m.read8(0x5000), (e) => e.signal === 'SIGSEGV');
-  m.map(0x5000, 4096, 0);
-  assert.throws(() => m.read8(0x5000), /protected/);
-});
-
-test('widen keeps contents and fills gaps', () => {
-  const m = new Memory();
-  m.map(0x10000, 4096, PROT_READ);
-  m.writeBytes(0x10000, Uint8Array.of(7));
-  m.widen(0x10000, 3 * 4096, PROT_WRITE);
-  assert.equal(m.read8(0x10000), 7);
-  m.write8(0x10000, 8);
-  m.write8(0x12000, 9);
-  assert.ok(m.canAccess(0x10000, 3 * 4096, PROT_WRITE));
+test('pool: an address space that outgrows its slot moves to a memory of its own', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
+  const m = pool.create();
+  const at = m.layout.floor;
+  m.map(at, 4096, PROT_READ | PROT_WRITE);
+  m.write32(at, 5);
+  assert.ok(m.expand());
+  assert.equal(m.slot, null);
+  assert.ok(m.layout.limit > 1 << 30);
+  assert.equal(m.read32(at), 5);
+  assert.equal(pool.shared[0].tenants.every((t) => !t.size), true);
+  assert.equal(m.expand(), false);
+  const other = pool.create(); // no free memory but a free slot
+  assert.notEqual(other.space, m.space);
 });

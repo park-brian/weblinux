@@ -5,12 +5,14 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { Kernel } from '../src/linux/kernel.js';
 import { HostFS } from '../tools/lib/hostfs.js';
+import { Memory } from '../src/memory.js';
+import { WasmMemory } from '../src/wasm-memory.js';
 
 const BUSYBOX = '/usr/bin/busybox';
 
-function session() {
+function session(Back) {
   let screen = '';
-  const k = new Kernel({ fs: new HostFS('/'), cwd: '/tmp' });
+  const k = new Kernel({ fs: new HostFS('/'), cwd: '/tmp', createMemory: () => new Back() });
   const tty = k.createTty((b) => {
     const text = new TextDecoder().decode(b);
     // Answer cursor position queries the way a terminal emulator would.
@@ -37,8 +39,8 @@ function session() {
   };
 }
 
-test('an interactive shell on a terminal', { skip: !existsSync(BUSYBOX) && 'needs busybox' }, () => {
-  const s = session();
+for (const [name, Back] of [['sparse', Memory], ['wasm', WasmMemory]]) test(`an interactive shell on a terminal (${name} memory)`, { skip: !existsSync(BUSYBOX) && 'needs busybox' }, () => {
+  const s = session(Back);
   s.settle();
   assert.match(s.take(), /\$ $/);
 

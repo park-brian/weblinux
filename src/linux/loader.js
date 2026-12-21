@@ -5,10 +5,8 @@ import { parseElf, PT_LOAD, PT_INTERP, PT_PHDR, PF_R, PF_W, PF_X, ET_DYN } from 
 import { PAGE_SIZE, PROT_READ, PROT_WRITE, PROT_EXEC } from '../memory.js';
 import { RSP } from '../x86/cpu.js';
 
-// Where Linux puts things when address randomisation is off.
-export const EXEC_BASE = 0x555555554000;   // ELF_ET_DYN_BASE for PIE executables
-export const INTERP_BASE = 0x7ffff7fc3000; // roughly where ld.so lands
-export const STACK_TOP = 0x7ffffffff000;
+// Addresses come from the memory's layout (see LINUX_LAYOUT in memory.js):
+// Linux's own on the sparse back end, bottom-up on the WebAssembly one.
 export const STACK_SIZE = 8 << 20;
 
 const AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8, AT_ENTRY = 9,
@@ -19,24 +17,25 @@ function protOf(flags) {
   return (flags & PF_R ? PROT_READ : 0) | (flags & PF_W ? PROT_WRITE : 0) | (flags & PF_X ? PROT_EXEC : 0);
 }
 
-/** Map an ELF image's PT_LOAD segments. Returns { elf, base, end }. */
+/** Map an ELF image's PT_LOAD segments. Returns { elf, base, start, end }. */
 export function mapElf(mem, bytes, base) {
   const elf = parseElf(bytes);
   if (elf.header.type !== ET_DYN) base = 0;
-  let end = 0;
+  let start = Infinity, end = 0;
   for (const s of elf.segments) {
     if (s.type !== PT_LOAD || s.memsz === 0) continue;
     const vaddr = Number(s.vaddr) + base;
-    const start = Math.floor(vaddr / PAGE_SIZE) * PAGE_SIZE;
+    const begin = Math.floor(vaddr / PAGE_SIZE) * PAGE_SIZE;
     const stop = Math.ceil((vaddr + s.memsz) / PAGE_SIZE) * PAGE_SIZE;
     const prot = protOf(s.flags);
     // Segments can share a page at their boundary: keep what is there and
     // widen its permissions rather than wiping it.
-    mem.widen(start, stop - start, prot);
+    mem.widen(begin, stop - begin, prot);
     mem.writeBytes(vaddr, bytes.subarray(s.offset, s.offset + s.filesz));
+    start = Math.min(start, begin);
     end = Math.max(end, stop);
   }
-  return { elf, base, end };
+  return { elf, base, start, end };
 }
 
 /**
@@ -52,16 +51,22 @@ export function mapElf(mem, bytes, base) {
  * @param {string[]} p.env
  */
 export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) {
-  const exe = mapElf(mem, bytes, EXEC_BASE);
+  const L = mem.layout;
+  const exe = mapElf(mem, bytes, L.execBase);
+  if (exe.end > L.limit) throw Object.assign(new Error('executable outside the address space'), { errno: 12 });
   let entry = Number(exe.elf.header.entry) + exe.base;
+  // Bottom-up, the program break gets a hole after the executable and
+  // everything else goes above it.
+  let next = L.bottomUp ? exe.end + L.brkHole : 0;
   let interpBase = 0;
   if (exe.elf.interp) {
     const interpPath = exe.elf.interp;
     const st = kernel.fs.stat(interpPath, true);
     if (!st) throw Object.assign(new Error(`interpreter ${interpPath} not found`), { errno: 2 });
-    const interp = mapElf(mem, kernel.fs.readFile(interpPath), INTERP_BASE);
+    const interp = mapElf(mem, kernel.fs.readFile(interpPath), L.bottomUp ? next : L.interpBase);
     interpBase = interp.base;
     entry = Number(interp.elf.header.entry) + interp.base;
+    if (L.bottomUp) next = interp.end;
   }
 
   if (proc) proc.brk = exe.end;
@@ -75,10 +80,19 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
     phdr = Number(first.vaddr) + exe.base + exe.elf.header.phoff;
   }
 
-  // Stack.
-  mem.map(STACK_TOP - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE);
+  // Stack: at the layout's stack base if the executable leaves room there, else above everything.
+  let stackTop = L.stackTop;
+  if (L.bottomUp) {
+    const low = L.stackBase;
+    const fits = !mem.overlaps(low, STACK_SIZE) && (low + STACK_SIZE <= exe.start || low >= exe.end + L.brkHole);
+    const at = fits ? low : mem.findFree(STACK_SIZE, next);
+    if (at < 0) throw Object.assign(new Error('no room for the stack'), { errno: 12 });
+    stackTop = at + STACK_SIZE;
+    L.mmapBase = Math.max(next, fits ? 0 : stackTop);
+  }
+  mem.map(stackTop - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE);
   const enc = new TextEncoder();
-  let sp = STACK_TOP;
+  let sp = stackTop;
   const pushBytes = (b) => { sp -= b.length; mem.writeBytes(sp, b); return sp; };
   const pushStr = (s) => pushBytes(enc.encode(s + '\0'));
 

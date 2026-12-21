@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { runProgram, MemFS, Kernel } from '../src/index.js';
+import { runProgram, MemFS, Kernel, WasmMemory, MemoryPool } from '../src/index.js';
 import { HostFS } from '../tools/lib/hostfs.js';
 
 const hello = new URL('../build/programs/hello', import.meta.url);
 
-test('a static musl program runs against an in-memory filesystem', { skip: !existsSync(hello) && 'run tools/build-test-programs.sh first' }, () => {
+for (const [name, createMemory] of [['sparse', undefined], ['wasm', () => new WasmMemory()]]) test(`a static musl program runs against an in-memory filesystem (${name} memory)`, { skip: !existsSync(hello) && 'run tools/build-test-programs.sh first' }, () => {
   const bytes = new Uint8Array(readFileSync(hello));
   const fs = new MemFS({ '/bin/hello': bytes });
-  const r = runProgram({ path: '/bin/hello', argv: ['/bin/hello', 'x'], fs });
+  const r = runProgram({ path: '/bin/hello', argv: ['/bin/hello', 'x'], fs, createMemory });
   assert.equal(r.status, 3);
   assert.equal(new TextDecoder().decode(r.stdout), 'hello from /bin/hello with 2 args\narg 1: x\n');
 });
@@ -47,4 +47,22 @@ test('orphans are reaped when they exit', { skip: !existsSync('/usr/bin/busybox'
   const r = runProgram({ path: '/usr/bin/busybox', argv: ['busybox', 'sh', '-c', 'sh -c "sleep 1 &"; sleep 2'], fs: new HostFS('/') });
   assert.equal(r.status, 0);
   assert.deepEqual([...r.kernel.procs.values()].map((p) => p.state), ['zombie']); // only the top-level shell, kept for its status
+});
+
+const forks = new URL('../build/programs/forks', import.meta.url);
+
+test('500 live processes fit in 4 WebAssembly memories, and one that grows gets its own', { skip: !existsSync(forks) && 'run tools/build-test-programs.sh first' }, () => {
+  const fs = new MemFS({ '/bin/forks': new Uint8Array(readFileSync(forks)) });
+  const pool = new MemoryPool({ maxMemories: 4, sliceSize: 16 << 20, keep: 0 });
+  let r = runProgram({ path: '/bin/forks', argv: ['/bin/forks', '500', '8'], fs, createMemory: (o) => pool.create(o) });
+  assert.equal(new TextDecoder().decode(r.stdout), '500 of 500 children kept their memory\n');
+  assert.equal(r.status, 0);
+  assert.ok(pool.memories <= 4);
+  // Each child's 20 MB heap is more than a 16 MB slot holds, so each moves to a memory of its own.
+  let own = 0;
+  const whole = pool.whole.bind(pool);
+  pool.whole = () => { const s = whole(); own = Math.max(own, pool.dedicated.length); return s; };
+  r = runProgram({ path: '/bin/forks', argv: ['/bin/forks', '2', '20000'], fs, createMemory: (o) => pool.create(o) });
+  assert.equal(new TextDecoder().decode(r.stdout), '2 of 2 children kept their memory\n');
+  assert.equal(own, 2);
 });
