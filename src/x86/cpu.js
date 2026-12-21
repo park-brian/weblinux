@@ -126,7 +126,7 @@ export class CPU {
     return insn;
   }
 
-  /** Execute one instruction. */
+  /** Execute one instruction, and return it decoded. */
   step() {
     const rip = this.rip;
     const insn = this.fetch(rip);
@@ -139,6 +139,7 @@ export class CPU {
       if (e instanceof Fault) this.rip = rip;
       throw e;
     }
+    return insn;
   }
 
   // ---- registers ----

@@ -19,17 +19,17 @@
     return true;
   };
 
-  /** Run one case: {argv, stdin, cwd, env, maxInstructions}. */
+  /** Run one case: {argv, stdin, cwd, env, maxInstructions, translate}. */
   window.runCase = async (c) => {
     const t0 = performance.now();
     const pool = new MemoryPool({ maxMemories: 8 });
     const r = await runProgramAsync({
-      path: c.argv[0], argv: c.argv, env: c.env, cwd: c.cwd, fs, maxInstructions: c.maxInstructions,
+      path: c.argv[0], argv: c.argv, env: c.env, cwd: c.cwd, fs, maxInstructions: c.maxInstructions, translate: c.translate,
       stdin: new TextEncoder().encode(c.stdin ?? ''), createMemory: (o) => pool.create(o),
     });
     log.textContent = `${c.argv.join(' ')}: ${r.signal ?? r.status}`;
     return { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
-      unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, timedOut: r.timedOut,
+      unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, translated: r.translated?.insns ?? 0, timedOut: r.timedOut,
       crashes: r.crashes.map((x) => x.text), ms: performance.now() - t0 };
   };
 </script>

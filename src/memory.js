@@ -94,6 +94,7 @@ export class Memory {
 
   /** Called when a store hits an executable page: drop decodings from it. */
   onCodeWrite(page) {
+    this.regions?.drop(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
     const list = this.codePages.get(page);
     if (!list) return;
     for (const addr of list) this.code.delete(addr);
@@ -102,6 +103,7 @@ export class Memory {
 
   /** Drop cached decodings of [start, end), after a mapping change there. */
   flushCode(start = 0, end = Infinity) {
+    this.regions?.drop(start, end);
     if (!this.code.size) return;
     if (end === Infinity) { this.code.clear(); this.codePages.clear(); return; }
     const first = Math.floor(start / PAGE_SIZE), last = Math.ceil(end / PAGE_SIZE);
@@ -446,5 +448,5 @@ export class Memory {
   }
   copyPages(from) { for (const [no, d] of from.data) this.data.set(no, d.slice()); }
   /** Drop everything, when the last user of the address space is gone. */
-  release() { this.vmas = []; this.data.clear(); this.flushCode(); this.lastPageNo = -1; }
+  release() { this.vmas = []; this.data.clear(); this.flushCode(); this.regions = null; this.lastPageNo = -1; }
 }
