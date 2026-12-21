@@ -99,7 +99,8 @@ class Regions {
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
     this.imports = { m: { x87: x87Helper, mem: mem.space.wasm, chain: new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports.chain, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.run = new Map(); // entry rip -> { fn, entry, blocks, checked, slot, owner }
-    this.lo = Infinity;   // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
+    this.pages = new Map(); // page -> entry rips of regions with a block on it (some since dropped), for drop()
+    this.lo = Infinity;     // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
     this.hi = 0;
     this.hits = new Map(); // block start rip -> runs here (memory.js sets it to 0 when the code is written)
     mem.clearLookup();
@@ -119,6 +120,10 @@ class Regions {
     this.run.set(rip, r);
     for (const b of r.blocks) {
       this.mem.addCodeRange(b.rip, b.len); // a store to the region's pages exits to the interpreter, which drops it
+      for (let p = Math.floor(b.rip / PAGE_SIZE); p * PAGE_SIZE < b.rip + b.len; p++) {
+        const set = this.pages.get(p);
+        if (set) set.add(rip); else this.pages.set(p, new Set([rip]));
+      }
       this.lo = Math.min(this.lo, b.rip);
       this.hi = Math.max(this.hi, b.rip + b.len);
     }
@@ -135,18 +140,34 @@ class Regions {
   /** Drop regions overlapping [start, end), and their lookup cache entries. */
   drop(start, end) {
     if (end <= this.lo || start >= this.hi) return;
-    let dv = null;
-    for (const [rip, r] of this.run) {
-      if (!r.blocks.some((b) => b.rip < end && b.rip + b.len > start)) continue;
-      this.run.delete(rip);
-      // Its first instruction may still point at it, and outlive this address space.
-      r.owner = null;
-      r.fn = null;
-      if (rip >= 2 ** 32 || !this.mem.resident) continue; // a tenant's entries were cleared when it left
-      dv ??= new DataView(this.space.wasm.buffer);
-      const e = this.lookup + lookupEntry(rip);
-      if (dv.getUint32(e, true) === rip) dv.setUint32(e + 4, 0, true);
+    const first = Math.floor(Math.max(start, this.lo) / PAGE_SIZE), last = Math.ceil(Math.min(end, this.hi) / PAGE_SIZE);
+    if (last - first > this.pages.size) {
+      for (const [rip, r] of this.run) this.dropIf(rip, r, start, end);
+      return;
     }
+    for (let p = first; p < last; p++) {
+      const set = this.pages.get(p);
+      if (!set) continue;
+      for (const rip of set) {
+        const r = this.run.get(rip);
+        if (!r || this.dropIf(rip, r, start, end)) set.delete(rip);
+      }
+      if (!set.size) this.pages.delete(p);
+    }
+  }
+
+  /** Drop region r, entered at rip, if a block of it overlaps [start, end). */
+  dropIf(rip, r, start, end) {
+    if (!r.blocks.some((b) => b.rip < end && b.rip + b.len > start)) return false;
+    this.run.delete(rip);
+    // Its first instruction may still point at it, and outlive this address space.
+    r.owner = null;
+    r.fn = null;
+    if (rip >= 2 ** 32 || !this.mem.resident) return true; // a tenant's entries were cleared when it left
+    const dv = new DataView(this.space.wasm.buffer);
+    const e = this.lookup + lookupEntry(rip);
+    if (dv.getUint32(e, true) === rip) dv.setUint32(e + 4, 0, true);
+    return true;
   }
 }
 
