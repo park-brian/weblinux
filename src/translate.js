@@ -13,6 +13,12 @@
 // runs much of the same code) instantiates it on the first execution of its
 // entry, without counting to the threshold or lifting again (step 4.3).
 //
+// An address space's regions outlive it: the pool leaves them with its slot
+// (wasm-memory.js), and the next address space there that runs the same
+// program takes each one over at its entry's first run, once its bytes are
+// checked, without instantiating (step 5.1). A shell loop's every process
+// thus finds the code the last one translated ready to run.
+//
 // enter() copies the CPU's registers into the task record and runs regions
 // back to back while the next rip has one (they tail-call each other where
 // the lookup cache knows the next one), copying the record back only when
@@ -30,6 +36,8 @@ const modules = new Map();
 /** Lifted regions by entry rip, shared likewise: [{ module, blocks, code (each block's bytes), stops (rips) }]. */
 const lifted = new Map();
 const LIFTED_PER_RIP = 4;
+/** Table slots past which a slot's regions are not passed on, so that a slot running many programs starts afresh. */
+const MAX_SLOTS = 4096;
 
 /**
  * One address space's regions, and the table that regions tail-call each
@@ -43,12 +51,17 @@ class Regions {
   constructor(mem) {
     this.mem = mem;
     this.space = mem.space; // instances are bound to this memory
-    this.table = new WebAssembly.Table({ element: 'anyfunc', initial: 64 });
+    // The regions of the slot's last address space, instantiated on this
+    // slot's part of this memory, wait in `kept` until their entry runs here.
+    const warm = mem.warm?.space === mem.space && mem.warm.slots < MAX_SLOTS ? mem.warm : null;
+    mem.warm = null;
+    this.table = warm?.table ?? new WebAssembly.Table({ element: 'anyfunc', initial: 64 });
+    this.slots = warm?.slots ?? 0;
+    this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
     this.imports = { m: { mem: mem.space.wasm, tab: this.table, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.run = new Map(); // entry rip -> { fn, blocks, checked, slot, owner }
     this.hits = new Map(); // block start rip -> runs here (memory.js sets it to 0 when the code is written)
-    this.slots = 0;
     mem.clearLookup();
   }
 
@@ -96,7 +109,7 @@ export class Translator {
   constructor({ threshold = 100, check = 0 } = {}) {
     this.threshold = threshold;
     this.check = check;
-    this.stats = { lifted: 0, reused: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
+    this.stats = { lifted: 0, reused: 0, adopted: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
   }
 
   /** Whether this address space can run translated code. */
@@ -120,14 +133,26 @@ export class Translator {
     const n = (hits ?? 0) + 1;
     regions.hits.set(rip, n);
     if (hits !== undefined && n < this.threshold) return null;
-    return insn.region = regions.run.get(rip) ?? this.reuse(cpu, regions, rip) ?? (n < this.threshold ? null : this.translate(cpu, regions, rip, insn));
+    return insn.region = regions.run.get(rip) ?? this.adopt(cpu, regions, rip) ?? this.reuse(cpu, regions, rip) ?? (n < this.threshold ? null : this.translate(cpu, regions, rip, insn));
+  }
+
+  /** The region the slot's last address space left at rip, if its bytes are here; null if there is none. */
+  adopt(cpu, regions, rip) {
+    const r = regions.kept.get(rip);
+    if (!r) return null;
+    regions.kept.delete(rip);
+    if (!matches(cpu, regions.mem, r.entry)) return null;
+    for (const b of r.blocks) regions.mem.addCodeRange(b.rip, b.len);
+    r.owner = regions;
+    regions.run.set(rip, r);
+    this.stats.adopted++;
+    return r;
   }
 
   /** A region lifted before from the same bytes at rip, instantiated here; null if there is none. */
   reuse(cpu, regions, rip) {
-    const e = lifted.get(rip)?.find((e) => e.blocks.every((b, i) => holds(regions.mem, b.rip, e.code[i])));
+    const e = lifted.get(rip)?.find((e) => matches(cpu, regions.mem, e));
     if (!e) return null;
-    for (const at of e.stops) try { cpu.fetch(at).blockEnd = true; } catch { /* the interpreter reports the fault */ }
     this.stats.reused++;
     return this.instantiate(regions, rip, e);
   }
@@ -139,22 +164,24 @@ export class Translator {
     // The interpreter runs an instruction a block stopped before; a block starts after it.
     for (const stop of region?.stops ?? []) stop.insn.blockEnd = true;
     if (!region?.bytes) { insn.failed = true; this.stats.failed++; return null; }
-    let module = modules.get(region.key);
-    if (!module) {
-      modules.set(region.key, module = new WebAssembly.Module(region.bytes));
+    const { blocks } = region;
+    const e = { module: modules.get(region.key), blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
+    if (!e.module) {
+      modules.set(region.key, e.module = new WebAssembly.Module(region.bytes));
       this.stats.compiled++;
       const list = lifted.get(rip) ?? [];
       if (list.length === LIFTED_PER_RIP) list.shift();
-      lifted.set(rip, [...list, { module, blocks: region.blocks, code: region.blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) }]);
+      lifted.set(rip, [...list, e]);
     }
     this.stats.lifted++;
-    return this.instantiate(regions, rip, { module, blocks: region.blocks });
+    return this.instantiate(regions, rip, e);
   }
 
-  instantiate(regions, rip, { module, blocks }) {
+  /** Region `e` (a lifted entry) instantiated in this address space. */
+  instantiate(regions, rip, e) {
     // A store to the region's pages exits to the interpreter, which drops the region.
-    for (const b of blocks) regions.mem.addCodeRange(b.rip, b.len);
-    const r = { fn: new WebAssembly.Instance(module, regions.imports).exports.run, blocks, checked: 0, slot: -1, owner: regions };
+    for (const b of e.blocks) regions.mem.addCodeRange(b.rip, b.len);
+    const r = { fn: new WebAssembly.Instance(e.module, regions.imports).exports.run, entry: e, blocks: e.blocks, checked: 0, slot: -1, owner: regions };
     regions.add(rip, r);
     return r;
   }
@@ -261,10 +288,25 @@ export class Translator {
   }
 }
 
+/**
+ * Whether memory holds the bytes lifted entry `e` was made from, executable.
+ * If so, the instructions its blocks stopped before are marked as block
+ * ends, as translate() marked them where it was lifted.
+ */
+function matches(cpu, mem, e) {
+  if (!e.blocks.every((b, i) => holds(mem, b.rip, e.code[i]))) return false;
+  for (const at of e.stops) try { cpu.fetch(at).blockEnd = true; } catch { /* the interpreter reports the fault */ }
+  return true;
+}
+
 /** Whether memory holds `code` at addr, executable. */
 function holds(mem, addr, code) {
   try {
-    for (let i = 0; i < code.length; i++) if (mem.pageData(addr + i, PROT_EXEC)[(addr + i) & (PAGE_SIZE - 1)] !== code[i]) return false;
+    for (let i = 0; i < code.length;) {
+      const d = mem.pageData(addr + i, PROT_EXEC), off = (addr + i) & (PAGE_SIZE - 1), n = Math.min(PAGE_SIZE - off, code.length - i);
+      for (let j = 0; j < n; j++) if (d[off + j] !== code[i + j]) return false;
+      i += n;
+    }
   } catch (e) {
     if (e instanceof Fault) return false;
     throw e;

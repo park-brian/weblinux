@@ -82,6 +82,7 @@ class Space {
     this.u8 = new Uint8Array(this.wasm.buffer);
     this.tenants = Array.from({ length: slots }, () => new Set()); // slot -> its address spaces
     this.resident = new Array(slots).fill(null);                   // slot -> the one whose pages are in it
+    this.warm = new Array(slots).fill(null);                       // slot -> { exe, regions } its last address space left
   }
 
   /** Grow so that bytes [0, end) exist. Every resident address space drops its cached page view. */
@@ -108,7 +109,7 @@ export class MemoryPool {
    * @param {object} [opts]
    * @param {number} [opts.maxMemories] WebAssembly memories this pool may create
    * @param {number} [opts.sliceSize] bytes of guest address space in each slot of a shared memory
-   * @param {number} [opts.keep] empty memories of one slot kept for reuse rather than dropped
+   * @param {number} [opts.keep] empty memories kept for reuse rather than dropped, of one slot and shared each
    */
   constructor({ maxMemories = 100, sliceSize = 256 << 20, keep = 8 } = {}) {
     if (!(maxMemories >= 1)) throw new RangeError('a pool needs at least one memory');
@@ -132,11 +133,13 @@ export class MemoryPool {
 
   /**
    * A free slot in a shared memory: slot `index` if given, else any, keeping
-   * slot 0 (the only one that holds executables linked at low addresses) for last.
+   * slot 0 (the only one that holds executables linked at low addresses) for
+   * last. A slot that last ran `exe` comes first.
    */
-  slot(index = -1) {
-    const free = (s) => index >= 0 ? (s.tenants[index].size ? -1 : index) : s.tenants.findIndex((t, i) => i && !t.size);
-    for (const s of this.shared) { const i = free(s); if (i >= 0) return [s, i]; }
+  slot(index = -1, exe = null) {
+    const free = (s, i) => !s.tenants[i].size && (index < 0 ? i > 0 : i === index);
+    if (exe) for (const s of this.shared) { const i = s.warm.findIndex((w, i) => w?.exe === exe && free(s, i)); if (i >= 0) return [s, i]; }
+    for (const s of this.shared) { const i = index >= 0 ? (free(s, index) ? index : -1) : s.tenants.findIndex((t, i) => free(s, i)); if (i >= 0) return [s, i]; }
     if (index < 0) for (const s of this.shared) if (!s.tenants[0].size) return [s, 0];
     const s = this.newSpace(Math.floor(FULL / this.sliceSize));
     if (!s) return null;
@@ -144,9 +147,10 @@ export class MemoryPool {
     return [s, index >= 0 ? index : 1];
   }
 
-  /** A memory of its own. */
-  whole() {
-    const s = this.spare.pop() ?? this.newSpace(1);
+  /** A memory of its own, one that last ran `exe` if there is one. */
+  whole(exe = null) {
+    const i = exe ? this.spare.findIndex((s) => s.warm[0]?.exe === exe) : -1;
+    const s = (i >= 0 ? this.spare.splice(i, 1)[0] : this.spare.pop()) ?? this.newSpace(1);
     if (s) this.dedicated.push(s);
     return s;
   }
@@ -154,32 +158,35 @@ export class MemoryPool {
   /**
    * A new, empty address space. `low` asks for one whose addresses start at
    * the bottom of the guest range, for executables that are not position
-   * independent. With every memory in use it shares the least crowded slot.
+   * independent; `exe`, the program it will run, for a slot that last ran it
+   * (whose translated code it can take over). With every memory in use it
+   * shares the least crowded slot.
    */
-  create({ low = false } = {}) {
-    const got = this.slot(low ? 0 : -1);
-    if (got) return new WasmMemory({ pool: this, space: got[0], slot: got[1] });
-    const s = this.whole();
-    if (s) return new WasmMemory({ pool: this, space: s, slot: null });
+  create({ low = false, exe = null } = {}) {
+    const got = this.slot(low ? 0 : -1, exe);
+    if (got) return new WasmMemory({ pool: this, space: got[0], slot: got[1], exe });
+    const s = this.whole(exe);
+    if (s) return new WasmMemory({ pool: this, space: s, slot: null, exe });
     let best = null;
     for (const sp of [...this.shared, ...this.dedicated]) {
       const slots = sp.tenants.length > 1 ? (low ? [0] : sp.tenants.keys()) : [0];
       for (const i of slots) if (!best || sp.tenants[i].size < best[0].tenants[best[1]].size) best = [sp, i];
     }
-    return new WasmMemory({ pool: this, space: best[0], slot: best[0].tenants.length > 1 ? best[1] : null, resident: false });
+    return new WasmMemory({ pool: this, space: best[0], slot: best[0].tenants.length > 1 ? best[1] : null, resident: false, exe });
   }
 
-  /** An address space no longer uses its slot. */
-  leave(space, slot, m) {
+  /** An address space no longer uses its slot. The last one leaves `regions` (translate.js) there for the next. */
+  leave(space, slot, m, regions = null) {
     const i = slot ?? 0;
     space.tenants[i].delete(m);
     if (space.resident[i] === m) space.resident[i] = null;
     if (space.tenants[i].size) return;
+    space.warm[i] = regions && { exe: m.exe, regions };
     if (slot === null) {
       this.dedicated.splice(this.dedicated.indexOf(space), 1);
       if (this.spare.length < this.keep) this.spare.push(space);
-    } else if (space.empty && this.shared.filter((s) => s.empty).length > 1) {
-      this.shared.splice(this.shared.indexOf(space), 1); // keep one empty shared memory, drop others
+    } else if (space.empty && this.shared.filter((s) => s.empty).length > Math.max(1, this.keep)) {
+      this.shared.splice(this.shared.indexOf(space), 1); // keep a few empty shared memories, with what their slots last ran
     }
   }
 }
@@ -189,14 +196,23 @@ export class WasmMemory extends Memory {
    * Standalone, it has a memory of its own. A MemoryPool passes a space and a
    * slot (null for a memory of one slot), and `resident: false` for a second
    * tenant of a slot, whose pages stay in JavaScript until activate().
+   * `exe` names the program it runs: the regions a slot's last address space
+   * left are passed on (as `warm`) only to one running the same program.
    */
-  constructor({ pool = null, space = null, slot = null, resident = true } = {}) {
+  constructor({ pool = null, space = null, slot = null, resident = true, exe = null } = {}) {
     super();
     this.pool = pool;
     this.space = space ?? new Space(1);
     this.slot = slot;
+    this.exe = exe;
     this.resident = false;
-    this.space.tenants[slot ?? 0].add(this);
+    const i = slot ?? 0;
+    if (!this.space.tenants[i].size) {
+      const w = this.space.warm[i];
+      this.space.warm[i] = null;
+      this.warm = exe && w?.exe === exe ? w.regions : null;
+    }
+    this.space.tenants[i].add(this);
     this.layout = this.place();
     if (resident) this.activate();
   }
@@ -294,11 +310,11 @@ export class WasmMemory extends Memory {
   clone() {
     let space = null, slot = null, resident = true;
     if (this.pool) {
-      const got = this.slot !== null ? this.pool.slot(this.slot) : null;
+      const got = this.slot !== null ? this.pool.slot(this.slot, this.exe) : null;
       if (got) [space, slot] = got;
-      else if (!(space = this.pool.whole())) [space, slot, resident] = [this.space, this.slot, false];
+      else if (!(space = this.pool.whole(this.exe))) [space, slot, resident] = [this.space, this.slot, false];
     }
-    const m = new WasmMemory({ pool: this.pool, space, slot, resident });
+    const m = new WasmMemory({ pool: this.pool, space, slot, resident, exe: this.exe });
     m.vmas = this.vmas.map((v) => ({ ...v }));
     m.maxPages = this.maxPages;
     m.layout.mmapBase = this.layout.mmapBase;
@@ -316,9 +332,11 @@ export class WasmMemory extends Memory {
     const s = this.pool.whole();
     if (!s) return false;
     this.evict();
-    this.pool.leave(this.space, this.slot, this);
+    this.pool.leave(this.space, this.slot, this, this.regions); // its regions stay with the slot they are bound to
+    this.regions = null;
     this.space = s;
     this.slot = null;
+    s.warm[0] = null;
     s.tenants[0].add(this);
     this.layout = { ...this.place(), mmapBase: this.layout.mmapBase };
     this.activate(); // covers the mappings in the new memory
@@ -406,13 +424,18 @@ export class WasmMemory extends Memory {
     }
   }
 
-  /** The last user is gone: zero what it held, so its slot can be reused. */
+  /**
+   * The last user is gone: zero what it held, so its slot can be reused,
+   * and leave its translated regions there for the next address space.
+   */
   release() {
     if (this.resident) {
       const u8 = this.space.u8;
       this.eachHeld((no, host) => u8.fill(0, host, host + PAGE_SIZE));
     }
+    const regions = this.regions?.space === this.space ? this.regions : null;
+    this.regions = null; // kept whole, not dropped as code being unmapped
     super.release();
-    this.pool?.leave(this.space, this.slot, this);
+    this.pool?.leave(this.space, this.slot, this, regions);
   }
 }

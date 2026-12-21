@@ -29,8 +29,8 @@ jobs:
         run: node tools/verify-run.js --async test/cases.json
       - name: The same cases with hot blocks translated to WebAssembly, and the region check
         run: |
-          node tools/verify-run.js --translate --check test/cases.json
-          node tools/verify-run.js --translate --memory pool test/cases.json
+          node tools/verify-run.js --translate --check --memory pool test/cases.json
+          node tools/verify-run.js --translate --memory wasm test/cases.json
       - name: Benchmark, interpreted and translated
         run: node tools/bench.js --runs 1
       - name: Lockstep against the processor

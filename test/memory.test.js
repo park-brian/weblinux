@@ -135,6 +135,21 @@ test('pool: fork copies into the same slot elsewhere, or shares it and swaps on 
   assert.equal(p.space.tenants[p.slot].size, 1);
 });
 
+test('pool: a released slot keeps its regions for the next address space running the same program', () => {
+  const pool = new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20 });
+  const a = pool.create({ exe: '/bin/a' }), b = pool.create({ exe: '/bin/b' });
+  const left = [a, b].map((m) => m.regions = { space: m.space }); // as translate.js leaves them
+  a.release();
+  b.release();
+  assert.equal(pool.memories, 1); // kept, empty
+  const c = pool.create({ exe: '/bin/b' }), d = pool.create({ exe: '/bin/c' });
+  assert.equal(c.slot, b.slot);
+  assert.equal(c.warm, left[1]); // b's regions, passed on
+  assert.equal(d.warm, null);
+  const e = pool.create({ exe: '/bin/a' });
+  assert.equal(e.warm, null); // its slot was given to d, which runs another program
+});
+
 test('pool: an address space that outgrows its slot moves to a memory of its own', () => {
   const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
   const m = pool.create();

@@ -133,7 +133,7 @@ export class Kernel {
    * @param {boolean} [opts.trace] record every system call
    * @param {() => number} [opts.now] wall clock in ms
    * @param {number} [opts.seed] for getrandom and AT_RANDOM
-   * @param {(opts: {low?: boolean}) => Memory} [opts.createMemory]
+   * @param {(opts: {low?: boolean, exe?: string}) => Memory} [opts.createMemory]
    * @param {boolean|Translator} [opts.translate] run hot blocks as WebAssembly (with a WebAssembly memory back end)
    * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
    */
@@ -261,7 +261,8 @@ export class Kernel {
     }
     if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw errno(E.ENOEXEC);
 
-    const mem = this.createMemory({ low: bytes[16] === 2 }); // ET_EXEC: linked at fixed, low addresses
+    const exe = this.realpath(abs);
+    const mem = this.createMemory({ low: bytes[16] === 2, exe }); // ET_EXEC: linked at fixed, low addresses
     const cpu = this.newCpu(mem);
     const image = {};
     try {
@@ -280,7 +281,7 @@ export class Kernel {
     proc.mem = mem;
     task.cpu = cpu;
     proc.brkStart = proc.brk = image.brk;
-    proc.exePath = this.realpath(abs);
+    proc.exePath = exe;
     proc.comm = abs.slice(abs.lastIndexOf('/') + 1).slice(0, 15);
     for (const [fd, slot] of proc.fds) if (slot.cloexec) this.closeFd(proc, fd);
     // Caught signals revert to their default; ignored ones stay ignored.
