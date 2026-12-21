@@ -42,5 +42,9 @@ jobs:
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
           node tools/browser-shell.js --screenshot build/browser-shell.png
+      - name: The shell from the site the Pages workflow deploys
+        run: |
+          tools/build-site.sh build/site
+          node tools/browser-shell.js --root build/site
       - name: The bulk cases in Chromium
         run: node tools/browser-run.js test/cases.json

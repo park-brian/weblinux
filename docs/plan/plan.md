@@ -85,12 +85,46 @@ numbers are taken by hand by opening the page.
 | Step | Adds | Done when | Status |
 | --- | --- | --- | --- |
 | 3.1 WebAssembly encoder | `src/wasm/encode.js`: types, imports, functions, tables, element segments, memories, tail calls, `i64`, `v128` | Encoder tests pass `WebAssembly.validate` and run | done |
-| 3.2 CPU record | `src/x86/record.js`: the record layout shared by the interpreter and translator, and the runtime area layout (task records, status words, lookup cache). The interpreter keeps its own state and copies it to and from the record at slice boundaries (about 1 KB), so typed-array views never go stale when a memory grows and tenants can swap | Bulk cases pass with every slice going through the record in the runtime area. Lockstep stays clean with a round trip every 1,000 instructions | next |
-| 3.3 Block translator | Decoded block cache and execution counts in the interpreter. A lifter for one block per region covering `mov`, `lea`, ALU, shifts, `push`, `pop`, `jcc`, `jmp`, `call`, `ret`, `setcc`, `cmovcc`, `movzx`, `movsx`, `imul`, with materialised flags; anything else calls the interpret-one helper. Region modules, lookup cache, run loop integration | Bulk run cases pass with translation on | planned |
-| 3.4 Region check | `tools/region-check.js`: during bulk runs, runs each translated region and the interpreter from the same state and compares registers, flags, memory written and exit | Clean over all cases. Runs in CI | planned |
-| 3.5 Invalidation | Code page tracking, `mprotect`, `munmap` and writes to code pages invalidate translations and decoded blocks | A self-modifying test program and a JIT-style test program match native | planned |
-| 3.6 Wider lifting | SSE2 through `v128` and scalar floats with the x86 NaN rules, x87 and string instructions through helpers, division with fault exits | Interpreted share under 5 percent in the bulk run cases. Expansion factor recorded | planned |
-| 3.7 Translator worker | Translation off the engine worker, batches of regions per module, lazy instantiation per address space | Manual: the browser shell runs translated. Browser runner passes with translation on | planned |
+| 3.2 CPU record | `src/x86/record.js`: the record layout shared by the interpreter and translator (registers, `rip`, flags, `fs` and `gs` bases, `mxcsr`, XMM registers, x87 state, exit status and fault address) and the runtime area layout (task records, status words, lookup cache). The interpreter keeps its own state and copies it to and from the record when control passes between it and translated code | A round trip through the record leaves every register unchanged (unit test over random states). Bulk cases pass with every slice going through the record in the runtime area. Lockstep stays clean with a round trip every 1,000 instructions | next |
+| 3.3 Eager WebAssembly memory | Translated code reads and writes the WebAssembly memory directly, so the page store must not depend on first touch there. The WebAssembly back end copies private file mappings in at `mmap` time and counts every page of an accessible mapping as present, so `fork`, slot swaps and release see what translated stores wrote. Inaccessible (`PROT_NONE`) ranges stay unallocated | A test writes a mapped page straight into the WebAssembly memory, then forks and swaps slots, and the child sees it. Bulk cases pass on `wasm` and `pool`. Fork cost of a BusyBox shell recorded |
+| 3.4 Block translator | `src/x86/lift.js` and `src/translate.js`. The interpreter counts executions per block start; a block run 50 times is translated (on the engine thread in this milestone). A region is one basic block: `mov`, `lea`, `add`/`sub`/`and`/`or`/`xor`/`cmp`/`test`, `inc`/`dec`, `neg`/`not`, shifts by constants, `push`, `pop`, `jcc`, `jmp`, `call`, `ret`, `setcc`, `cmovcc`, `movzx`, `movsx`, `imul`. The block ends before the first instruction outside that list, and the interpreter runs it. Registers live in locals, loaded from the record on entry and stored on exit; flags are computed in full by each instruction that writes them. Every memory access checks its address against the bottom 64 KB and the 4 GB limit and exits with the faulting instruction's `rip` instead of trapping, so the interpreter raises the fault precisely. One module per region, instantiated per address space. The run loop calls regions back to back while the next `rip` has one, and copies the record back to the interpreter only when it falls back | Bulk cases pass with translation on (`verify-run --translate`), in Node and in the browser runner. `tools/bench.js` records instructions per second, interpreted and translated, on a loop-heavy program and the shell's start | planned |
+| 3.5 Region check | `tools/region-check.js`: during bulk runs, runs each translated region and the interpreter from the same state and compares registers, flags, memory written and exit | Clean over all cases. Runs in CI | planned |
+| 3.6 Invalidation | Code page tracking, `mprotect`, `munmap` and writes to code pages invalidate translations and decoded blocks | A self-modifying test program and a JIT-style test program match native | planned |
+| 3.7 Wider lifting | SSE2 through `v128` and scalar floats with the x86 NaN rules, x87 and string instructions through helpers, division with fault exits, flag liveness within a block | Interpreted share under 5 percent in the bulk run cases. Expansion factor recorded | planned |
+| 3.8 Translator worker | Translation off the engine worker, batches of regions per module, lazy instantiation per address space | Manual: the browser shell runs translated. Browser runner passes with translation on | planned |
+
+### Review of the milestone 3 plan (2026-12-21)
+
+- **A new step 3.3.** The WebAssembly back end inherited the sparse one's
+  first-touch pages: file pages are copied when first read, and only touched
+  pages are copied by `fork`, swapped between slot tenants and zeroed on
+  release. Translated code bypasses that path, so it would read zeros from
+  file mappings and its stores would be lost on `fork`. The spec already
+  says the WebAssembly back end copies file mappings at `mmap` time; 3.3
+  does that and counts every accessible page as present. The cost is that
+  `fork` copies every mapped page (about 10 MB for the shell, around a
+  millisecond); a smaller initial stack can cut it later.
+- **No traps for faults.** A trap leaves no record of which instruction
+  faulted, and the region's earlier stores have already happened, so
+  re-running the block in the interpreter could repeat a read-modify-write.
+  Each access instead compares its address and exits with the faulting
+  instruction's `rip` and the registers as they were before it. One compare
+  and branch per access; milestone 4 can trade it for trap metadata.
+- **Unsupported instructions end the block** instead of calling an
+  interpret-one helper, so regions never re-enter the interpreter and the
+  record is the single source of truth while translated code runs.
+- **Unchecked mode's limits stay as the spec states.** Stores to read-only
+  mapped pages and accesses to unmapped pages inside the memory do not
+  fault in translated code. The region check compares against the
+  interpreter, which does fault, so a test that depends on such a fault is
+  marked and runs interpreted.
+- **Speed is the point of the milestone**, so 3.4 adds a benchmark and the
+  results are recorded from then on. The interpreter's 3.6 million
+  instructions a second in Chromium is the baseline.
+- **Deployment.** The page deploys to GitHub Pages from `main`
+  (`.github/workflows/static.yml`, site assembled by `tools/build-site.sh`).
+  CI checks the same assembled site in Chromium, so a change that breaks the
+  deployed page fails before it merges.
 
 ## Milestones 4 to 7
 
@@ -110,6 +144,8 @@ milestone 3 is done and the experiment results are in, since both change them.
 - Check Chromium's WebAssembly trap handler on a normal machine: in this container it crashes the page.
 - Slot tenants (2.2) swap whole address spaces, the runtime area included. Once translated code runs, a task's memory must be activated before any region call, not only after its first interpreted instruction, and region instances stay bound to the slot's memory.
 - x87 per-instruction vectors (the driver must carry x87 state).
+- The terminal has no input method support (IME composition, phone keyboards) and draws wide characters (CJK, emoji) in one cell.
+- The deployed page ships Ubuntu's BusyBox binary (GPL-2.0). The page links to its source package; an image built from source here would remove the dependency on the distribution's build.
 - Lockstep is slow after a million instructions on kernels without soft-dirty tracking; a cheaper way to find pages a system call wrote (per call, from its arguments) would fix it.
 
 ## Progress log

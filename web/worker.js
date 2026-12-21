@@ -21,9 +21,9 @@ self.onmessage = async ({ data: m }) => {
     self.postMessage({ type: 'status', text: `image ${(image.length / 1e6).toFixed(1)} MB` });
     shell = startShell({ image, rows: m.rows, cols: m.cols, output: (b) => self.postMessage({ type: 'output', data: b }) });
     shell.kernel.onCrash = (report) => self.postMessage({ type: 'crash', report });
-    setInterval(() => self.postMessage({ type: 'stats', instructions: shell.kernel.insns, ms: shell.engine.busyMs }), 500);
+    const stats = setInterval(() => self.postMessage({ type: 'stats', instructions: shell.kernel.insns, ms: shell.engine.busyMs }), 500);
     shell.done.then((result) => self.postMessage({ type: 'exit', result }),
-      (e) => self.postMessage({ type: 'status', text: `engine error: ${e?.stack ?? e}` }));
+      (e) => self.postMessage({ type: 'status', text: `engine error: ${e?.stack ?? e}` })).finally(() => clearInterval(stats));
   } else if (m.type === 'input') shell?.input(enc.encode(m.data));
   else if (m.type === 'resize') shell?.resize(m.rows, m.cols);
 };

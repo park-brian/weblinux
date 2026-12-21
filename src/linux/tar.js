@@ -56,7 +56,7 @@ export function readTar(bytes) {
     pax = {};
     path = absolute(path);
     const mode = oct(h, 100, 8) & 0o7777, mtime = oct(h, 136, 12);
-    if (type === '0' || type === '7' || type === '\0') out.push({ path, type: 'file', mode, data, mtime });
+    if (type === '0' || type === '7') out.push({ path, type: 'file', mode, data, mtime });
     else if (type === '5') out.push({ path, type: 'dir', mode, mtime });
     else if (type === '2') out.push({ path, type: 'link', mode, link, mtime });
     else if (type === '1') out.push({ path, type: 'hardlink', mode, link: absolute(link), mtime });

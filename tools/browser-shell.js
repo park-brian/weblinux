@@ -2,24 +2,30 @@
 // Check the browser shell end to end: serve the repository, open the page in
 // Chromium, type commands and read the terminal's screen.
 //
-//   node tools/browser-shell.js [--screenshot FILE]
+//   node tools/browser-shell.js [--screenshot FILE] [--root DIR]
 //
+// --root serves another directory laid out like the repository, such as the
+// site the Pages workflow assembles.
 // Needs build/image.tar (tools/build-image.js) and Playwright with Chromium.
 // Playwright is not a dependency of the project: the copy installed on the
 // machine (or by CI) is used.
 
 import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from './serve.js';
 
 const args = process.argv.slice(2);
-const shot = args.includes('--screenshot') ? args[args.indexOf('--screenshot') + 1] : null;
-if (!existsSync(new URL('../build/image.tar', import.meta.url))) { console.error('build/image.tar is missing: run node tools/build-image.js'); process.exit(2); }
+const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
+const shot = opt('--screenshot');
+const root = opt('--root') ? resolve(opt('--root')) + '/' : undefined;
+if (!existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), 'build/image.tar'))) { console.error('build/image.tar is missing: run node tools/build-image.js'); process.exit(2); }
 
 const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require(require.resolve('playwright', { paths: [process.cwd()] })); }
-const server = await serve({ port: 0, quiet: true });
+const server = await serve({ port: 0, quiet: true, root });
 // Chromium's WebAssembly trap handler crashes some sandboxed containers (see docs/plan/experiments.md).
 const browser = await playwright.chromium.launch({ args: ['--disable-features=WebAssemblyTrapHandler'] });
 const page = await browser.newPage({ viewport: { width: 900, height: 600 } });

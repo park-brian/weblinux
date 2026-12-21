@@ -33,11 +33,21 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The page boots an image built from Ubuntu's static BusyBox; the image
+      # is built here rather than kept in the repository.
+      - name: Build the shell's image
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q busybox-static
+          node tools/build-image.js
+      - name: Assemble the site
+        run: tools/build-site.sh _site
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          # Upload entire repository
-          path: '.'
+          path: '_site'
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
