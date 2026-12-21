@@ -444,3 +444,19 @@ test('the region check catches a region that disagrees with the interpreter', ()
   r.fn = (off) => { const ret = real(off); new DataView(mem.wasm.buffer).setBigUint64(off, 0n, true); return ret; }; // clobbers rax
   assert.throws(enter, /region check: region at 0x400000 .*register 0/);
 });
+
+test('chained regions stop at the budget, with the state of the instructions they ran', () => {
+  const mem = setup();
+  // loop: add rax, rcx; dec rdx; jnz loop; then int3
+  mem.writeBytes(CODE, Uint8Array.of(0x48, 0x01, 0xc8, 0x48, 0xff, 0xca, 0x75, 0xf8, 0xcc));
+  const cpu = new CPU(mem);
+  cpu.rip = CODE; cpu.r[1] = 1n; cpu.r[2] = 1000n;
+  const tr = new Translator({ threshold: 1 });
+  const n = tr.enter(cpu, mem, 300);
+  assert.ok(n >= 300 && n < 310 && n % 3 === 0, `ran ${n}`);
+  assert.equal(cpu.r[0], BigInt(n / 3));
+  assert.equal(cpu.r[2], BigInt(1000 - n / 3));
+  assert.equal(cpu.rip, CODE);
+  assert.equal(tr.enter(cpu, mem, 1e9), 3000 - n); // and runs on from there
+  assert.equal(cpu.r[2], 0n);
+});

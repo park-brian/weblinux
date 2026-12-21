@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>weblinux, embedded</title>
+</head>
+<body style="margin: 2em; font: 14px system-ui, sans-serif">
+<p>A shell embedded in a page with <code>mount()</code> from <code>web/embed.js</code>.</p>
+<div id="term" style="height: 420px; max-width: 760px"></div>
+<script type="module">
+  // ?from=BASE loads embed.js from BASE, which may be another origin (a CDN, as
+  // https://cdn.jsdelivr.net/gh/park-brian/weblinux@main/web/); ?image=URL picks the image.
+  const params = new URLSearchParams(location.search);
+  const base = params.get('from') ?? new URL('./', location.href).href;
+  const { mount } = await import(new URL('embed.js', base).href);
+  window.term = mount(document.getElementById('term'), { image: params.get('image') ?? undefined }).term;
+</script>
+</body>
+</html>

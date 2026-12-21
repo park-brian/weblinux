@@ -10,6 +10,11 @@ test('LEB128', () => {
   assert.deepEqual(sleb(64), [0xc0, 0x00]);
   assert.deepEqual(sleb(-123456), [0xc0, 0xbb, 0x78]);
   assert.deepEqual(sleb(-(2n ** 63n)), [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]);
+  // Numbers take a 32-bit fast path: it agrees with BigInt at its edges.
+  for (const n of [0x7f, 0x80, 0x7fffffff, 0x80000000, 0xffffffff, 2 ** 32, 2 ** 53 - 1]) assert.deepEqual(uleb(n), uleb(BigInt(n)), `uleb ${n}`);
+  for (const n of [-64, -65, 2 ** 31 - 1, -(2 ** 31), 2 ** 31, -(2 ** 31) - 1, 2 ** 40]) assert.deepEqual(sleb(n), sleb(BigInt(n)), `sleb ${n}`);
+  assert.deepEqual(new Code().i32Const(0xffffffff).b, new Code().i32Const(-1).b);
+  assert.deepEqual(new Code().i64Const(2 ** 40).b, new Code().i64Const(2n ** 40n).b);
 });
 
 test('arithmetic, locals, loops and i64', async () => {

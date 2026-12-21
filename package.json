@@ -4,7 +4,7 @@
   "private": true,
   "description": "Run x86-64 Linux programs in JavaScript by interpreting and translating them to WebAssembly",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "engines": { "node": ">=22" },
   "exports": { ".": "./src/index.js" },
   "scripts": {

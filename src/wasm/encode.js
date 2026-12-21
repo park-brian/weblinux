@@ -62,7 +62,12 @@ export const SIMD = {
   f64x2_add: 0xf0, f64x2_sub: 0xf1, f64x2_mul: 0xf2, f64x2_div: 0xf3,
 };
 
+// Numbers in the 32-bit range take a fast path; larger values go through BigInt.
 export function uleb(n, out = []) {
+  if (typeof n === 'number' && n >= 0 && n <= 0xffffffff) {
+    do { const b = n & 0x7f; n >>>= 7; out.push(n ? b | 0x80 : b); } while (n);
+    return out;
+  }
   let v = BigInt(n);
   if (v < 0n) throw new RangeError(`uleb of negative ${n}`);
   do {
@@ -75,6 +80,14 @@ export function uleb(n, out = []) {
 }
 
 export function sleb(n, out = []) {
+  if (typeof n === 'number' && (n | 0) === n) {
+    for (;;) {
+      const b = n & 0x7f;
+      n >>= 7;
+      if ((n === 0 && !(b & 0x40)) || (n === -1 && b & 0x40)) { out.push(b); return out; }
+      out.push(b | 0x80);
+    }
+  }
   let v = BigInt(n);
   for (;;) {
     const b = Number(v & 0x7fn);
@@ -84,10 +97,12 @@ export function sleb(n, out = []) {
   }
 }
 
-const utf8 = (s) => [...new TextEncoder().encode(s)];
+const encoder = new TextEncoder();
+const utf8 = (s) => Array.from(encoder.encode(s));
+const push = (out, bytes) => { for (let i = 0; i < bytes.length; i++) out.push(bytes[i]); return out; };
 const vec = (items, enc) => {
   const out = uleb(items.length);
-  for (const item of items) for (const b of enc(item)) out.push(b);
+  for (const item of items) push(out, enc(item));
   return out;
 };
 const name = (s) => { const b = utf8(s); return [...uleb(b.length), ...b]; };
@@ -103,8 +118,8 @@ const blocktype = (bt) => (bt === undefined || bt === 'void' ? [0x40] : typeof b
 export class Code {
   constructor() { this.b = []; }
   op(...bytes) { this.b.push(...bytes); return this; }
-  i32Const(v) { this.b.push(0x41); sleb(BigInt.asIntN(32, BigInt(v)), this.b); return this; }
-  i64Const(v) { this.b.push(0x42); sleb(BigInt.asIntN(64, BigInt(v)), this.b); return this; }
+  i32Const(v) { this.b.push(0x41); sleb(typeof v === 'number' ? v | 0 : BigInt.asIntN(32, BigInt(v)), this.b); return this; }
+  i64Const(v) { this.b.push(0x42); sleb(typeof v === 'number' && (v | 0) === v ? v : BigInt.asIntN(64, BigInt(v)), this.b); return this; }
   f64Const(v) { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, v, true); this.b.push(0x44, ...b); return this; }
   localGet(i) { this.b.push(0x20); uleb(i, this.b); return this; }
   localSet(i) { this.b.push(0x21); uleb(i, this.b); return this; }
@@ -235,7 +250,7 @@ export class Module {
 
   bytes() {
     const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    const append = (bytes) => { for (let i = 0; i < bytes.length; i++) out.push(bytes[i]); };
+    const append = (bytes) => push(out, bytes);
     const section = (id, items, enc = (x) => x) => {
       if (!items.length) return;
       const body = vec(items, enc);
@@ -260,8 +275,9 @@ export class Module {
         const last = groups[groups.length - 1];
         if (last && last[1] === t) last[0]++; else groups.push([1, t]);
       }
-      const body = [...vec(groups, ([n, t]) => [...uleb(n), t]), ...f.code.b, 0x0b];
-      return [...uleb(body.length), ...body];
+      const head = vec(groups, ([n, t]) => uleb(n).concat(t));
+      const body = uleb(head.length + f.code.b.length + 1);
+      return push(push(push(body, head), f.code.b), [0x0b]);
     });
     section(11, this.datas);
     return new Uint8Array(out);
