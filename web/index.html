@@ -15,12 +15,13 @@
   .term .cursor { background: var(--fg); color: var(--bg); }
   .term:not(:focus) .cursor { background: none; outline: 1px solid var(--fg); color: inherit; }
   #status { font: 12px system-ui, sans-serif; padding: 3px 8px; color: #999; border-top: 1px solid #333; display: flex; gap: 1em; }
-  #status span:last-child { margin-left: auto; }
+  #status #speed { margin-left: auto; }
+  #status a { color: #999; }
 </style>
 </head>
 <body>
 <div id="term"></div>
-<div id="status"><span id="msg">starting</span><span id="speed"></span></div>
+<div id="status"><span id="msg">starting</span><span id="speed"></span><a href="https://github.com/park-brian/weblinux">weblinux</a><a href="https://launchpad.net/ubuntu/+source/busybox">BusyBox source (GPL-2.0)</a></div>
 <script type="module">
   import { Terminal } from './terminal.js';
 
