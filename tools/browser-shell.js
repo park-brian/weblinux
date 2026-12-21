@@ -10,7 +10,9 @@
 // --cross-origin opens web/embed.html from a second origin, which loads the
 // engine and the image from the first, as a page does from a CDN.
 // Translated, the page is then reloaded, to check that it starts with the
-// translations the first visit kept (web/translation-cache.js).
+// translations the first visit kept (web/translation-cache.js). Served here,
+// the page also has the server's relay, and the shell fetches a page from
+// this machine through it (step 7.3).
 // Chromium runs with its default settings, as a visitor's browser does.
 // Needs build/image (tools/build-image.js) and Playwright with Chromium.
 // Playwright is not a dependency of the project: the copy installed on the
@@ -33,7 +35,7 @@ if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url
 const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require(require.resolve('playwright', { paths: [process.cwd()] })); }
-const server = url ? null : await serve({ port: 0, quiet: true, root });
+const server = url ? null : await serve({ port: 0, quiet: true, root, relay: true });
 const host = crossOrigin ? await serve({ port: 0, quiet: true, root }) : server;
 const browser = await playwright.chromium.launch();
 const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
@@ -74,7 +76,7 @@ const t0 = Date.now();
 const engine = url ? null : `http://127.0.0.1:${server.address().port}`;
 if (url) await page.goto(url);
 else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/build/image/`);
-else await page.goto(`${engine}/web/${args.includes('--interpret') ? '?translate=0' : ''}`);
+else await page.goto(`${engine}/web/?relay=/relay${args.includes('--interpret') ? '&translate=0' : ''}`);
 await until(/^~ [$#]$/m, 'the first prompt');
 const ready = Date.now() - t0;
 await page.click('#term');
@@ -102,6 +104,11 @@ if (!/^status 130$/m.test(s)) await fail('status after ^C');
   await page.keyboard.press('Enter');
   await until(/^world$/m, 'the edited line');
   while ((await prompts()) <= before) await page.waitForTimeout(50);
+}
+// A connection out of the guest, through the relay to this server (10.0.2.2 is this machine).
+if (server && !crossOrigin) {
+  s = await run(`wget -qO- http://10.0.2.2:${server.address().port}/web/index.html | head -1`);
+  if (!/^<!doctype html>$/m.test(s)) await fail('a page fetched through the relay');
 }
 if (errors.length) await fail('page errors');
 
