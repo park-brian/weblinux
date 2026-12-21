@@ -487,6 +487,21 @@ test('a region takes in the blocks it branches to that have run, and loops insid
   assert.equal(mem.regions.run.size, 0);
 });
 
+test('a return goes on to the block after the call in the same region', () => {
+  const mem = setup();
+  // A: call F.  B: dec rcx; jnz A.  int3.  F: add rax, 1; ret
+  mem.writeBytes(CODE, Uint8Array.of(0xe8, 0x08, 0, 0, 0, 0x48, 0xff, 0xc9, 0x75, 0xf6, 0xcc, 0x90, 0x90, 0x48, 0x83, 0xc0, 0x01, 0xc3));
+  const cpu = new CPU(mem);
+  cpu.rip = CODE; cpu.r[1] = 1000n; cpu.r[4] = BigInt(STACK + 0x8000);
+  const tr = new Translator({ threshold: 2 });
+  // A, F and B run once interpreted; then A is hot, and its region takes in F, and B after the call.
+  for (let i = 0; i < 20 && cpu.rip !== CODE + 10; i++) if (!tr.enter(cpu, mem, 10000)) cpu.step();
+  assert.equal(cpu.r[0], 1000n);
+  assert.deepEqual([tr.stats.lifted, tr.stats.entries, tr.stats.insns], [1, 1, 999 * 5]);
+  assert.equal(cpu.rip, CODE + 10);
+  assert.deepEqual(mem.regions.run.get(CODE).blocks.map((b) => [b.rip - CODE, b.next.map((t) => t - CODE)]), [[0, [13]], [13, [0, 13, 5]], [5, [0]]]);
+});
+
 test('another address space reuses a region lifted from the same bytes, on its first run', () => {
   // inc rax; int3, at an address no other test uses.
   const at = CODE + 0x6000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);

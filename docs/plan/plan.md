@@ -95,6 +95,47 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 4.5 (2026-12-21)
+
+- **How regions end.** Counting in the lifted code (a temporary counter
+  per region call, block run and kind of exit) over three runs: the shell
+  loop makes 2.5 million region calls for 91 million instructions (one per
+  36), running 8 blocks per call; 68 percent of the exits are `ret`, 17
+  percent indirect jumps, 13 percent branches out of the region. gzip: 53
+  percent `ret`, 43 percent branches. Only one exit in 1,000 instructions
+  goes back to JavaScript; the rest tail-call the next region through the
+  lookup cache.
+- **Exits are cheap.** Raising the region limits to 64 blocks and 2,048
+  instructions cut the shell loop's region calls by 46 percent and gzip's
+  by 95 percent, and neither got faster (best of nine runs, within this
+  machine's noise of about a tenth). So inline caches across regions,
+  which would replace a hash and a table call with a compare and a table
+  call, are not worth their code; the limits stay at 16 and 512, since
+  bigger regions cost more to lift and compile.
+- **Returns inside a region.** A call's block now queues the block after
+  it, if it has run, and a block ending in `ret` or an indirect `jmp` or
+  `call` lists every block of the region as where it may go on: the
+  dispatch compares `rip` with each. A function called from a loop then
+  runs in the loop's region (a test builds one and checks one entry
+  runs all 1,000 iterations; a planted wrong dispatch is caught). Region
+  calls fall 9 percent in the shell loop and 20 percent in gzip; times
+  are unchanged within the noise.
+- **Benchmark** (Node 22, best of 3, memories from a pool): sha256 623M
+  instructions/s, gzip 385M/s, shell loop 208M/s, shell start 16.5M/s;
+  translated code is now 49 to 64 percent of the long workloads' time.
+  The bulk cases take 4.3 s in Chromium.
+
+### Review of the plan after 4.5 (2026-12-21)
+
+- **Flag liveness is 4.6.** The 4.2 notes dropped lazy flags because
+  translated code was 7 to 23 percent of the time and said they come back
+  once it is the largest share. It is now: 49 percent of sha256, 64 of
+  gzip, 54 of the shell loop. SSE floating point, x87 helpers and the
+  benchmark check move to 4.7 to 4.9.
+- **The shell start** is the interpreter (38 percent) and instantiating
+  reused regions (19 percent). Neither changes with 4.6; they wait for
+  milestone 5's warm process slots and translation cache.
+
 ### Notes from step 4.4 (2026-12-21)
 
 - **Where the garbage was.** An allocation profile (the inspector's
@@ -565,10 +606,11 @@ milestone granularity and split when milestone 4 is done.
 | 4.2 String instructions | `movs` and `stos`, once or with `rep`, as one `memory.copy` or `memory.fill` (a loop of stores for `stos` wider than a byte), after checking that both ranges are in the address space, the destination's pages have no code marks, and a copy does not overlap its source from above; otherwise, or with DF set, the interpreter runs it. `cmps`, `scas` and `lods` stay interpreted | Lifting test covers them from random states, including overlapping copies; bulk cases and region check clean | done |
 | 4.3 Where the time goes | `tools/bench.js` reports where each workload's translated run spends its time (translated code, interpreter, translation, kernel, memory, garbage collection, other), from a CPU profile. Then the largest shares it showed, the interpreter and translation in every new process: a lifted region is kept with its blocks' bytes, and a later process running the same bytes at the same address instantiates it at its entry's first run, without counting or lifting | The split in the benchmark output, in CI; a test of reuse across address spaces; bulk cases and region check clean | done |
 | 4.4 Garbage and guest memory | The next largest shares after 4.3 (10 to 24 percent each), by allocation and CPU profiles per function: decoded instructions shared by every address space (checked against the bytes at each first fetch), with block counts kept per address space; interpreted `rep movs` and `rep stos` a page at a time; the scan for pages in use (release, fork, swaps) in WebAssembly | Each workload's gc and memory shares down by half; bulk cases and region check clean | done (see the notes) |
-| 4.5 Indirect jumps and returns | Inline caches for `ret` and indirect `jmp`/`call` (compare with the last target, tail-call its slot), and a return-address shortcut | Shell start and the shell loop benchmarks recorded; region check clean | next |
-| 4.6 SSE floating point | Scalar and packed `float`/`double` arithmetic, conversions and comparisons with the x86 NaN and rounding rules (`mxcsr` round-to-nearest fast path, others fall back) | Lifting test with NaN, infinity and denormal inputs; vectors clean | planned |
-| 4.7 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | planned |
-| 4.8 Benchmarks in CI | `tools/bench.js --json` stored per run, and a failing check when a workload drops by more than a set margin | Runs in CI | planned |
+| 4.5 Indirect jumps and returns | A region takes in the block after each of its calls that has run, and a `ret` or an indirect `jmp`/`call` goes on to whichever of the region's blocks its target is (the return-address shortcut). Inline caches across regions were measured first and left out: a chained exit is already cheap (see the notes) | Shell start and the shell loop benchmarks recorded; region check clean; a planted dispatch bug caught | done |
+| 4.6 Flag liveness | Retry lazy flags (the last flag writer's operands kept in locals, flags computed only where read, `jcc`/`setcc`/`cmov` fused with the comparison), now that translated code is the largest share of every long workload | The flag reader test and region check clean; sha256, gzip and the shell loop faster, or dropped again | next |
+| 4.7 SSE floating point | Scalar and packed `float`/`double` arithmetic, conversions and comparisons with the x86 NaN and rounding rules (`mxcsr` round-to-nearest fast path, others fall back) | Lifting test with NaN, infinity and denormal inputs; vectors clean | planned |
+| 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | planned |
+| 4.9 Benchmarks in CI | `tools/bench.js --json` stored per run, and a failing check when a workload drops by more than a set margin | Runs in CI | planned |
 
 | Milestone | Steps, in order |
 | --- | --- |
@@ -610,3 +652,4 @@ milestone granularity and split when milestone 4 is done.
 | 2026-12-21 | Page fix | 13 | The deployed page crashed: the Pages job built its image on Ubuntu 26.04, whose BusyBox uses AVX, while CI tested 24.04's. The Pages job now runs on 24.04, deploys only after the browser check passes on the exact site, and checks the live page after deploying; the browser checks run Chromium with default settings and take `--url` |
 | 2026-12-21 | 4.3 | 14 | The benchmark shows where each workload's time goes. Regions are reused across processes from matching bytes, instantiated at first run: sha256 469M instructions/s, gzip 237M/s, shell loop 207M/s on repeated runs |
 | 2026-12-21 | 4.4 | 15 | Decodings shared by every address space, block counts per address space, `rep movs` and `rep stos` interpreted a page at a time, and the scan for pages in use in WebAssembly: a shell start makes 9 MB of garbage instead of 16, gzip 17 MB instead of 91, and gzip runs at 439M instructions/s (1.7x). The bulk cases take 4.1 s in Chromium (6.7 s) |
+| 2026-12-21 | 4.5 | 16 | Returns and indirect jumps go on inside their region when the target is one of its blocks, and a call's region takes in the block after it. Counting region exits showed chained exits are cheap, so inline caches across regions were left out. Flag liveness is next |
