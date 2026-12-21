@@ -5,9 +5,13 @@
 //
 // Each workload runs on the WebAssembly memory back end, once with the
 // interpreter alone and once with translation on, and must give the same
-// output both ways. The best of N runs is reported.
+// output both ways. The best of N runs is reported, and where the time of
+// one more translated run goes, from a CPU profile (step 4.3): translated
+// code, the interpreter, translation (lifting and compiling), the kernel,
+// guest memory, garbage collection, and the rest (host files, the runtime).
 
 import { readFileSync, writeFileSync } from 'node:fs';
+import { Session } from 'node:inspector/promises';
 import { runProgram } from '../src/run.js';
 import { WasmMemory } from '../src/wasm-memory.js';
 import { HostFS } from './lib/hostfs.js';
@@ -47,11 +51,40 @@ function best(w, translate) {
   return b;
 }
 
+// Where a sample's time goes, by the function it was taken in.
+const PARTS = ['translated', 'interpreter', 'translation', 'kernel', 'memory', 'gc', 'other'];
+function part({ functionName: f, url }) {
+  if (url === 'node:inspector' || f === '(idle)') return null; // the profiler's own calls
+  if (f.startsWith('wasm-function') || f === 'js-to-wasm') return 'translated';
+  if (f === 'Module' || f === 'Instance' || /\/src\/(translate|x86\/lift|wasm\/)/.test(url)) return 'translation';
+  if (/\/src\/x86\//.test(url)) return 'interpreter';
+  if (/\/src\/linux\//.test(url)) return 'kernel';
+  if (/\/src\/(wasm-)?memory\.js/.test(url)) return 'memory';
+  if (f === '(garbage collector)') return 'gc';
+  return 'other';
+}
+
+const session = new Session();
+session.connect();
+await session.post('Profiler.enable');
+await session.post('Profiler.setSamplingInterval', { interval: 100 });
+/** The share of one translated run's time in each part. */
+async function split(w) {
+  await session.post('Profiler.start');
+  once(w, true);
+  const { profile } = await session.post('Profiler.stop');
+  const nodes = new Map(profile.nodes.map((n) => [n.id, part(n.callFrame)]));
+  const ms = Object.fromEntries(PARTS.map((p) => [p, 0]));
+  profile.samples.forEach((id, i) => { const p = nodes.get(id); if (p) ms[p] += profile.timeDeltas[i] ?? 0; });
+  const total = Object.values(ms).reduce((a, b) => a + b, 0);
+  return Object.fromEntries(PARTS.map((p) => [p, ms[p] / total]));
+}
+
 const rows = [];
 for (const w of WORKLOADS) {
   const i = best(w, false), t = best(w, true);
   if (i.out !== t.out) throw new Error(`${w.name}: translated output differs`);
-  rows.push({ name: w.name, insns: i.insns, interpMs: i.ms, transMs: t.ms, translatedShare: t.translated / t.insns });
+  rows.push({ name: w.name, insns: i.insns, interpMs: i.ms, transMs: t.ms, translatedShare: t.translated / t.insns, split: await split(w) });
 }
 
 const m = (n) => (n / 1e6).toFixed(1);
@@ -62,4 +95,6 @@ for (const r of rows) {
   console.log(`| ${r.name} | ${m(r.insns)}M | ${m(r.insns / r.interpMs * 1000)}M/s | ${m(r.insns / r.transMs * 1000)}M/s | ` +
     `${(r.interpMs / r.transMs).toFixed(1)}x | ${(r.translatedShare * 100).toFixed(0)}% |`);
 }
+console.log(`\nWhere a translated run's time goes:\n\n| Workload | ${PARTS.join(' | ')} |\n|---|${PARTS.map(() => '---:').join('|')}|`);
+for (const r of rows) console.log(`| ${r.name} | ${PARTS.map((p) => `${(r.split[p] * 100).toFixed(0)}%`).join(' | ')} |`);
 if (opt.json) writeFileSync(opt.json, JSON.stringify({ node: process.version, rows }, null, 1));

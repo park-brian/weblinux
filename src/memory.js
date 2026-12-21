@@ -85,7 +85,12 @@ export class Memory {
   /** Cache a decoded instruction, indexed by the pages its bytes occupy. */
   addCode(addr, insn) {
     this.code.set(addr, insn);
-    const first = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + insn.len - 1) / PAGE_SIZE);
+    this.addCodeRange(addr, insn.len);
+  }
+
+  /** Note that [addr, addr + len) holds code (decoded or translated): a store to its pages drops what came from it. */
+  addCodeRange(addr, len) {
+    const first = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + len - 1) / PAGE_SIZE);
     for (let p = first; p <= last; p++) {
       const list = this.codePages.get(p);
       if (list) list.push(addr); else this.codePages.set(p, [addr]);

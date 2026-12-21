@@ -327,9 +327,9 @@ export class WasmMemory extends Memory {
     u8[base + RUNTIME.PERMISSIONS + this.markIndex(page)] = on ? CODE_MARK : 0;
   }
 
-  addCode(addr, insn) {
-    super.addCode(addr, insn);
-    for (let p = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + insn.len - 1) / PAGE_SIZE); p <= last; p++) this.mark(p, true);
+  addCodeRange(addr, len) {
+    super.addCodeRange(addr, len);
+    for (let p = Math.floor(addr / PAGE_SIZE), last = Math.floor((addr + len - 1) / PAGE_SIZE); p <= last; p++) this.mark(p, true);
   }
 
   onCodeWrite(page) {

@@ -487,6 +487,29 @@ test('a region takes in the blocks it branches to that have run, and loops insid
   assert.equal(mem.regions.run.size, 0);
 });
 
+test('another address space reuses a region lifted from the same bytes, on its first run', () => {
+  // inc rax; int3, at an address no other test uses.
+  const at = CODE + 0x6000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
+  const run = (bytes, tr) => {
+    const mem = setup();
+    mem.writeBytes(at, bytes);
+    const cpu = new CPU(mem);
+    cpu.rip = at;
+    return { n: tr.enter(cpu, mem, 10), cpu, mem };
+  };
+  const tr = new Translator({ threshold: 2 });
+  assert.equal(run(code, tr).n, 0);           // counted once: not hot yet, nothing to reuse
+  const first = run(code, new Translator({ threshold: 1 }));
+  assert.equal(first.n, 1);                   // lifted
+  const second = run(code, tr);
+  assert.equal(second.n, 1);                  // reused at its first run
+  assert.equal(second.cpu.r[0], 1n);
+  assert.equal(tr.stats.reused, 1);
+  // Other bytes at the same address are not the same region.
+  assert.equal(run(Uint8Array.of(0x48, 0xff, 0xc8, 0xcc), tr).n, 0); // dec rax
+  assert.equal(tr.stats.reused, 1);
+});
+
 test('regions are dropped when their code is unmapped or written', () => {
   const mem = setup();
   mem.writeBytes(CODE, Uint8Array.of(0x48, 0xff, 0xc0, 0xcc)); // inc rax
