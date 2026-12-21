@@ -9,6 +9,8 @@
 // served, such as the deployed one. --interpret turns translation off.
 // --cross-origin opens web/embed.html from a second origin, which loads the
 // engine and the image from the first, as a page does from a CDN.
+// Translated, the page is then reloaded, to check that it starts with the
+// translations the first visit kept (web/translation-cache.js).
 // Chromium runs with its default settings, as a visitor's browser does.
 // Needs build/image (tools/build-image.js) and Playwright with Chromium.
 // Playwright is not a dependency of the project: the copy installed on the
@@ -103,8 +105,25 @@ if (!/^status 130$/m.test(s)) await fail('status after ^C');
 }
 if (errors.length) await fail('page errors');
 
+// Translations are kept between visits: once those of this one are saved, a
+// reload loads them and its shell starts with fewer to lift.
+let cache = '';
+if (!crossOrigin && !args.includes('--interpret')) {
+  const stats = () => page.evaluate(() => window.stats ?? {});
+  const end = Date.now() + 15000;
+  let m;
+  while (!((m = await stats()).lifted > 0 && m.saved >= m.lifted)) { if (Date.now() > end) await fail(`translations not saved: ${JSON.stringify(m)}`); await page.waitForTimeout(100); }
+  const t1 = Date.now();
+  await page.reload();
+  await until(/^~ [$#]$/m, 'the first prompt after a reload');
+  const again = Date.now() - t1;
+  while (!(m = await stats()).cached) { if (Date.now() > end + 5000) await fail(`no translations loaded: ${JSON.stringify(m)}`); await page.waitForTimeout(100); }
+  if (m.lifted * 4 > m.cached) await fail(`lifted ${m.lifted} with ${m.cached} cached`);
+  cache = `; ${m.cached} translations kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
+}
+
 const speed = await page.evaluate(() => document.getElementById('speed')?.textContent ?? 'embedded');
 if (shot) await page.screenshot({ path: shot });
 await browser.close();
 server?.close(); host?.close();
-console.log(`ok: prompt after ${ready} ms; pipeline, ls | wc, ^C, status and line editing checked (${speed})`);
+console.log(`ok: prompt after ${ready} ms; pipeline, ls | wc, ^C, status and line editing checked (${speed})${cache}`);

@@ -229,6 +229,11 @@ function liftBlock(rip, fetch, max) {
     indirect: !!last && indirect(last), returnsTo: last && isCall(last) ? at : undefined };
 }
 
+/** The cache key liftRegion gives a region, from its blocks and each block's bytes. */
+export function regionKey(blocks, code) {
+  return blocks.map((b, i) => b.rip.toString(16) + ':' + String.fromCharCode(...code[i])).join(' ');
+}
+
 /** Whether a control transfer goes where a register or memory says: ret, or jmp or call through r/m. */
 const indirect = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xc2 || insn.opcode === 0xc3 || (insn.opcode === 0xff && ((insn.reg & 7) === 2 || (insn.reg & 7) === 4)));
 /** Whether an instruction is a call, which a return comes back after. */

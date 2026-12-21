@@ -544,7 +544,7 @@ Packs exist because a file per request is slow when a program opens hundreds of 
 | --- | --- | --- |
 | Image | HTTP, cached by the browser and in origin-private storage | Read-only |
 | Overlay | Origin-private file system | Copy-up on first write, whiteouts for deletions. Clearing it resets the system |
-| Translation cache | Origin-private file system | Run-time translations, keyed by translator version and file hash, written when idle |
+| Translation cache | Origin-private file system | Run-time translations, one file per translator version, written when idle; a region is used where memory holds the bytes it was lifted from |
 
 ### Image builder
 
@@ -583,7 +583,7 @@ Milestones 1 to 4 run from a tar archive unpacked into the in-memory filesystem.
 
 ### Versioning
 
-The translator version is a hash of the translator’s code generation rules and the CPU record layout. It is part of every sidecar path and cache key. The runtime refuses a region module whose version differs from its own.
+The translator version is a hash of the translator’s code generation rules and the CPU record layout: in practice, of the source of every module translated code depends on (`TRANSLATOR_FILES` in `src/translate.js`, which a test keeps equal to its imports). It is part of every sidecar path and names the translation cache's file. The runtime refuses a region module whose version differs from its own.
 
 ## Testing
 
