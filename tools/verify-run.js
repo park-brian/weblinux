@@ -25,6 +25,10 @@
 //                            interpreter and fail the case where they disagree (the region check)
 //   --threshold N            with --translate, lift a block at its Nth run instead of its 100th
 //   --record-roundtrip       pass each task's state through its CPU record around every slice
+//   --image DIR              run the programs from an image (tools/build-image.js) instead of the
+//                            host's files, through the asynchronous run loop; cases run in /tmp
+//   --docker IMAGE           with --image: run them natively in containers of IMAGE, the image
+//                            DIR was built from (without it, or --expect, there is nothing to compare)
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
 //   --json FILE              write every result
@@ -44,6 +48,7 @@ import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
 import { Translator } from '../src/translate.js';
 import { isElf64X86 } from '../src/elf.js';
 import { HostFS } from './lib/hostfs.js';
+import { ImageFS } from '../src/linux/imagefs.js';
 import { verdict, report, ENV, loadCases } from './lib/cases.js';
 
 
@@ -65,6 +70,8 @@ async function main() {
     else if (a === '--translate') opt.translate = { ...opt.translate };
     else if (a === '--check') opt.translate = { ...opt.translate, check: 4 };
     else if (a === '--threshold') opt.translate = { ...opt.translate, threshold: +args[++i] };
+    else if (a === '--image') { opt.image = args[++i]; opt.async = true; }
+    else if (a === '--docker') opt.docker = args[++i];
     else if (a === '--record') opt.record = args[++i];
     else if (a === '--expect') opt.expect = args[++i];
     else if (a === '--json') opt.json = args[++i];
@@ -104,7 +111,7 @@ async function main() {
     const feed = () => {
       if (next >= cases.length) { current = null; w.disconnect(); return; }
       current = cases[next++];
-      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions, memory: opt.memory, async: opt.async, recordRoundTrip: opt.recordRoundTrip, translate: opt.translate });
+      w.send({ c: current, native: !expected && (!opt.image || opt.docker), maxInstructions: opt.maxInstructions, memory: opt.memory, async: opt.async, recordRoundTrip: opt.recordRoundTrip, translate: opt.translate, image: opt.image, docker: opt.docker });
     };
     const record = (r) => {
       if (expected) r.native = expected.get(r.name)?.native ?? null;
@@ -163,18 +170,20 @@ function dirCases(dir, extra) {
 // ---- worker ----
 
 function worker() {
-  const fs = new HostFS('/', 256 << 20);
+  let fs = null;
   const latin1 = (b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1');
   process.on('disconnect', () => process.exit(0));
   process.on('message', async (msg) => {
-    const { c, maxInstructions, async, recordRoundTrip, translate } = msg;
+    const { c, maxInstructions, async, recordRoundTrip, translate, image, docker } = msg;
+    fs ??= image ? await ImageFS.open(async (p) => new Uint8Array(readFileSync(join(image, p)))) : new HostFS('/', 256 << 20);
     const memory = translate && msg.memory === 'sparse' ? 'wasm' : msg.memory;
     const translator = translate && new Translator(translate);
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
     // A case that writes files gets a fresh directory. The interpreter runs
     // first: it never writes to the host, so the native run then starts from
-    // the same empty directory.
-    const cwd = c.tmpdir ? mkdtempSync('/tmp/verify-run-') : c.cwd ?? '/tmp';
+    // the same empty directory. From an image, both start from its /tmp.
+    const tmpdir = c.tmpdir && !image;
+    const cwd = tmpdir ? mkdtempSync('/tmp/verify-run-') : image ? '/tmp' : c.cwd ?? '/tmp';
     if (process.env.VERIFY_RUN_LOG) appendFileSync(process.env.VERIFY_RUN_LOG, `start ${c.name} rss=${(process.memoryUsage().rss / 1e6).toFixed(0)}MB\n`);
     const t0 = performance.now();
     let emu;
@@ -201,13 +210,13 @@ function worker() {
     emu.ms = performance.now() - t0;
     let native = null;
     if (msg.native) {
-      const n = spawnSync(c.argv[0], c.argv.slice(1), {
-        input: stdin, cwd, timeout: 10000, maxBuffer: 16 << 20,
-        env: Object.fromEntries(ENV.map((e) => e.split(/=(.*)/s).slice(0, 2))),
-      });
+      const env = Object.fromEntries(ENV.map((e) => e.split(/=(.*)/s).slice(0, 2)));
+      const n = docker
+        ? spawnSync('docker', ['run', '--rm', '-i', '-w', cwd, ...ENV.flatMap((e) => ['-e', e]), docker, ...c.argv], { input: stdin, timeout: 60000, maxBuffer: 16 << 20 })
+        : spawnSync(c.argv[0], c.argv.slice(1), { input: stdin, cwd, timeout: 10000, maxBuffer: 16 << 20, env });
       native = { status: n.status, signal: n.signal, stdout: latin1(n.stdout), stderr: latin1(n.stderr) };
     }
-    if (c.tmpdir) rmSync(cwd, { recursive: true, force: true });
+    if (tmpdir) rmSync(cwd, { recursive: true, force: true });
     process.send({ result: { name: c.name, argv: c.argv, xfail: c.xfail, native, emu }, rss: process.memoryUsage().rss });
   });
 }

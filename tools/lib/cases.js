@@ -21,10 +21,9 @@ export function verdict(r) {
 function rawVerdict(r) {
   const e = r.emu;
   if (e.signal === 'INTERNAL') return 'internal-error';
-  if (!r.native) return 'no-native';
   if (e.unimplemented) return 'unimplemented';
-  if (e.signal === 'INTERNAL') return 'internal-error';
   if (e.timedOut) return 'timeout';
+  if (!r.native) return 'no-native';
   const sameStatus = e.status === r.native.status && e.signal === r.native.signal;
   const sameOut = e.stdout === r.native.stdout;
   const sameErr = e.stderr === r.native.stderr;

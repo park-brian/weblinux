@@ -79,7 +79,7 @@ export const SYSCALL_NAMES = {
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
   273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
-  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 332: 'statx',
+  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 324: 'membarrier', 332: 'statx',
   334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
 
@@ -1017,6 +1017,7 @@ export class Kernel {
       case 293: return this.sysPipe(this.argPtr(0), this.argInt(1));
       case 302: return this.sysPrlimit(this.argInt(1), this.argPtr(2), this.argPtr(3));
       case 309: for (let i = 0; i < 2; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
+      case 324: return this.argInt(0) === 0 ? 0x1f : 0; // membarrier: one task runs at a time, so every barrier has been; QUERY lists GLOBAL to REGISTER_PRIVATE_EXPEDITED
       case 319: { // memfd_create: a file in no directory
         const flags = this.argInt(1);
         if (flags & ~7) throw errno(E.EINVAL); // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_HUGETLB
