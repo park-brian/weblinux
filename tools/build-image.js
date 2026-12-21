@@ -1,19 +1,30 @@
 #!/usr/bin/env node
-// Build the browser shell's image (src/linux/imagefs.js): a static BusyBox,
-// a link for each applet, and a minimal /etc.
+// Build an image (src/linux/imagefs.js): by default the browser shell's, a
+// static BusyBox, a link for each applet, and a minimal /etc; with --from,
+// a container image's files (an OCI layout or archive, or `docker save`
+// output: tools/lib/oci.js).
 //
 //   node tools/build-image.js [--busybox PATH] [--out DIR]
+//   node tools/build-image.js --from IMAGE --out DIR
 //
 // Defaults: /usr/bin/busybox (the busybox-static package), build/image.
 
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { writeImage } from './lib/image.js';
+import { readImage } from './lib/oci.js';
 
 const args = process.argv.slice(2);
 const opt = (name, def) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : def; };
 const busybox = opt('--busybox', '/usr/bin/busybox');
 const out = opt('--out', new URL('../build/image', import.meta.url).pathname);
+const from = opt('--from', null);
+if (from) {
+  const { entries, config } = readImage(from);
+  const { files, bytes } = writeImage(out, entries, config);
+  console.log(`${out}: ${entries.length} entries from ${from}, ${files} files, ${(bytes / 1e6).toFixed(1)} MB`);
+  process.exit(0);
+}
 
 const text = (s) => new TextEncoder().encode(s);
 const entries = [];

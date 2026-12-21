@@ -25,7 +25,11 @@ import { Engine } from './engine.js';
  */
 export function runProgram(opts) {
   const run = start(opts);
-  if (run.result.signal) return run.finish(null);
+  try {
+    run.began(run.kernel.spawn(run.spawn));
+  } catch (e) {
+    return run.finish(null, e);
+  }
   try {
     return run.finish(run.kernel.run({ maxInstructions: opts.maxInstructions ?? 5e8 }));
   } catch (e) {
@@ -41,7 +45,11 @@ export function runProgram(opts) {
  */
 export async function runProgramAsync(opts) {
   const run = start(opts);
-  if (run.result.signal) return run.finish(null);
+  try {
+    run.began(await run.kernel.spawnAsync(run.spawn)); // once its files are fetched, from an image
+  } catch (e) {
+    return run.finish(null, e);
+  }
   try {
     const engine = new Engine(run.kernel, { realTime: opts.realTime ?? false });
     return run.finish(await engine.run({ maxInstructions: opts.maxInstructions ?? 5e8 }));
@@ -50,7 +58,7 @@ export async function runProgramAsync(opts) {
   }
 }
 
-/** Set up a kernel and start the program. */
+/** Set up a kernel for the program; the caller spawns it (`spawn`) and passes the process to began(). */
 function start(opts) {
   const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxOutput = 16 << 20, trace = false, now, createMemory, recordRoundTrip, translate } = opts;
   const out = { 1: [], 2: [] };
@@ -62,12 +70,7 @@ function start(opts) {
   } });
   const result = { status: null, signal: null, error: null, unimplemented: null, timedOut: false };
   let proc = null;
-  try {
-    proc = kernel.spawn({ path, argv, env, cwd });
-    proc.topLevel = true;
-  } catch (e) {
-    fail(result, e, path);
-  }
+  const began = (p) => { proc = p; proc.topLevel = true; };
   const finish = (r, e) => {
     if (e) fail(result, e, path);
     else if (r) {
@@ -94,7 +97,7 @@ function start(opts) {
       kernel,
     };
   };
-  return { kernel, result, finish };
+  return { kernel, spawn: { path, argv, env, cwd }, began, finish };
 }
 
 function fail(result, e, path) {

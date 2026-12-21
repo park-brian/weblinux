@@ -242,6 +242,18 @@ export class Kernel {
     return proc;
   }
 
+  /** spawn(), once the files it reads have arrived from a filesystem that fetches them (Pending). */
+  async spawnAsync(opts) {
+    for (;;) {
+      try {
+        return this.spawn(opts);
+      } catch (e) {
+        if (!(e instanceof Pending)) throw e;
+        await e.promise;
+      }
+    }
+  }
+
   /** Replace the task's process image. Throws Errno, leaving the old image intact, if the file cannot run. */
   exec(task, path, argv, env, depth = 0) {
     const proc = task.proc;

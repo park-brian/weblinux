@@ -18,9 +18,10 @@ const sha256 = (d) => createHash('sha256').update(d).digest('hex');
 
 /**
  * Write `entries` as an image in `dir`, replacing what is there.
+ * @param {{cmd: string[], env: string[], cwd: string}} [config] what the image runs, from a container's configuration
  * @returns {{files: number, bytes: number}} files written and their total size
  */
-export function writeImage(dir, entries) {
+export function writeImage(dir, entries, config = null) {
   rmSync(dir, { recursive: true, force: true });
   for (const d of ['blobs', 'packs']) mkdirSync(join(dir, d), { recursive: true });
   let files = 0, bytes = 0;
@@ -67,6 +68,6 @@ export function writeImage(dir, entries) {
   }
   close();
 
-  put('manifest.json', new TextEncoder().encode(JSON.stringify({ version: IMAGE_VERSION, entries: out })));
+  put('manifest.json', new TextEncoder().encode(JSON.stringify({ version: IMAGE_VERSION, ...(config ? { config } : {}), entries: out })));
   return { files, bytes };
 }
