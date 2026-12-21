@@ -116,7 +116,8 @@ if (!/^status 130$/m.test(s)) await fail('status after ^C');
 }
 // A connection out of the guest, through the relay to this server (10.0.2.2 is this machine).
 if (server && !crossOrigin) {
-  s = await run(`wget -qO- http://10.0.2.2:${server.address().port}/web/index.html | head -1`);
+  const page1 = `http://10.0.2.2:${server.address().port}/web/index.html`;
+  s = await run(`{ wget -qO- ${page1} || curl -s ${page1}; } 2>/dev/null | head -1`); // BusyBox's wget, or Debian's curl
   if (!/^<!doctype html>$/m.test(s)) await fail('a page fetched through the relay');
 }
 if (errors.length) await fail('page errors');
@@ -134,7 +135,7 @@ if (!crossOrigin) {
   if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
   const was = (await stats()).stored;
   await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/profile');
-  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -c -e motd -e shells) $(stat -c %a /etc/profile) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
+  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -cx -e motd -e shells) $(stat -c %a /etc/profile) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
   const end = Date.now() + 15000;
   const translated = !args.includes('--interpret');
   const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
