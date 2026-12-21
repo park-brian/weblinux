@@ -18,6 +18,7 @@
 // Unknown system calls return ENOSYS and are counted by name, which tells the
 // bulk run tool what to implement next.
 
+import { procRoot } from './procfs.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
@@ -94,6 +95,8 @@ export class Process {
     this.pending = 0n;
     this.exePath = '/';
     this.comm = 'weblinux';
+    this.argv = parent?.argv ?? [];
+    this.env = parent?.env ?? [];
     this.brkStart = 0;
     this.brk = 0;
     this.state = 'live'; // live, zombie, reaped
@@ -146,6 +149,7 @@ export class Kernel {
     this.skew = 0;
     // Every change to files stays in memory, over whatever filesystem the host gave.
     this.fs = fs instanceof Vfs ? fs : new Vfs(fs, { now: () => this.now() });
+    this.fs.root.dir().set('proc', procRoot(this)); // over any /proc of the lower filesystem
     this.cwd = cwd;
     this.rng = seed >>> 0 || 1;
     this.createMemory = createMemory;
@@ -298,6 +302,8 @@ export class Kernel {
     proc.brkStart = proc.brk = image.brk;
     proc.exePath = exe;
     proc.comm = abs.slice(abs.lastIndexOf('/') + 1).slice(0, 15);
+    proc.argv = argv;
+    proc.env = env;
     for (const [fd, slot] of proc.fds) if (slot.cloexec) this.closeFd(proc, fd);
     // Caught signals revert to their default; ignored ones stay ignored.
     const actions = new Map();
@@ -1341,7 +1347,8 @@ export class Kernel {
     const fl = flags & ~(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC);
     const dev = devName(path);
     if (dev) return this.allocFd(new Device(dev, fl, this), 0, cloexec);
-    const self = /^\/(?:proc\/self\/fd|dev\/fd)\/(\d+)$/.exec(path) ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
+    const self = /^\/(?:proc\/(?:self|thread-self)\/fd|dev\/fd)\/(\d+)$/.exec(path.replace(`/proc/${this.proc.pid}/`, '/proc/self/'))
+      ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
     if (self) return this.allocFd(this.fd(Number(self[1])), 0, cloexec);
     if (path === '/dev/tty') {
       if (!this.proc.tty) throw errno(E.ENXIO);
@@ -1546,12 +1553,8 @@ export class Kernel {
     const path = this.str(pathPtr);
     if (len <= 0) throw errno(E.EINVAL);
     let target;
-    const fdm = /^\/proc\/self\/fd\/(\d+)$/.exec(path);
     if (path === '/proc/self/exe') target = this.proc.exePath;
-    else if (fdm) {
-      const f = this.fd(Number(fdm[1]));
-      target = f.path ?? (f instanceof PipeEnd ? `pipe:[${f.pipe.ino}]` : f instanceof Device ? `/dev/${f.name}` : '/dev/pts/0');
-    } else {
+    else {
       const node = this.lookup(this.resolve(path, dirfd), false);
       if (!node.isLink) throw errno(E.EINVAL);
       target = node.target;
@@ -1559,6 +1562,11 @@ export class Kernel {
     const bytes = encoder.encode(target).subarray(0, len);
     this.copyOut(buf, bytes);
     return bytes.length;
+  }
+
+  /** What /proc/<pid>/fd/<n> links to for open description `f`. */
+  fdTarget(f) {
+    return f.path ?? (f instanceof PipeEnd ? `pipe:[${f.pipe.ino}]` : f instanceof Device ? `/dev/${f.name}` : '/dev/pts/0');
   }
 
   sysGetdents64(fd, buf, len) {
