@@ -95,6 +95,55 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 6.1 (2026-12-21)
+
+- **30 cases**, 24 passing and 6 marked `xfail` with the step that
+  fixes them (6.2 /proc, 6.3 epoll, 6.4 socketpair, 6.5 shared memory).
+  `close_range` let Python's subprocess, and so the shell pipeline and
+  `check_output` cases, pass: without it the child closed descriptors
+  one at a time up to the limit. `creat` let tar pass. `openat2` and
+  `fchmodat2` now answer ENOSYS quietly, as their callers fall back.
+- **CPython costs about 1,800 guest instructions an iteration** of
+  `s += i * i % 7` and 41 million to start; the loop case runs 20,000
+  iterations to stay inside the bulk runner's budget. A Python
+  benchmark (the spec's) belongs with the images (6.6).
+- The run takes about 2.5 minutes on 4 cores, translated.
+
+### Review of the milestone 6 plan (2026-12-21)
+
+- **Driven by real programs.** The spec lists what milestone 6 adds; a
+  survey of 31 programs from the host's Ubuntu (`test/distro.json`)
+  found that threads, futexes and dynamic loading already work: Python
+  starts, runs threads, thread pools and sqlite, git commits, branches,
+  merges and packs, and perl runs, all matching native. 21 of the 31
+  pass. The rest fail for six reasons, which order the steps: no
+  `close_range`, so Python's subprocess falls back to closing every
+  possible descriptor and runs out of budget; no `epoll` (asyncio,
+  selectors); no `socketpair` (asyncio's self-pipe); `MAP_SHARED`
+  memory not shared after fork; the host's `/proc` showing through
+  (Python reads its thread count from `/proc/self/stat` and sees Node's
+  threads); `creat`.
+- **Order.** The small calls go with the cases (6.1) so subprocess works
+  from the start. /proc (6.2) comes before readiness because many
+  programs read it at start-up, and wrong answers from the host are
+  worse than none. Readiness (6.3) and local sockets (6.4) together
+  unblock asyncio. Shared memory (6.5) is the one design change: it
+  rests on there being one running task at a time (spec, "Threads"), so
+  copying shared pages at a switch gives exact sharing without shared
+  WebAssembly memories. Images in CI (6.6) come once Python and git pass
+  from the host, so a failure there is about the image, not the kernel.
+  x86-64-v2 (6.7), Go and Java (6.8) and checked code (6.9) serve newer
+  distributions and other runtimes, and are planned again with what the
+  earlier steps find.
+- **Checks.** Each step turns its `xfail` cases into passes, which CI
+  enforces in both directions. The host's programs differ between the
+  development container (Python 3.13) and CI (Ubuntu 24.04, 3.12); every
+  case compares against the same machine's native run, so both are
+  valid, and cases avoid output that depends on time, process ids or
+  the Python version.
+- **Not in this milestone:** sockets beyond the local ones, the network
+  relay and persistent storage (milestone 7).
+
 ### Notes from step 4.8 (2026-12-21)
 
 - **One helper, the interpreter's code.** Every region imports `m.x87`.
@@ -946,9 +995,22 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 5.6 Translation cache | Lifted regions kept in origin-private storage, keyed by translator version and their bytes, written when idle, so a reload starts warm | A reload's shell start lifts nothing anew, in the browser check | done |
 | 5.7 Translations with the image | `tools/build-translations.js` starts the image's shell as the page does, types commands into it, and writes the regions lifted to `translations/<version>.gz` in the image; the page preloads them once its shell is at its prompt, as it does the translation cache's. Static discovery is left for later (notes) | The browser check on the assembled site loads them and lifts few itself; the first prompt no slower; a first run of the trained commands' kind faster | done |
 
+Milestone 6, split after a survey of real programs (notes below):
+
+| Step | What | Check | Status |
+| --- | --- | --- | --- |
+| 6.1 Distribution cases | `test/distro.json`: Python (start-up, json, zlib, decimal, float formatting, threads, sqlite, files, subprocess, fork, sockets, selectors, asyncio, multiprocessing, shared mmap, signals), git (init, commit, branch, merge, gc, fsck), perl, coreutils, tar and gzip, from the host distribution, against native. Cases that need a later step are marked `xfail` with it, so CI fails when one starts passing too. `close_range`, `creat` and `mincore` | Runs in CI, translated, with the pool | done |
+| 6.2 /proc | A process filesystem generated by the kernel: `/proc/self` and `/proc/<pid>` (`stat`, `status`, `cmdline`, `maps`, `fd/`, `task/`, `exe`, `cwd`), `/proc/meminfo`, `/proc/cpuinfo`, `/proc/stat`, `/proc/uptime`; the host's `/proc` is no longer visible | Python's fork no longer warns of threads; `ps` and `top -bn1` in BusyBox; cases for each file | next |
+| 6.3 Readiness | `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`), `eventfd2`, `timerfd_*`, `signalfd4`, on the wait queues `poll` uses | asyncio and selectors cases pass; a C test of level and edge triggering, oneshot, timerfd expiry counts | planned |
+| 6.4 Local sockets | `socketpair` and `AF_UNIX` stream and datagram sockets, bound in the filesystem or the abstract namespace: `socket`, `bind`, `listen`, `accept4`, `connect`, `send`/`recv` families with `SCM_RIGHTS`, `shutdown`, `getsockname`, `getpeername`, socket options as needed | socketpair, asyncio subprocess and multiprocessing cases; a C test passing a descriptor | planned |
+| 6.5 Shared memory across processes | `MAP_SHARED` anonymous and file mappings (and so `/dev/shm`, `memfd_create`) seen by every process that maps them: as only one task runs at a time, shared pages are copied out of the memory of the process that last ran and into the next one's when the scheduler switches between them, and written to the file at `msync` and `munmap` | The shared mmap case; a C test of a counter shared by a parent and two children | planned |
+| 6.6 Distribution images in CI | Alpine and Debian images with Python and git (`docker build` in CI, `docker save`, `build-image.js --from`), running the distribution cases from the image through the asynchronous loop | Those cases pass from both images in CI | planned |
+| 6.7 x86-64-v2 | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT in the interpreter (then the lifter for the hot ones), advertised by CPUID; AVX stays unadvertised, and CPUID and XGETBV agree on it. Programs built for newer distribution baselines run | Lockstep vectors for every new form; BusyBox 1.37 (the page crash) runs | planned |
+| 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | planned |
+| 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | planned |
+
 | Milestone | Steps, in order |
 | --- | --- |
-| 6 Real distributions | Threads (`clone` with thread flags, `futex`, robust lists, TLS). `epoll`, `eventfd`, `timerfd`, `signalfd`, `statx`, `msync`, `memfd_create`. Shared anonymous memory across `fork`. Checked variant and check elimination. Checked stores for writable code. x86-64-v2 instructions. Reservations. Alpine and Debian images in CI |
 | 7 Network and persistence | Loopback sockets and local sockets. DNS over HTTPS. WebSocket relay in the development server. Persistent overlay |
 
 ## Open items outside the steps
@@ -998,5 +1060,6 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 2026-12-21 | 5.4 | 23 | The image format: a manifest, blobs and packs, read as files are read; the browser shell starts from it instead of a tar archive |
 | 2026-12-21 | 5.5 | 24 | `build-image.js --from` builds an image from an OCI layout or `docker save` archive; Alpine 3.21 runs from one in CI |
 | 2026-12-21 | 5.6 | 25 | Translations kept in origin-private storage between visits: a reload of the page loads the 238 regions the first visit lifted and lifts none |
-| 2026-12-21 | 4.8 | 27 | x87 instructions run inside translated blocks through one imported helper, the interpreter's exact code: a long double loop goes from 39 to 99.9 percent translated and 1.6 times faster, no longer slower than interpreting it |
 | 2026-12-21 | 5.7 | 26 | The image carries translations made by typing commands into its shell (1,850 regions, 0.9 MB); a first visit's commands run about 25 percent faster, and the page lifts 46 regions instead of 238 |
+| 2026-12-21 | 4.8 | 27 | x87 instructions run inside translated blocks through one imported helper, the interpreter's exact code: a long double loop goes from 39 to 99.9 percent translated and 1.6 times faster, no longer slower than interpreting it |
+| 2026-12-21 | Milestone 6 plan, 6.1 | 28 | Milestone 6 planned from 30 real programs from the host's Ubuntu; 24 pass after `close_range` and `creat`, the rest are marked for the steps that fix them |

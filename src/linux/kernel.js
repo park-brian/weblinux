@@ -60,7 +60,7 @@ export const SYSCALL_NAMES = {
   36: 'getitimer', 37: 'alarm', 38: 'setitimer', 39: 'getpid', 40: 'sendfile', 41: 'socket', 42: 'connect', 56: 'clone',
   57: 'fork', 58: 'vfork', 59: 'execve', 60: 'exit', 61: 'wait4', 62: 'kill', 63: 'uname', 72: 'fcntl', 73: 'flock',
   74: 'fsync', 75: 'fdatasync', 77: 'ftruncate', 78: 'getdents', 79: 'getcwd', 80: 'chdir', 81: 'fchdir', 82: 'rename',
-  83: 'mkdir', 84: 'rmdir', 86: 'link', 87: 'unlink', 88: 'symlink', 89: 'readlink', 90: 'chmod', 91: 'fchmod',
+  83: 'mkdir', 84: 'rmdir', 85: 'creat', 86: 'link', 87: 'unlink', 88: 'symlink', 89: 'readlink', 90: 'chmod', 91: 'fchmod',
   92: 'chown', 93: 'fchown', 94: 'lchown', 95: 'umask', 96: 'gettimeofday', 97: 'getrlimit', 98: 'getrusage',
   99: 'sysinfo', 100: 'times', 102: 'getuid', 104: 'getgid', 105: 'setuid', 106: 'setgid', 107: 'geteuid', 108: 'getegid',
   109: 'setpgid', 110: 'getppid', 111: 'getpgrp', 112: 'setsid', 113: 'setreuid', 114: 'setregid', 115: 'getgroups',
@@ -73,7 +73,7 @@ export const SYSCALL_NAMES = {
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
   273: 'set_robust_list', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
-  334: 'rseq', 435: 'clone3', 439: 'faccessat2',
+  334: 'rseq', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2',
 };
 
 export class Process {
@@ -680,6 +680,7 @@ export class Kernel {
 
   argInt(i) { return Number(BigInt.asIntN(32, this.arg(i))); }
   argNum(i) { return Number(BigInt.asIntN(64, this.arg(i))); }
+  argU32(i) { return Number(BigInt.asUintN(32, this.arg(i))); }
   argPtr(i) { const v = this.arg(i); return v >= 0x800000000000n ? -1 : Number(v); }
 
   /** A NUL-terminated string: a path (PATH_MAX) unless `max` says otherwise. */
@@ -841,6 +842,8 @@ export class Kernel {
       case 1: return this.sysWrite(this.argInt(0), this.argPtr(1), this.argNum(2));
       case 2: return this.sysOpen(AT_FDCWD, this.argPtr(0), this.argInt(1), this.argInt(2));
       case 3: return this.sysClose(this.argInt(0));
+      case 85: return this.sysOpen(AT_FDCWD, this.argPtr(0), O_CREAT | O_TRUNC | 1 /* O_WRONLY */, this.argInt(1)); // creat
+      case 436: return this.sysCloseRange(this.argU32(0), this.argU32(1), this.argInt(2));
       case 4: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), true);
       case 5: return this.sysFstat(this.argInt(0), this.argPtr(1));
       case 6: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), false);
@@ -890,6 +893,7 @@ export class Kernel {
       case 280: return this.sysUtimensat(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argInt(3));
       case 132: case 235: return this.sysUtimes(this.argPtr(0), this.argPtr(1), nr === 132);
       case 28: return this.sysMadvise(this.argNum(0), this.argNum(1), this.argInt(2));
+      case 27: return this.sysMincore(this.argNum(0), this.argNum(1), this.argPtr(2));
       case 32: return this.sysDup(this.argInt(0));
       case 33: return this.sysDup3(this.argInt(0), this.argInt(1), 0, true);
       case 34: return this.block();
@@ -968,7 +972,7 @@ export class Kernel {
       case 302: return this.sysPrlimit(this.argInt(1), this.argPtr(2), this.argPtr(3));
       case 309: for (let i = 0; i < 2; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
       case 318: { const n = this.argNum(1); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
-      case 332: case 334: case 435: return -E.ENOSYS; // statx, rseq, clone3: callers fall back
+      case 332: case 334: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, clone3, openat2, fchmodat2: callers fall back
     }
     this.unknown.set(nr, (this.unknown.get(nr) ?? 0) + 1);
     return -E.ENOSYS;
@@ -1371,6 +1375,24 @@ export class Kernel {
 
   sysClose(fd) {
     if (!this.closeFd(this.proc, fd)) throw errno(E.EBADF);
+    return 0;
+  }
+
+  /** close_range: close, or with CLOSE_RANGE_CLOEXEC mark close-on-exec, every descriptor in [first, last]; CLOSE_RANGE_UNSHARE first gives the process its own table. */
+  sysCloseRange(first, last, flags) {
+    const UNSHARE = 2, CLOEXEC = 4;
+    if (flags & ~(UNSHARE | CLOEXEC) || first > last) throw errno(E.EINVAL);
+    const proc = this.proc;
+    if (flags & UNSHARE) {
+      const fds = proc.fds;
+      proc.fds = new Map();
+      for (const [fd, slot] of fds) this.installFd(proc, fd, slot.d, slot.cloexec);
+    }
+    for (const [fd, slot] of [...proc.fds]) {
+      if (fd < first || fd > last) continue;
+      if (flags & CLOEXEC) slot.cloexec = true;
+      else this.closeFd(proc, fd);
+    }
     return 0;
   }
 
@@ -1908,6 +1930,15 @@ export class Kernel {
   sysMprotect(addr, len, prot) {
     if (addr % PAGE_SIZE) throw errno(E.EINVAL);
     if (!this.mem.protect(addr, Math.ceil(len / PAGE_SIZE) * PAGE_SIZE, prot)) throw errno(E.ENOMEM);
+    return 0;
+  }
+
+  /** mincore: every mapped page counts as resident. */
+  sysMincore(addr, len, vec) {
+    if (addr % PAGE_SIZE) throw errno(E.EINVAL);
+    const pages = Math.ceil(len / PAGE_SIZE);
+    if (!this.mem.isMapped(addr, Math.max(len, 1))) throw errno(E.ENOMEM);
+    this.copyOut(vec, new Uint8Array(pages).fill(1));
     return 0;
   }
 
