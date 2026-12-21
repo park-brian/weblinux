@@ -1060,6 +1060,6 @@ Milestone 6, split after a survey of real programs (notes below):
 | 2026-12-21 | 5.4 | 23 | The image format: a manifest, blobs and packs, read as files are read; the browser shell starts from it instead of a tar archive |
 | 2026-12-21 | 5.5 | 24 | `build-image.js --from` builds an image from an OCI layout or `docker save` archive; Alpine 3.21 runs from one in CI |
 | 2026-12-21 | 5.6 | 25 | Translations kept in origin-private storage between visits: a reload of the page loads the 238 regions the first visit lifted and lifts none |
-| 2026-12-21 | Milestone 6 plan, 6.1 | 28 | Milestone 6 planned from 30 real programs from the host's Ubuntu; 24 pass after `close_range` and `creat`, the rest are marked for the steps that fix them |
-| 2026-12-21 | 4.8 | 27 | x87 instructions run inside translated blocks through one imported helper, the interpreter's exact code: a long double loop goes from 39 to 99.9 percent translated and 1.6 times faster, no longer slower than interpreting it |
 | 2026-12-21 | 5.7 | 26 | The image carries translations made by typing commands into its shell (1,850 regions, 0.9 MB); a first visit's commands run about 25 percent faster, and the page lifts 46 regions instead of 238 |
+| 2026-12-21 | 4.8 | 27 | x87 instructions run inside translated blocks through one imported helper, the interpreter's exact code: a long double loop goes from 39 to 99.9 percent translated and 1.6 times faster, no longer slower than interpreting it |
+| 2026-12-21 | Milestone 6 plan, 6.1 | 28 | Milestone 6 planned from 30 real programs from the host's Ubuntu; 24 pass after `close_range` and `creat`, the rest are marked for the steps that fix them |
