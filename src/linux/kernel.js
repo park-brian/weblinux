@@ -20,6 +20,7 @@
 
 import { procRoot } from './procfs.js';
 import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
+import { UnixSocket, connectPair, encodeAddress, decodeAddress, isSocketNode, S_IFSOCK, QUEUE_BYTES, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
@@ -29,7 +30,7 @@ import {
 } from './files.js';
 import * as S from './signals.js';
 import { loadProgram } from './loader.js';
-import { Vfs, normalize } from './vfs.js';
+import { Vfs, Inode, normalize } from './vfs.js';
 import { Tty, TtyFile } from './tty.js';
 import { crashReport } from './diagnostics.js';
 import { writeRecord, readRecord, recordOffset } from '../x86/record.js';
@@ -59,7 +60,9 @@ export const SYSCALL_NAMES = {
   10: 'mprotect', 11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask', 15: 'rt_sigreturn', 16: 'ioctl',
   17: 'pread64', 18: 'pwrite64', 19: 'readv', 20: 'writev', 21: 'access', 22: 'pipe', 23: 'select', 24: 'sched_yield',
   25: 'mremap', 26: 'msync', 27: 'mincore', 28: 'madvise', 32: 'dup', 33: 'dup2', 34: 'pause', 35: 'nanosleep',
-  36: 'getitimer', 37: 'alarm', 38: 'setitimer', 39: 'getpid', 40: 'sendfile', 41: 'socket', 42: 'connect', 56: 'clone',
+  36: 'getitimer', 37: 'alarm', 38: 'setitimer', 39: 'getpid', 40: 'sendfile', 41: 'socket', 42: 'connect', 43: 'accept', 44: 'sendto',
+  45: 'recvfrom', 46: 'sendmsg', 47: 'recvmsg', 48: 'shutdown', 49: 'bind', 50: 'listen', 51: 'getsockname',
+  52: 'getpeername', 53: 'socketpair', 54: 'setsockopt', 55: 'getsockopt', 56: 'clone',
   57: 'fork', 58: 'vfork', 59: 'execve', 60: 'exit', 61: 'wait4', 62: 'kill', 63: 'uname', 72: 'fcntl', 73: 'flock',
   74: 'fsync', 75: 'fdatasync', 77: 'ftruncate', 78: 'getdents', 79: 'getcwd', 80: 'chdir', 81: 'fchdir', 82: 'rename',
   83: 'mkdir', 84: 'rmdir', 85: 'creat', 86: 'link', 87: 'unlink', 88: 'symlink', 89: 'readlink', 90: 'chmod', 91: 'fchmod',
@@ -75,8 +78,8 @@ export const SYSCALL_NAMES = {
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
   273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
-  286: 'timerfd_settime', 287: 'timerfd_gettime', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
-  334: 'rseq', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
+  286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
+  334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
 
 export class Process {
@@ -178,6 +181,7 @@ export class Kernel {
     this.onCrash = null;
     this.unknown = new Map(); // syscall number -> count
     this.futexWaiters = new Map();
+    this.unixNames = new Map(); // abstract socket name -> listening or bound socket
     this.boot = this.now();
     /** Called on every change that may unblock a task (the engine's wake). */
     this.onChange = null;
@@ -927,7 +931,22 @@ export class Kernel {
       case 38: return this.sysSetitimer(this.argInt(0), this.argPtr(1), this.argPtr(2));
       case 39: return this.proc.pid;
       case 40: return this.sysSendfile(this.argInt(0), this.argInt(1), this.argPtr(2), this.argNum(3));
-      case 41: return -E.EAFNOSUPPORT;
+      case 41: return this.sysSocket(this.argInt(0), this.argInt(1));
+      case 53: return this.sysSocketpair(this.argInt(0), this.argInt(1), this.argPtr(3));
+      case 42: return this.sysConnect(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 43: return this.sysAccept(this.argInt(0), this.argPtr(1), this.argPtr(2), 0);
+      case 288: return this.sysAccept(this.argInt(0), this.argPtr(1), this.argPtr(2), this.argInt(3));
+      case 44: return this.sysSendto(this.argInt(0), this.argPtr(1), this.argNum(2), this.argInt(3), this.argPtr(4), this.argInt(5));
+      case 45: return this.sysRecvfrom(this.argInt(0), this.argPtr(1), this.argNum(2), this.argInt(3), this.argPtr(4), this.argPtr(5));
+      case 46: return this.sysSendmsg(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 47: return this.sysRecvmsg(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 48: { const how = this.argInt(1); if (how < 0 || how > 2) throw errno(E.EINVAL); this.socket(this.argInt(0)).shutdown(how); return 0; }
+      case 49: return this.sysBind(this.argInt(0), this.argPtr(1), this.argInt(2));
+      case 50: return this.sysListen(this.argInt(0));
+      case 51: { const so = this.socket(this.argInt(0)); return this.putAddress(so.name, this.argPtr(1), this.argPtr(2)); }
+      case 52: { const so = this.socket(this.argInt(0)); if (!so.peer) throw errno(E.ENOTCONN); return this.putAddress(so.peer.name, this.argPtr(1), this.argPtr(2)); }
+      case 54: this.socket(this.argInt(0)); return 0; // setsockopt: accepted, without effect
+      case 55: return this.sysGetsockopt(this.argInt(0), this.argInt(1), this.argInt(2), this.argPtr(3), this.argPtr(4));
       case 56: return this.clone(this.argNum(0), this.argNum(1), this.argPtr(2), this.argPtr(3), this.argNum(4));
       case 57: return this.clone(S.SIGCHLD, 0, 0, 0, 0);
       case 58: return this.clone(CLONE_VM | CLONE_VFORK | S.SIGCHLD, 0, 0, 0, 0);
@@ -996,7 +1015,7 @@ export class Kernel {
       case 302: return this.sysPrlimit(this.argInt(1), this.argPtr(2), this.argPtr(3));
       case 309: for (let i = 0; i < 2; i++) { const p = this.argPtr(i); if (p > 0) this.copyOut(p, u32le(0)); } return 0;
       case 318: { const n = this.argNum(1); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
-      case 332: case 334: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, clone3, openat2, fchmodat2: callers fall back
+      case 332: case 334: case 434: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, pidfd_open, clone3, openat2, fchmodat2: callers fall back
     }
     this.unknown.set(nr, (this.unknown.get(nr) ?? 0) + 1);
     return -E.ENOSYS;
@@ -1590,6 +1609,7 @@ export class Kernel {
   /** What /proc/<pid>/fd/<n> links to for open description `f`. */
   fdTarget(f) {
     if (f.anon) return `anon_inode:${f.anon}`;
+    if (f instanceof UnixSocket) return `socket:[${f.ino}]`;
     return f.path ?? (f instanceof PipeEnd ? `pipe:[${f.pipe.ino}]` : f instanceof Device ? `/dev/${f.name}` : '/dev/pts/0');
   }
 
@@ -1848,6 +1868,213 @@ export class Kernel {
       return fd;
     }
     return this.allocFd(new SignalFd(this, mask, flags & O_NONBLOCK), 0, (flags & O_CLOEXEC) !== 0);
+  }
+
+  // ---- local sockets (sockets.js) ----
+
+  socket(fd) {
+    const f = this.fd(fd);
+    if (!(f instanceof UnixSocket)) throw errno(E.ENOTSOCK);
+    return f;
+  }
+
+  /** A new socket from socket(2)'s domain and type (with SOCK_NONBLOCK and SOCK_CLOEXEC). */
+  newSocket(domain, type) {
+    if (domain !== 1 /* AF_UNIX */) throw errno(E.EAFNOSUPPORT);
+    const kind = type & 0xf;
+    if (type & ~(0xf | O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
+    if (![SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET].includes(kind)) throw errno(E.ESOCKTNOSUPPORT);
+    return new UnixSocket(this, kind, type & O_NONBLOCK);
+  }
+
+  sysSocket(domain, type) {
+    return this.allocFd(this.newSocket(domain, type), 0, (type & O_CLOEXEC) !== 0);
+  }
+
+  sysSocketpair(domain, type, sv) {
+    const a = this.newSocket(domain, type), b = this.newSocket(domain, type);
+    connectPair(a, b);
+    const fa = this.allocFd(a, 0, (type & O_CLOEXEC) !== 0), fb = this.allocFd(b, 0, (type & O_CLOEXEC) !== 0);
+    this.copyOut(sv, concat(u32le(fa), u32le(fb)));
+    return 0;
+  }
+
+  /** The socket bound to address `name`, or throw ECONNREFUSED. */
+  boundSocket(name) {
+    if (name.startsWith('\0')) {
+      const so = this.unixNames.get(name);
+      if (!so) throw errno(E.ECONNREFUSED);
+      return so;
+    }
+    const node = this.lookup(this.resolve(name));
+    if (!isSocketNode(node)) throw errno(E.ECONNREFUSED);
+    if (!node.socket || node.socket.dead) throw errno(E.ECONNREFUSED);
+    return node.socket;
+  }
+
+  sysBind(fd, addr, len) {
+    const so = this.socket(fd);
+    if (so.name !== null) throw errno(E.EINVAL);
+    const name = decodeAddress(this.copyIn(addr, Math.min(len, 110)));
+    if (name.startsWith('\0')) {
+      if (this.unixNames.has(name)) throw errno(E.EADDRINUSE);
+      this.unixNames.set(name, so);
+    } else {
+      const path = this.resolve(name);
+      if (this.fs.walk(path, false).node) throw errno(E.EADDRINUSE);
+      so.node = this.fs.add(path, new Inode(this.fs, S_IFSOCK | (0o777 & ~this.proc.umask)));
+      so.node.socket = so;
+    }
+    so.name = name;
+    return 0;
+  }
+
+  sysListen(fd) {
+    const so = this.socket(fd);
+    if (so.type === SOCK_DGRAM) throw errno(E.EOPNOTSUPP);
+    if (so.peer) throw errno(E.EINVAL);
+    so.backlog ??= [];
+    return 0;
+  }
+
+  sysConnect(fd, addr, len) {
+    const so = this.socket(fd);
+    const target = this.boundSocket(decodeAddress(this.copyIn(addr, Math.min(len, 110))));
+    if (target.type !== so.type) throw errno(E.EPROTOTYPE);
+    if (so.type === SOCK_DGRAM) { so.peer = target; return 0; }
+    if (so.peer) throw errno(E.EISCONN);
+    if (!target.backlog) throw errno(E.ECONNREFUSED);
+    const server = new UnixSocket(this, so.type, 0); // the end accept returns
+    server.name = target.name;
+    server.pid = target.pid; // SO_PEERCRED names the listener
+    connectPair(so, server);
+    target.backlog.push(server);
+    this.changed();
+    return 0;
+  }
+
+  sysAccept(fd, addr, lenPtr, flags) {
+    const so = this.socket(fd);
+    if (!so.backlog) throw errno(E.EINVAL);
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
+    if (!so.backlog.length) {
+      if (so.flags & O_NONBLOCK) throw errno(E.EAGAIN);
+      return this.block();
+    }
+    const conn = so.backlog.shift();
+    conn.flags |= flags & O_NONBLOCK;
+    const nfd = this.allocFd(conn, 0, (flags & O_CLOEXEC) !== 0);
+    if (addr > 0) this.putAddress(conn.peer.name, addr, lenPtr);
+    return nfd;
+  }
+
+  /** Write sockaddr_un for `name` to addr, as much as *lenPtr allows, and its length to *lenPtr. */
+  putAddress(name, addr, lenPtr) {
+    if (addr <= 0) return 0;
+    const b = encodeAddress(name);
+    const room = new DataView(this.copyIn(lenPtr, 4).buffer).getUint32(0, true);
+    this.copyOut(addr, b.subarray(0, Math.min(room, b.length)));
+    this.copyOut(lenPtr, u32le(b.length));
+    return 0;
+  }
+
+  sysSendto(fd, buf, len, flags, addr, alen) {
+    const so = this.socket(fd);
+    const to = addr > 0 && so.type === SOCK_DGRAM ? this.boundSocket(decodeAddress(this.copyIn(addr, Math.min(alen, 110)))) : null;
+    return so.send(this.copyIn(buf, len), [], flags, to);
+  }
+
+  sysRecvfrom(fd, buf, len, flags, addr, lenPtr) {
+    const m = this.socket(fd).recv(len, flags);
+    this.copyOut(buf, m.data);
+    if (addr > 0) this.putAddress(m.from, addr, lenPtr);
+    for (const d of m.fds) if (--d.refs === 0) d.release(this); // no room for descriptors: they are closed
+    return flags & 0x20 /* MSG_TRUNC */ && m.size !== undefined ? m.size : m.data.length;
+  }
+
+  sysSendmsg(fd, msgPtr, flags) {
+    const so = this.socket(fd);
+    const dv = new DataView(this.copyIn(msgPtr, 56).buffer);
+    const name = Number(dv.getBigUint64(0, true)), namelen = dv.getUint32(8, true);
+    const vecs = this.iovecs(Number(dv.getBigUint64(16, true)), Number(dv.getBigUint64(24, true)));
+    const ctl = Number(dv.getBigUint64(32, true)), ctllen = Number(dv.getBigUint64(40, true));
+    const fds = [];
+    if (ctl > 0 && ctllen >= 16) {
+      const c = this.copyIn(ctl, ctllen), cv = new DataView(c.buffer);
+      for (let off = 0; off + 16 <= ctllen;) {
+        const clen = Number(cv.getBigUint64(off, true));
+        if (clen < 16 || off + clen > ctllen) throw errno(E.EINVAL);
+        if (cv.getInt32(off + 8, true) === 1 && cv.getInt32(off + 12, true) === 1) // SOL_SOCKET, SCM_RIGHTS
+          for (let i = off + 16; i + 4 <= off + clen; i += 4) fds.push(this.fd(cv.getInt32(i, true)));
+        off += (clen + 7) & ~7;
+      }
+    }
+    const to = name > 0 && so.type === SOCK_DGRAM ? this.boundSocket(decodeAddress(this.copyIn(name, Math.min(namelen, 110)))) : null;
+    return so.send(concat(...vecs.map(([b, l]) => (l ? this.copyIn(b, l) : new Uint8Array(0)))), fds, flags, to);
+  }
+
+  sysRecvmsg(fd, msgPtr, flags) {
+    const MSG_CTRUNC = 8, MSG_CMSG_CLOEXEC = 0x40000000;
+    const so = this.socket(fd);
+    const b = this.copyIn(msgPtr, 56), dv = new DataView(b.buffer);
+    const vecs = this.iovecs(Number(dv.getBigUint64(16, true)), Number(dv.getBigUint64(24, true)));
+    const m = so.recv(vecs.reduce((n, [, l]) => n + l, 0), flags);
+    let o = 0;
+    for (const [base, len] of vecs) {
+      if (o >= m.data.length) break;
+      const n = Math.min(len, m.data.length - o);
+      this.copyOut(base, m.data.subarray(o, o + n));
+      o += n;
+    }
+    let msgFlags = m.truncated ? 0x20 : 0;
+    const name = Number(dv.getBigUint64(0, true));
+    if (name > 0) {
+      const a = encodeAddress(m.from);
+      this.copyOut(name, a.subarray(0, Math.min(dv.getUint32(8, true), a.length)));
+      dv.setUint32(8, a.length, true);
+    }
+    const ctl = Number(dv.getBigUint64(32, true)), room = Number(dv.getBigUint64(40, true));
+    let used = 0;
+    if (m.fds.length) {
+      const fit = ctl > 0 && room >= 20 ? Math.min(m.fds.length, Math.floor((room - 16) / 4)) : 0;
+      if (fit < m.fds.length) msgFlags |= MSG_CTRUNC;
+      const nums = m.fds.slice(0, fit).map((d) => this.allocFd(d, 0, (flags & MSG_CMSG_CLOEXEC) !== 0));
+      for (const d of m.fds) if (--d.refs === 0) d.release(this); // the reference in flight
+      if (fit) {
+        const c = new Uint8Array(16 + 4 * fit), cv = new DataView(c.buffer);
+        cv.setBigUint64(0, BigInt(c.length), true);
+        cv.setInt32(8, 1, true);
+        cv.setInt32(12, 1, true);
+        nums.forEach((n, i) => cv.setInt32(16 + 4 * i, n, true));
+        this.copyOut(ctl, c);
+        used = (c.length + 7) & ~7;
+      }
+    }
+    dv.setBigUint64(40, BigInt(Math.min(used, room)), true);
+    dv.setInt32(48, msgFlags, true);
+    this.copyOut(msgPtr, b);
+    return flags & 0x20 && m.size !== undefined ? m.size : m.data.length;
+  }
+
+  sysGetsockopt(fd, level, opt, val, lenPtr) {
+    const so = this.socket(fd);
+    if (level !== 1 /* SOL_SOCKET */) throw errno(E.ENOPROTOOPT);
+    const SO_TYPE = 3, SO_ERROR = 4, SO_SNDBUF = 7, SO_RCVBUF = 8, SO_PEERCRED = 17, SO_ACCEPTCONN = 30, SO_PROTOCOL = 38, SO_DOMAIN = 39;
+    let out;
+    switch (opt) {
+      case SO_TYPE: out = u32le(so.type); break;
+      case SO_ERROR: out = u32le(0); break;
+      case SO_SNDBUF: case SO_RCVBUF: out = u32le(QUEUE_BYTES); break;
+      case SO_PEERCRED: if (!so.peer) throw errno(E.ENOTCONN); out = concat(u32le(so.peer.pid), u32le(0), u32le(0)); break;
+      case SO_ACCEPTCONN: out = u32le(so.backlog ? 1 : 0); break;
+      case SO_PROTOCOL: out = u32le(0); break;
+      case SO_DOMAIN: out = u32le(1); break;
+      default: out = u32le(0); // other options read as 0
+    }
+    const room = new DataView(this.copyIn(lenPtr, 4).buffer).getUint32(0, true);
+    this.copyOut(val, out.subarray(0, Math.min(room, out.length)));
+    this.copyOut(lenPtr, u32le(Math.min(room, out.length)));
+    return 0;
   }
 
   pollOne(fd, events) {
