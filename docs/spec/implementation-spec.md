@@ -418,6 +418,8 @@ An address space with no such page pays nothing. In unchecked mode, a stray writ
 
 ### Switching an address space to checked code
 
+> **As built (step 6.9): every address space is checked, and there is no switch.** Each translated load and store tests its pages' bytes in the permission table (readable; writable and holding no decoded instructions) and exits for the interpreter to make the access and raise the fault, and a block skips the tests that earlier accesses in it proved. That costs 3 to 8 percent on the benchmarks, less than one more variant of every region, the switch below and the unchecked limitations would cost to keep. The rest of this section, and the unchecked rows of "Accepted limitations", describe the design that was not built.
+
 The switch happens when a process installs a fault handler or creates a writable and executable mapping. The system call ends the slice by unwinding, so no unchecked frame remains. The kernel then overwrites every slot with the stub, clears the inline caches and lookup cache, and marks the address space checked. Lookups from then on resolve to checked region modules, and the interpreter covers the gap until they are loaded.
 
 ### Limits
@@ -628,7 +630,7 @@ The benchmark set runs on every merge to the main branch in one pinned browser v
 
 ## Accepted limitations
 
-These are behaviours that differ from real Linux on a real processor and that the first release accepts. Each is a deliberate trade, and tests that expect the Linux behaviour are marked as expected failures.
+These are behaviours that differ from real Linux on a real processor and that the first release accepts. Each is a deliberate trade, and tests that expect the Linux behaviour are marked as expected failures. The four rows for unchecked address spaces do not apply as built: every address space is checked (step 6.9).
 
 | Limitation | Applies to | Why accepted |
 | --- | --- | --- |
@@ -658,7 +660,7 @@ The milestones keep the plan's order with one change: the experiments of milesto
 | 3 | Baseline translator | WebAssembly encoder, region module format, lazy instantiation, lookup, invalidation, interpret-one helper, nested dispatcher, translator worker. One block per region. Region against interpreter harness | Every bulk run case passes with translation on, and the region harness is clean. Dynamically linked programs run translated. Code expansion factor measured | 4 to 6 | Not started |
 | 4 | Fast translator | Multi-block regions, passes marked 4, tail-call linking, call mapping with depth limit, inline caches, host stack suspension if experiment 9 selects it, the call sequence experiment 8 selects | gzip and the CoreMark-style loop within 4 times native. In the Python benchmark, under 2 percent of guest instructions are interpreted after warm-up | 6 to 9 | Steps done (plan); the Python benchmark waits for milestone 6's distributions |
 | 5 | Images and prebuilt translations | Image format with packs and bundles, image builder with static discovery, translation cache, warm process slots | The Python benchmark meets its target with image files already in the browser's HTTP cache and no run-time translation. The spawn benchmark meets its target | 4 to 6 | Steps done, with translations from runs instead of static discovery and bundles left open (plan); the Python benchmark waits for milestone 6's distributions |
-| 6 | Real distributions | Threads on one worker, `futex`, `epoll`, shared anonymous memory, checked variant with check elimination, checked stores for writable code, x86-64-v2 instructions, reservations, overlay storage | Stock Alpine and Debian images run Python, git and a Go program at checked-mode speed that is measured and reported. A Java hello-world program starts and finishes, with no speed target | 7 to 12 | Not started |
+| 6 | Real distributions | Threads on one worker, `futex`, `epoll`, shared anonymous memory, checked variant with check elimination, checked stores for writable code, x86-64-v2 instructions, reservations, overlay storage | Stock Alpine and Debian images run Python, git and a Go program at checked-mode speed that is measured and reported. A Java hello-world program starts and finishes, with no speed target | 7 to 12 | Steps done (plan), with every address space checked instead of an unchecked and a checked variant; overlay storage is milestone 7's persistent overlay |
 | 7 | Network and persistence | Loopback, name resolution, relay, persistent overlay | `curl`, `git clone` over HTTPS through the relay, and package installation work. Files written in one session are present after a reload | 3 to 5 | Not started |
 
 The total was 36 to 56 engineer-weeks. JavaScript removes the runtime module work from milestone 2 and shortens milestone 6's kernel work, and milestone 1 is about half done, so about 31 to 49 weeks remain.

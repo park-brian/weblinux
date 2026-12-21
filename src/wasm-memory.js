@@ -32,7 +32,7 @@
 // the swapping lasts only that long. fork therefore never fails for want of
 // memories.
 
-import { Memory, PAGE_SIZE } from './memory.js';
+import { Memory, PAGE_SIZE, PROT_READ, PROT_WRITE } from './memory.js';
 import { RUNTIME } from './x86/record.js';
 import { Module, OP } from './wasm/encode.js';
 
@@ -43,8 +43,13 @@ const MAX_WASM_PAGES = 65535; // 4 GB minus the 64 KB bias
 const FULL = MAX_WASM_PAGES * WASM_PAGE;
 
 const PROT_NONE = 0;
-/** Bit of a page's byte in the runtime area's permission table: the page holds decoded instructions. */
-export const CODE_MARK = 0x80;
+// Bits of a page's byte in the runtime area's permission table, where an
+// unmapped page's byte is 0. Translated loads exit unless READABLE is set,
+// and stores unless WRITABLE is.
+/** The page is mapped readable. */
+export const READABLE = 0x01;
+/** The page is mapped readable and writable, and holds no decoded instructions. */
+export const WRITABLE = 0x02;
 
 /**
  * held(at, end): the first page at or after byte `at` and before `end` (both
@@ -247,7 +252,7 @@ export class WasmMemory extends Memory {
     this.cover();
     for (const [no, d] of saved) this.getPage(no).set(d);
     this.lastPageNo = -1;
-    for (const page of this.codePages.keys()) this.mark(page, true); // the slot's other tenant may have cleared them
+    this.permit(this.layout.floor, this.layout.limit); // the table may hold the slot's other tenant's
     if (this.regions) this.clearLookup(); // it may hold another tenant's regions (a new Regions clears it too)
   }
 
@@ -289,21 +294,28 @@ export class WasmMemory extends Memory {
   map(addr, len, prot, file = null, offset = 0, name = '', shared = null) {
     super.map(addr, len, prot, file, offset, name, shared);
     this.cover();
+    this.permit(addr, addr + len);
     if (file && offset < file.length) {
       const n = Math.min(Math.ceil(len / PAGE_SIZE) * PAGE_SIZE, file.length - offset);
       this.writeBytes(addr, file.subarray(offset, offset + n));
     }
   }
 
+  unmap(addr, len) {
+    super.unmap(addr, len);
+    this.permit(addr, addr + len);
+  }
+
   protect(addr, len, prot) {
     const ok = super.protect(addr, len, prot);
-    if (ok) this.cover();
+    if (ok) { this.cover(); this.permit(addr, addr + len); }
     return ok;
   }
 
   widen(addr, len, prot) {
     super.widen(addr, len, prot);
     this.cover();
+    this.permit(addr, addr + len);
   }
 
   /** A copy at the same addresses, for fork. */
@@ -320,6 +332,7 @@ export class WasmMemory extends Memory {
     m.hasShared = this.hasShared;
     m.layout.mmapBase = this.layout.mmapBase;
     m.cover();
+    m.permit(m.layout.floor, m.layout.limit);
     m.copyPages(this);
     return m;
   }
@@ -344,13 +357,15 @@ export class WasmMemory extends Memory {
     return true;
   }
 
-  // ---- code marks ----
+  // ---- the permission table ----
   //
-  // Translated stores check a page's byte in the permission table and exit
-  // before writing a page that holds decoded instructions, so that the
+  // Translated code checks the bytes of the pages it reads or writes in the
+  // permission table and exits before an access the mappings do not allow,
+  // so that the interpreter makes it and raises the fault, and before a
+  // store to a page that holds decoded instructions, so that the
   // interpreter makes the store and drops the stale decodings and regions
-  // (memory.js, onCodeWrite). Only a resident address space keeps marks; it
-  // sets them all again when it becomes resident.
+  // (memory.js, onCodeWrite). Only a resident address space keeps its
+  // table; it writes it all again when it becomes resident.
 
   /** Index in the permission table of guest page `page`. */
   markIndex(page) { return page - this.layout.runtimeArea / PAGE_SIZE; }
@@ -358,10 +373,40 @@ export class WasmMemory extends Memory {
   /** The byte offset in the memory of the mark of the first page the guest can use (layout.floor). */
   marksBase() { return this.runtimeArea().base + RUNTIME.PERMISSIONS + this.markIndex(this.layout.floor / PAGE_SIZE); }
 
+  /** The bits of page `page` in the table, from its mapping and whether it holds code. */
+  access(page) {
+    const v = this.vmaAt(page * PAGE_SIZE);
+    if (!v || !(v.prot & PROT_READ)) return 0;
+    return v.prot & PROT_WRITE && !this.codePages.has(page) ? READABLE | WRITABLE : READABLE;
+  }
+
+  /** Set page `page`'s byte, after it gained code (`on`) or lost it. */
   mark(page, on) {
     if (!this.resident) return;
     const { u8, base } = this.runtimeArea();
-    u8[base + RUNTIME.PERMISSIONS + this.markIndex(page)] = on ? CODE_MARK : 0;
+    const i = base + RUNTIME.PERMISSIONS + this.markIndex(page);
+    u8[i] = on ? u8[i] & ~WRITABLE : this.access(page);
+  }
+
+  /** Set the bytes of the pages of [start, end), after a change to their mappings. */
+  permit(start, end) {
+    if (!this.resident) return;
+    start = Math.max(start, this.layout.floor);
+    end = Math.min(Math.ceil(end / PAGE_SIZE) * PAGE_SIZE, this.layout.limit);
+    if (start >= end) return;
+    const { u8, base } = this.runtimeArea();
+    const at = (a) => base + RUNTIME.PERMISSIONS + this.markIndex(a / PAGE_SIZE);
+    u8.fill(0, at(start), at(end));
+    for (const v of this.vmas) {
+      if (v.end <= start || v.start >= end || !(v.prot & PROT_READ)) continue;
+      u8.fill(v.prot & PROT_WRITE ? READABLE | WRITABLE : READABLE, at(Math.max(v.start, start)), at(Math.min(v.end, end)));
+    }
+    const first = start / PAGE_SIZE, last = end / PAGE_SIZE;
+    if (last - first < this.codePages.size) {
+      for (let p = first; p < last; p++) if (this.codePages.has(p)) u8[at(p * PAGE_SIZE)] &= ~WRITABLE;
+    } else {
+      for (const p of this.codePages.keys()) if (p >= first && p < last) u8[at(p * PAGE_SIZE)] &= ~WRITABLE;
+    }
   }
 
   addCodeRange(addr, len) {
@@ -375,8 +420,9 @@ export class WasmMemory extends Memory {
   }
 
   flushCode(start = 0, end = Infinity) {
-    for (const page of this.codePages.keys()) if (page * PAGE_SIZE < end && (page + 1) * PAGE_SIZE > start) this.mark(page, false);
+    const pages = [...this.codePages.keys()].filter((page) => page * PAGE_SIZE < end && (page + 1) * PAGE_SIZE > start);
     super.flushCode(start, end);
+    for (const page of pages) this.mark(page, false);
   }
 
   /** The runtime area at the bottom of its slot (or memory), grown into existence. Valid until the memory next grows. */

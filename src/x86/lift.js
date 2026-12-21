@@ -17,20 +17,22 @@
 // Every memory access checks its address against the address space's range
 // (and the end of the memory) before the instruction changes anything, and
 // exits with EXIT.FAULT and that instruction's rip instead of trapping, so
-// the interpreter runs it and raises the fault precisely. Every store also
-// checks the pages it writes for code marks, and exits with EXIT.FALLBACK
-// before writing a page that holds decoded instructions. Translated code does
-// not check page permissions: an unmapped page inside the range reads as zero
-// and a read-only page can be written (checked code, milestone 6).
+// the interpreter runs it and raises the fault precisely. Then it checks the
+// bytes of the pages it touches in the permission table (wasm-memory.js) and
+// exits with EXIT.FALLBACK, for the interpreter to run it, before a load from
+// a page that is not readable, or a store to a page that is not writable or
+// holds decoded instructions (step 6.9). A block skips the checks of an
+// access that earlier ones in it proved (Lifter.proven).
 
 import { Module, Code, OP, push } from '../wasm/encode.js';
 import { MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
 import { R, EXIT } from './record.js';
-import { BIAS, CODE_MARK } from '../wasm-memory.js';
+import { BIAS, READABLE, WRITABLE } from '../wasm-memory.js';
 
 const M64 = 0xffffffffffffffffn;
 const MASK = [0n, 0xffn, 0xffffn, 0n, 0xffffffffn, 0n, 0n, 0n, M64];
 const USER_LIMIT = 0x800000000000n;
+const PAGE = 4096;
 const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, DF = 0x400, OF = 0x800;
 const SZP = SF | ZF | PF;
 const RAX = 0, RCX = 1, RDX = 2, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
@@ -187,8 +189,8 @@ export function liftRegion(entry, fetch, seen = () => false) {
  * unhandled instruction it stopped before, if any.
  */
 function liftBlock(rip, fetch, max) {
-  const c = new Code();
-  const lifter = new Lifter(c);
+  const lifter = new Lifter();
+  const c = lifter.c;
   lifter.depth = 2; // the dispatch's if, and the loop
   let at = rip, count = 0, stop = null, last = null;
   let key = rip.toString(16) + ':'; // then the block's bytes, one character each
@@ -199,13 +201,14 @@ function liftBlock(rip, fetch, max) {
     lifter.k = count;
     lifter.rip = at;
     lifter.next = at + insn.len;
-    const pending = lifter.pending;
+    const pending = lifter.pending, proven = new Map(lifter.proven);
     try {
       lifter.touched = false;
       lifter.insn(insn);
       // An instruction that reads or merges into F needs it up to date: lift it again after computing it.
       if (lifter.touched && pending !== SETTLED) {
         c.b.length = mark;
+        lifter.proven = proven;
         settle(c);
         lifter.pending = SETTLED;
         lifter.insn(insn);
@@ -214,6 +217,7 @@ function liftBlock(rip, fetch, max) {
       if (e !== UNSUPPORTED) throw e;
       c.b.length = mark;
       lifter.pending = pending;
+      lifter.proven = proven;
       stop = insn;
       break;
     }
@@ -341,15 +345,35 @@ function flagsBody() {
 }
 
 /** Emits one instruction at a time into a Code, inside the function's exit block. */
+/** Code that tells its lifter when it sets a local, so the lifter forgets what it knew of a register. */
+class BlockCode extends Code {
+  constructor(lifter) { super(); this.lifter = lifter; }
+  localSet(i) { this.lifter.forget(i); return super.localSet(i); }
+  localTee(i) { this.lifter.forget(i); return super.localTee(i); }
+}
+
 class Lifter {
-  constructor(c) {
-    this.c = c;
+  constructor() {
+    this.c = new BlockCode(this);
+    // Accesses this block has checked, unconditionally and with no change
+    // to their registers since, by the form of their address without the
+    // displacement (base, index and scale; '' for a constant) ->
+    // {regs, read, write}: the locals of its registers, and for each kind
+    // of access null or the displacements [lo, hi) of those checked, where
+    // hi - lo <= 4096. The pages of lo and hi - 1 then allow the access, and
+    // so does every byte between, which is on one of them.
+    this.proven = new Map();
     this.depth = 0;  // blocks open inside $exit
     this.k = 0;      // instructions completed before this one
     this.rip = 0;
     this.next = 0;
     this.pending = FROM_FK; // the flags: SETTLED, FROM_FK, or FK's value for an instruction lifted in this block
     this.touched = false;   // whether the instruction being lifted used F
+  }
+
+  /** Forget the accesses proven through local i, which is being set. */
+  forget(i) {
+    for (const [k, p] of this.proven) if (p.regs.includes(i)) this.proven.delete(k);
   }
 
   /** The flags local, for code that reads or merges into it (which then needs it settled: liftBlock). */
@@ -396,10 +420,14 @@ class Lifter {
     this.c.end();
   }
 
-  /** Exit with FAULT, before this instruction, if [ADDR, ADDR + size) is out of range. */
-  check(size) {
+  /**
+   * Exit, before this instruction, with FAULT if [ADDR, ADDR + size) is out
+   * of range, and with FALLBACK if its pages do not allow the access.
+   */
+  check(size, write = false) {
     this.c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).i64Const(size).op(OP.i64_sub).op(OP.i64_gt_u);
     this.exitIf(EXIT.FAULT);
+    this.permCheck(size, write);
   }
 
   /** Push the memory operand's offset (without a segment base), as lea computes it. */
@@ -417,29 +445,36 @@ class Lifter {
   }
 
   /** Compute the memory operand's address into ADDR and check it for `size` bytes. */
-  ea(insn, size) {
+  ea(insn, size, write = false) {
     const c = this.c;
     this.offset(insn);
     if (insn.seg === 'fs' || insn.seg === 'gs') c.localGet(REC).mem('i64_load', insn.seg === 'fs' ? R.FS_BASE : R.GS_BASE).op(OP.i64_add);
     c.localSet(ADDR);
-    this.check(size);
+    if (insn.seg) { this.check(size, write); return; }
+    const regs = insn.ripRel ? [] : [insn.base, insn.index].filter((n) => n >= 0).map(G);
+    const key = insn.ripRel ? '' : `${insn.base},${insn.index},${insn.scale}`;
+    const d = insn.ripRel ? this.next + Number(insn.disp) : Number(insn.disp), e = d + size;
+    const p = this.proven.get(key) ?? { regs, read: null, write: null };
+    const covers = (iv) => iv && iv[0] <= d && e <= iv[1];
+    if (covers(p.write) || (!write && covers(p.read))) return;
+    this.check(size, write);
+    if (this.depth !== 2) return; // inside an if: not run every time
+    const grow = (iv) => (iv && Math.max(iv[1], e) - Math.min(iv[0], d) <= PAGE ? [Math.min(iv[0], d), Math.max(iv[1], e)] : [d, e]);
+    // A store's check proves reads too: a writable page is readable.
+    this.proven.set(key, { regs, read: grow(p.read), write: write ? grow(p.write) : p.write });
   }
 
-  /**
-   * Exit with FALLBACK, before this instruction, if [ADDR, ADDR + size)
-   * touches a page holding decoded instructions (wasm-memory.js, code marks),
-   * so the interpreter makes the store and drops what it decoded there.
-   */
-  codeCheck(size) {
+  /** Exit with FALLBACK if a page of [ADDR, ADDR + size) does not allow the access (its permission bytes). */
+  permCheck(size, write) {
     const c = this.c;
-    const mark = (end) => {
+    const bits = (end) => {
       c.localGet(ADDR);
       if (end) c.i64Const(end).op(OP.i64_add);
       c.globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u');
     };
-    mark(0);
-    if (size > 1) { mark(size - 1); c.op(OP.i32_or); }
-    c.i32Const(CODE_MARK).op(OP.i32_and);
+    bits(0);
+    if (size > 1) { bits(size - 1); c.op(OP.i32_and); }
+    c.i32Const(write ? WRITABLE : READABLE).op(OP.i32_and).op(OP.i32_eqz);
     this.exitIf(EXIT.FALLBACK);
   }
 
@@ -468,7 +503,7 @@ class Lifter {
     if (insn.mod === 3) {
       return { prepare() {}, read: () => this.getReg(insn.rm, size, insn), write: (v) => this.setReg(insn.rm, size, insn, v) };
     }
-    const prepare = () => { this.ea(insn, size); if (write) this.codeCheck(size); };
+    const prepare = () => this.ea(insn, size, write);
     return { prepare, read: () => this.load(size), write: (v) => this.store(size, v) };
   }
 
@@ -647,8 +682,7 @@ class Lifter {
   push(value) {
     const c = this.c;
     c.localGet(G(RSP)).i64Const(8).op(OP.i64_sub).localSet(ADDR);
-    this.check(8);
-    this.codeCheck(8);
+    this.check(8, true);
     this.store(8, value);
     c.localGet(ADDR).localSet(G(RSP));
   }
@@ -899,7 +933,7 @@ class Lifter {
         if (r === 2 || r === 4) { // call / jmp r/m64
           const s = this.rm(insn, 8);
           s.prepare(); s.read(); c.localSet(T);
-          if (r === 2) { c.localGet(G(RSP)).i64Const(8).op(OP.i64_sub).localSet(ADDR); this.check(8); this.codeCheck(8); }
+          if (r === 2) { c.localGet(G(RSP)).i64Const(8).op(OP.i64_sub).localSet(ADDR); this.check(8, true); }
           this.jumpTo(() => c.localGet(T));
           if (r === 2) { this.store(8, () => c.i64Const(this.next)); c.localGet(ADDR).localSet(G(RSP)); }
           return;
@@ -932,8 +966,7 @@ class Lifter {
     const mem = insn.mod !== 3;
     if (mem) {
       const [size, writes] = x87Operand(insn);
-      this.ea(insn, size);
-      if (writes) this.codeCheck(size);
+      this.ea(insn, size, writes);
     }
     const flags = !mem && ((op === 0xda && r <= 3) || (op === 0xdb && (r <= 3 || r === 5 || r === 6)) || (op === 0xdf && (r === 5 || r === 6)));
     const fnstswAx = !mem && op === 0xdf && r === 4 && (insn.rm & 7) === 0;
@@ -986,18 +1019,23 @@ class Lifter {
     }
     c.localGet(G(RDI)).localSet(ADDR);
     inRange(ADDR);
-    // No code marks on the destination's pages: from the first page to the last, while LEN > 0.
+    // While LEN > 0: the pages from address to address + LEN - 1 allow the
+    // access (permCheck() for a length known only when running).
     c.localGet(LEN).op(OP.i64_eqz).op(OP.i32_eqz).if();
     this.depth++;
-    c.localGet(ADDR).localGet(LEN).op(OP.i64_add).i64Const(1).op(OP.i64_sub).globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).localSet(END);
-    c.localGet(ADDR).globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).localSet(RES);
-    c.loop();
-    this.depth++;
-    c.localGet(RES).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u').i32Const(CODE_MARK).op(OP.i32_and);
-    this.exitIf(EXIT.FALLBACK);
-    c.localGet(RES).i64Const(1).op(OP.i64_add).localTee(RES).localGet(END).op(OP.i64_le_u).brIf(0);
-    c.end();
-    this.depth--;
+    const allowed = (address, bit) => {
+      c.localGet(address).localGet(LEN).op(OP.i64_add).i64Const(1).op(OP.i64_sub).globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).localSet(END);
+      c.localGet(address).globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).localSet(RES);
+      c.loop();
+      this.depth++;
+      c.localGet(RES).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u').i32Const(bit).op(OP.i32_and).op(OP.i32_eqz);
+      this.exitIf(EXIT.FALLBACK);
+      c.localGet(RES).i64Const(1).op(OP.i64_add).localTee(RES).localGet(END).op(OP.i64_le_u).brIf(0);
+      c.end();
+      this.depth--;
+    };
+    if (copy) allowed(SRC, READABLE);
+    allowed(ADDR, WRITABLE);
     if (copy) { this.host(); c.localGet(SRC).op(OP.i32_wrap_i64).i32Const(BIAS).op(OP.i32_sub).localGet(LEN).op(OP.i32_wrap_i64).memoryCopy(); }
     else if (size === 1) { this.host(); c.localGet(G(RAX)).op(OP.i32_wrap_i64).localGet(LEN).op(OP.i32_wrap_i64).memoryFill(); }
     else {
@@ -1305,9 +1343,8 @@ class Lifter {
 
   /** Compute and check a 16-byte memory operand's address; `aligned` exits with FAULT where it is not 16-byte aligned. */
   ea16(insn, aligned, write = false, size = 16) {
-    this.ea(insn, size);
+    this.ea(insn, size, write);
     if (aligned) { this.c.localGet(ADDR).op(OP.i32_wrap_i64).i32Const(15).op(OP.i32_and); this.exitIf(EXIT.FAULT); }
-    if (write) this.codeCheck(size);
   }
 
   /** Push the xmm/m128 source operand (its address prepared already for memory). */
@@ -1448,7 +1485,7 @@ class Lifter {
         if (pfx !== 0x66) return false;
         const low = () => { this.xget(reg); c.simd('i64x2_extract_lane', 0); };
         if (insn.mod === 3) { this.xset(insn.rm, () => this.lowOnly(low)); return true; }
-        this.ea(insn, 8); this.codeCheck(8);
+        this.ea(insn, 8, true);
         this.store(8, low);
         return true;
       }
