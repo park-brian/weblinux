@@ -95,6 +95,35 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 7.6 (2026-12-21)
+
+- **Images.** The Pages workflow builds the Alpine and Debian images that
+  CI runs the distribution cases from (`test/images`, with Python, git,
+  perl and curl) and puts them beside BusyBox's. `tools/build-site.sh`
+  takes the extra images, and the page offers what `build/images.json`
+  lists. `tools/build-image.js` writes that file for images in `build/`,
+  and `tools/build-site.sh` writes the site's own. Files are fetched as
+  they are read, so a larger image costs a visitor only what its shell
+  touches.
+- **The shell.** `startShell` starts the image's bash when it has one
+  (Debian), and `sh` otherwise. Debian's `sh` is dash, which has no line
+  editing.
+- **The relay.** GitHub Pages serves files only. The deployed page uses
+  a relay on the visitor's machine:
+  `?relay=ws://127.0.0.1:8080/relay` after `node tools/serve.js --relay`.
+  Browsers treat 127.0.0.1 as secure, so an `https:` page may open it.
+  The relay answers browsers only from its own pages and from the
+  origins allowed: by default the Pages site, and more with
+  `--relay-origin`. Otherwise any site open in the browser could use it.
+  Programs other than browsers send no origin, and are let through as
+  before.
+- **Checks.** The Pages workflow checks each image in Chromium from the
+  assembled site. CI's distribution jobs check each image's shell in
+  Chromium, and Alpine's installs jq through the relay.
+  `test/relay.test.js` checks the origin rule. The files check now
+  changes `/etc/profile` instead of `/etc/hostname`, which Debian's
+  image lacks.
+
 ### Notes from step 7.5 (2026-12-21)
 
 - **apk needed nothing new.** `apk add jq` from the Alpine image matched
@@ -1420,7 +1449,7 @@ Milestone 7, split after milestone 6 (review below):
 | 7.3 Relay | A connection to any other address goes through a `connect(host, port)` the embedder gives, as a byte stream: a WebSocket to the relay in the page (the development server has one, with an allow list), a TCP socket in Node. Connecting blocks in the asynchronous loop | `curl` and `git clone` over HTTPS from the images in CI through the development server's relay; the browser check fetches a page through it | done |
 | 7.4 Persistent overlay | What the session changed in an image's files (contents, new and removed entries, renames, metadata) is kept in origin-private storage, written while the shell waits, and put back over the image after a reload; `?reset=1` forgets it | The browser check writes, moves, removes and changes files, reloads, and sees the changes; a reset clears them | done |
 | 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | done |
-| 7.6 Distribution images in the page | The Pages workflow builds a small Debian image and an Alpine one beside BusyBox's, and the page offers them (`?image=`); package installation there needs a relay, which `?relay=` points at | The browser check from the assembled site boots each image; with the development server's relay, installs a package in each | next |
+| 7.6 Distribution images in the page | The Pages workflow builds the Alpine and Debian images beside BusyBox's, and the page offers them; package installation there needs a relay, which `?relay=` points at, such as the development server's on the visitor's machine | The browser check boots each image from the assembled site; CI installs a package in Alpine's through the relay | done |
 
 ## Open items outside the steps
 
@@ -1432,7 +1461,7 @@ Milestone 7, split after milestone 6 (review below):
 - Faster x87: with 4.8, x87 code runs translated but no faster than interpreted, as the exact BigInt arithmetic is nearly all its time. Fast paths in doubles where the result is exact or the precision control is 53 bits would be the next step, for a workload that needs it.
 - The terminal has no input method support (IME composition, phone keyboards) and draws wide characters (CJK, emoji) in one cell.
 - The deployed page ships Ubuntu's BusyBox binary (GPL-2.0). The page links to its source package; an image built from source here would remove the dependency on the distribution's build.
-- A relay for the deployed page. GitHub Pages serves files only, so the public page has no relay and its guest cannot connect out (names still resolve). A relay anyone can use is an open proxy; hosting one, with an allow list such as package mirrors and GitHub, is a decision about running a service, not code.
+- A hosted relay for the deployed page. Without `?relay=` its guest cannot connect out (names still resolve); with 7.6 a visitor can run `node tools/serve.js --relay` and point the page at it. A relay anyone can use is an open proxy; hosting one, with an allow list such as package mirrors and GitHub, is a decision about running a service, not code.
 - `apt-get update` from Debian's full index takes about 14 billion guest instructions (7 minutes in CI, 32M/s translated), nearly all parsing and hashing the package lists. Alpine's `apk add` takes seconds. A workload worth profiling for the translator.
 - Lockstep is slow after a million instructions on kernels without soft-dirty tracking; a cheaper way to find pages a system call wrote (per call, from its arguments) would fix it.
 
@@ -1488,3 +1517,4 @@ Milestone 7, split after milestone 6 (review below):
 | 2026-12-21 | 7.3 | 40 | TCP out of the guest through the embedder: the host's network in Node, a WebSocket relay in the development server for the page; HTTPS, curl and git clone from the host and both images in CI |
 | 2026-12-21 | 7.4 | 41 | The files a session changes are kept in the browser for each image and put back after a reload, written while the shell waits; `?reset=1` forgets them |
 | 2026-12-21 | 7.5 | 42 | `apk add` and `apt-get install` from the Alpine and Debian images match Docker, after the kernel gained user and group ids; the page installs a package from Alpine through the relay and keeps it after a reload. Milestone 7 is done |
+| 2026-12-21 | 7.6 | 43 | The site has Alpine and Debian images beside BusyBox, picked under the terminal; the deployed page installs packages through a relay on the visitor's machine, which answers only its own pages and the Pages site |

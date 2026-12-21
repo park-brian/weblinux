@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import net from 'node:net';
+import http from 'node:http';
 import { runProgramAsync } from '../src/index.js';
 import { relayConnector } from '../src/linux/relay.js';
 import { HostFS } from '../tools/lib/hostfs.js';
@@ -51,3 +52,19 @@ test('relay: and through the development server\'s WebSocket relay', { skip: !ex
     assert.equal(await run(port, closed, relayConnector(`ws://127.0.0.1:${server.address().port}/relay`)), expected);
   } finally { server.close(); server.closeAllConnections?.(); }
 }));
+
+test('the relay answers pages only from its own origin and the ones allowed', async () => {
+  const server = await serve({ port: 0, quiet: true, relay: true, relayOrigins: ['https://allowed.example'] });
+  const { port } = server.address();
+  const upgrade = (origin) => new Promise((resolve) => {
+    const req = http.request({ port, host: '127.0.0.1', path: '/relay?host=10.0.2.2&port=1', headers: {
+      connection: 'upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', ...(origin && { origin }) } });
+    req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+    req.on('error', () => resolve('refused'));
+    req.end();
+  });
+  try {
+    assert.deepEqual(await Promise.all([undefined, `http://127.0.0.1:${port}`, 'https://allowed.example', 'https://elsewhere.example'].map(upgrade)),
+      [101, 101, 101, 'refused']);
+  } finally { server.closeAllConnections(); server.close(); }
+});

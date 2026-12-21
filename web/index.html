@@ -12,15 +12,19 @@
   #status { font: 12px system-ui, sans-serif; padding: 3px 8px; color: #999; border-top: 1px solid #333; display: flex; gap: 1em; }
   #status #speed { margin-left: auto; }
   #status a { color: #999; }
+  #status select { font: inherit; color: #999; background: none; border: none; padding: 0; }
+  #status select[hidden] { display: none; }
 </style>
 </head>
 <body>
 <div id="term"></div>
-<div id="status"><span id="msg">starting</span><span id="speed"></span><a href="https://github.com/park-brian/weblinux">weblinux</a><a href="https://launchpad.net/ubuntu/+source/busybox">BusyBox source (GPL-2.0)</a></div>
+<div id="status"><select id="image" title="the image the shell runs from" hidden></select><span id="msg">starting</span><span id="speed"></span><a href="https://github.com/park-brian/weblinux">weblinux</a><a href="https://launchpad.net/ubuntu/+source/busybox">BusyBox source (GPL-2.0)</a></div>
 <script type="module">
   // ?image=URL loads another image; ?translate=0 runs everything in the interpreter;
   // ?relay=URL lets the guest connect out through a relay (node tools/serve.js --relay serves one at /relay);
-  // ?reset=1 forgets the files that earlier visits changed.
+  // ?reset=1 forgets the files that earlier visits changed. The images the site has can be picked below
+  // the terminal; Alpine's and Debian's install packages through a relay (`node tools/serve.js --relay`,
+  // then ?relay=ws://127.0.0.1:8080/relay).
   import { mount } from './embed.js';
 
   const params = new URLSearchParams(location.search);
@@ -48,6 +52,15 @@
     },
   });
   window.term = shell.term; // for tools/browser-shell.js
+
+  // The images beside this one (build/images.json, from tools/build-image.js and tools/build-site.sh).
+  const LABELS = { image: 'BusyBox', alpine: 'Alpine (apk)', debian: 'Debian (apt)' };
+  const picker = document.getElementById('image');
+  const current = params.get('image') ?? '../build/image/';
+  const names = await fetch('../build/images.json').then((r) => (r.ok ? r.json() : []), () => []);
+  for (const name of names) picker.add(new Option(LABELS[name] ?? name, `../build/${name}/`, false, `../build/${name}/` === current));
+  picker.hidden = names.length < 2 || picker.selectedIndex < 0;
+  picker.onchange = () => { params.set('image', picker.value); params.delete('reset'); location.search = params; };
 </script>
 </body>
 </html>

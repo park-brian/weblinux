@@ -133,8 +133,8 @@ if (!crossOrigin) {
   // A package installed through the relay (an image with `apk`) is kept like any other file.
   if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
   const was = (await stats()).stored;
-  await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/hostname');
-  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -c -e motd -e shells) $(stat -c %a /etc/hostname) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
+  await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/profile');
+  const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -c -e motd -e shells) $(stat -c %a /etc/profile) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
   const end = Date.now() + 15000;
   const translated = !args.includes('--interpret');
   const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
