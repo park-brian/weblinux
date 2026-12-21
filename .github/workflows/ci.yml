@@ -42,3 +42,5 @@ jobs:
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
           node tools/browser-shell.js --screenshot build/browser-shell.png
+      - name: The bulk cases in Chromium
+        run: node tools/browser-run.js test/cases.json

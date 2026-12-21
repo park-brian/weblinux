@@ -18,7 +18,7 @@ function protOf(flags) {
 }
 
 /** Map an ELF image's PT_LOAD segments. Returns { elf, base, start, end }. */
-export function mapElf(mem, bytes, base) {
+export function mapElf(mem, bytes, base, name = '') {
   const elf = parseElf(bytes);
   if (elf.header.type !== ET_DYN) base = 0;
   let start = Infinity, end = 0;
@@ -35,6 +35,7 @@ export function mapElf(mem, bytes, base) {
     start = Math.min(start, begin);
     end = Math.max(end, stop);
   }
+  if (name) mem.label(start, end, name);
   return { elf, base, start, end };
 }
 
@@ -52,7 +53,7 @@ export function mapElf(mem, bytes, base) {
  */
 export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) {
   const L = mem.layout;
-  const exe = mapElf(mem, bytes, L.execBase);
+  const exe = mapElf(mem, bytes, L.execBase, path);
   if (exe.end > L.limit) throw Object.assign(new Error('executable outside the address space'), { errno: 12 });
   let entry = Number(exe.elf.header.entry) + exe.base;
   // Bottom-up, the program break gets a hole after the executable and
@@ -63,7 +64,7 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
     const interpPath = exe.elf.interp;
     const st = kernel.fs.stat(interpPath, true);
     if (!st) throw Object.assign(new Error(`interpreter ${interpPath} not found`), { errno: 2 });
-    const interp = mapElf(mem, kernel.fs.readFile(interpPath), L.bottomUp ? next : L.interpBase);
+    const interp = mapElf(mem, kernel.fs.readFile(interpPath), L.bottomUp ? next : L.interpBase, interpPath);
     interpBase = interp.base;
     entry = Number(interp.elf.header.entry) + interp.base;
     if (L.bottomUp) next = interp.end;
@@ -90,7 +91,7 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
     stackTop = at + STACK_SIZE;
     L.mmapBase = Math.max(next, fits ? 0 : stackTop);
   }
-  mem.map(stackTop - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE);
+  mem.map(stackTop - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE, null, 0, '[stack]');
   const enc = new TextEncoder();
   let sp = stackTop;
   const pushBytes = (b) => { sp -= b.length; mem.writeBytes(sp, b); return sp; };

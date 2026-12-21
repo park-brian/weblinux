@@ -20,7 +20,8 @@ import { Engine } from './engine.js';
  * @param {boolean} [opts.trace] record system calls
  * @param {(opts: {low?: boolean}) => import('./memory.js').Memory} [opts.createMemory] makes an address space (sparse by default); `low` asks for one that can hold a non-PIE executable
  * @returns {{status: number|null, signal: string|null, stdout: Uint8Array, stderr: Uint8Array,
- *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean}}
+ *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean,
+ *   crashes: {pid: number, comm: string, signal: string, message: string, text: string}[]}}
  */
 export function runProgram(opts) {
   const run = start(opts);
@@ -89,6 +90,7 @@ function start(opts) {
       instructions: kernel.insns,
       unknownSyscalls: Object.fromEntries(kernel.unknown),
       syscalls: kernel.trace,
+      crashes: kernel.crashes,
       kernel,
     };
   };

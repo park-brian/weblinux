@@ -4,7 +4,8 @@
 // Messages in:  {type: 'start', image: URL, rows, cols}, {type: 'input', data: string},
 //               {type: 'resize', rows, cols}
 // Messages out: {type: 'output', data: Uint8Array}, {type: 'status', text},
-//               {type: 'stats', instructions, ms (spent running guest code)}, {type: 'exit', result}
+//               {type: 'stats', instructions, ms (spent running guest code)},
+//               {type: 'crash', report} (see src/linux/diagnostics.js), {type: 'exit', result}
 
 import { startShell } from '../src/shell.js';
 
@@ -19,6 +20,7 @@ self.onmessage = async ({ data: m }) => {
     const image = new Uint8Array(await res.arrayBuffer());
     self.postMessage({ type: 'status', text: `image ${(image.length / 1e6).toFixed(1)} MB` });
     shell = startShell({ image, rows: m.rows, cols: m.cols, output: (b) => self.postMessage({ type: 'output', data: b }) });
+    shell.kernel.onCrash = (report) => self.postMessage({ type: 'crash', report });
     setInterval(() => self.postMessage({ type: 'stats', instructions: shell.kernel.insns, ms: shell.engine.busyMs }), 500);
     shell.done.then((result) => self.postMessage({ type: 'exit', result }),
       (e) => self.postMessage({ type: 'status', text: `engine error: ${e?.stack ?? e}` }));

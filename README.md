@@ -30,6 +30,7 @@ prior art.
 
 ```sh
 node tools/wl.js /usr/bin/busybox echo hello      # run a program (host filesystem, read-only)
+node tools/wl.js --strace /usr/bin/busybox true   # with every system call; faults print a crash report
 npm test                                          # unit tests
 ./tools/build-test-programs.sh                    # static musl test programs + stepper (needs musl-tools)
 
@@ -45,6 +46,7 @@ The shell in a browser tab:
 node tools/build-image.js        # build/image.tar from /usr/bin/busybox (busybox-static)
 node tools/serve.js              # then open http://127.0.0.1:8080/
 node tools/browser-shell.js      # the automated check: types into the page in Chromium (needs Playwright)
+node tools/browser-run.js test/cases.json   # the bulk cases in Chromium, against native runs
 ```
 
 As a library, import `src/index.js` and call `runProgram({ path, argv, fs })` (or

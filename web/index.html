@@ -34,6 +34,11 @@
     if (m.type === 'output') term.write(m.data);
     else if (m.type === 'status') msg.textContent = m.text;
     else if (m.type === 'exit') msg.textContent = 'the shell exited: reload to start again';
+    else if (m.type === 'crash') {
+      // The shell reports the signal; the details go to the console.
+      msg.textContent = `${m.report.comm} (pid ${m.report.pid}) was killed by ${m.report.signal}: report in the console`;
+      console.error(m.report.text);
+    }
     else if (m.type === 'stats') {
       // The speed over the last busy stretch, so idle time at the prompt does not count.
       if (m.ms - last.ms > 20) { speed.textContent = `${(m.instructions / 1e6).toFixed(1)}M instructions, ${((m.instructions - last.instructions) / (m.ms - last.ms) / 1000).toFixed(1)}M/s`; last = m; }
