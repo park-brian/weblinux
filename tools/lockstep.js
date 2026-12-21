@@ -5,6 +5,7 @@
 //   node tools/lockstep.js [-x] [-n MAX_STEPS] PROGRAM [ARGS...]
 //
 //   -x   also compare xmm registers and MXCSR
+//   -r N pass the interpreter's state through a CPU record (x86/record.js) every N instructions
 //   -c   make cpuid fault natively and answer it from the interpreter's
 //        table, so glibc and other programs that check the processor
 //        choose the same code on both sides (needs CPUID faulting)
@@ -28,17 +29,21 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Memory, Fault } from '../src/memory.js';
 import { CPU, opcodeKey, REG_NAMES, CF, PF, AF, ZF, SF, OF, DF } from '../src/x86/cpu.js';
+import { writeRecord, readRecord, RECORD_SIZE } from '../src/x86/record.js';
+
+const recordBuf = new Uint8Array(RECORD_SIZE);
 
 const args = process.argv.slice(2);
 const stepperArgs = [];
-let withFp = false;
+let withFp = false, roundTrip = 0;
 while (args[0]?.startsWith('-')) {
   const a = args.shift();
   if (a === '-x') { withFp = true; stepperArgs.push('-x'); }
   else if (a === '-n') stepperArgs.push('-n', args.shift());
   else if (a === '-c') stepperArgs.push('-c', cpuidTable());
+  else if (a === '-r') roundTrip = +args.shift();
 }
-if (!args.length) { console.error('usage: lockstep.js [-x] [-c] [-n MAX_STEPS] PROGRAM [ARGS...]'); process.exit(2); }
+if (!args.length) { console.error('usage: lockstep.js [-x] [-c] [-n MAX_STEPS] [-r N] PROGRAM [ARGS...]'); process.exit(2); }
 const stepper = fileURLToPath(new URL('../build/stepper', import.meta.url));
 if (!existsSync(stepper)) { console.error(`missing ${stepper}: cc -O2 -o build/stepper tools/native/stepper.c`); process.exit(2); }
 
@@ -229,6 +234,8 @@ async function main() {
     } else {
       try { cpu.step(); } catch (e) { if (e instanceof Fault) emuFault = e; else throw e; }
     }
+    // -r: pass the state through a CPU record every N instructions.
+    if (roundTrip && cpu.insnCount % roundTrip === 0) { writeRecord(cpu, recordBuf, 0); readRecord(cpu, recordBuf, 0); }
     tag = String.fromCharCode((await take(1))[0]);
     if (tag === 'E') {
       const status = (await take(4)).readInt32LE(0);

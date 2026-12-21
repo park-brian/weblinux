@@ -150,3 +150,29 @@ test('pool: an address space that outgrows its slot moves to a memory of its own
   const other = pool.create(); // no free memory but a free slot
   assert.notEqual(other.space, m.space);
 });
+
+test('wasm: stores made straight into the WebAssembly memory, as translated code makes them, survive fork and slot swaps', () => {
+  const pool = new MemoryPool({ maxMemories: 1, sliceSize: 64 << 20 });
+  const p = pool.create();
+  const at = p.layout.floor + 0x100000;
+  const file = Uint8Array.from({ length: 6000 }, (_, i) => i & 0xff);
+  p.map(at, 3 * 4096, PROT_READ | PROT_WRITE, file, 0);
+  // File contents are in the memory as soon as it is mapped: no first touch.
+  assert.equal(p.wasm.buffer.byteLength >= at + 3 * 4096 - BIAS, true);
+  assert.equal(new Uint8Array(p.wasm.buffer)[at + 5000 - BIAS], 5000 & 0xff);
+  new DataView(p.wasm.buffer).setUint32(at + 8192 - BIAS, 0xfeedface, true); // never went through the page store
+  const child = p.clone(); // one memory only: a second tenant of the same slot
+  assert.equal(child.resident, false);
+  child.activate();
+  assert.equal(child.read32(at + 8192), 0xfeedface);
+  assert.equal(child.read8(at + 5000), 5000 & 0xff);
+  new DataView(child.wasm.buffer).setUint32(at - BIAS, 1, true);
+  p.activate();
+  assert.equal(p.read32(at), 0x03020100);
+  child.activate();
+  assert.equal(child.read32(at), 1);
+  child.release();
+  p.activate();
+  p.release();
+  assert.ok(new Uint8Array(p.wasm.buffer).subarray(at - BIAS, at - BIAS + 3 * 4096).every((b) => b === 0)); // the slot is clean for the next process
+});

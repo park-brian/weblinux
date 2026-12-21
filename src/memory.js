@@ -8,6 +8,8 @@
 // WebAssembly memory, for the browser and translated code; the two differ
 // only in the page store methods at the end of this class and in `layout`.
 
+import { RUNTIME, RECORD_SIZE } from './x86/record.js';
+
 export const PAGE_SIZE = 4096;
 const PAGE_SHIFT = 12;
 const PAGE_MASK = PAGE_SIZE - 1;
@@ -414,6 +416,17 @@ export class Memory {
       case 8: return this.write64(addr, v);
       default: throw new Error(`bad size ${size}`);
     }
+  }
+
+  /**
+   * Where this address space's runtime area (CPU records and caches, see
+   * x86/record.js) lives: bytes [base, base + RUNTIME.SIZE) of `u8`. The
+   * sparse back end has no room in guest memory for it, so it gets a small
+   * buffer holding the task records only.
+   */
+  runtimeArea() {
+    this.scratch ??= new Uint8Array(RUNTIME.RECORDS + RUNTIME.MAX_RECORDS * RECORD_SIZE);
+    return { u8: this.scratch, base: 0 };
   }
 
   // ---- page store: what back ends replace ----

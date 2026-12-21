@@ -28,6 +28,7 @@ import { loadProgram } from './loader.js';
 import { Vfs, normalize } from './vfs.js';
 import { Tty, TtyFile } from './tty.js';
 import { crashReport } from './diagnostics.js';
+import { writeRecord, readRecord, recordOffset } from '../x86/record.js';
 
 export { Errno } from './files.js';
 export const { SIGNAL_NAMES } = S;
@@ -131,8 +132,10 @@ export class Kernel {
    * @param {() => number} [opts.now] wall clock in ms
    * @param {number} [opts.seed] for getrandom and AT_RANDOM
    * @param {(opts: {low?: boolean}) => Memory} [opts.createMemory]
+   * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
    */
-  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory() }) {
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false }) {
+    this.recordRoundTrip = recordRoundTrip;
     this.wallClock = now;
     this.skew = 0;
     // Every change to files stays in memory, over whatever filesystem the host gave.
@@ -485,6 +488,11 @@ export class Kernel {
     } finally {
       const n = task.cpu.insnCount - start;
       if (task.cpu === cpu) { this.insns += n; task.insns += n; }
+      if (this.recordRoundTrip && !task.dead) {
+        const { u8, base } = task.proc.mem.runtimeArea();
+        writeRecord(task.cpu, u8, base + recordOffset(0));
+        readRecord(task.cpu, u8, base + recordOffset(0));
+      }
     }
   }
 

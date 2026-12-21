@@ -52,10 +52,10 @@ export async function runProgramAsync(opts) {
 
 /** Set up a kernel and start the program. */
 function start(opts) {
-  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxOutput = 16 << 20, trace = false, now, createMemory } = opts;
+  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxOutput = 16 << 20, trace = false, now, createMemory, recordRoundTrip } = opts;
   const out = { 1: [], 2: [] };
   let outBytes = 0;
-  const kernel = new Kernel({ fs, stdin, cwd, trace, now, createMemory, output: (fd, b) => {
+  const kernel = new Kernel({ fs, stdin, cwd, trace, now, createMemory, recordRoundTrip, output: (fd, b) => {
     outBytes += b.length;
     if (outBytes > maxOutput) throw new Fault('SIGXFSZ', null, `output limit of ${maxOutput} bytes exceeded`);
     out[fd].push(b);

@@ -18,6 +18,7 @@
 //                            small WebAssembly memories between processes, to test sharing
 //   --async                  run through the asynchronous run loop (engine.js), with
 //                            standard input arriving after the program starts
+//   --record-roundtrip       pass each task's state through its CPU record around every slice
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
 //   --json FILE              write every result
@@ -53,6 +54,7 @@ async function main() {
     else if (a === '--max-instructions') opt.maxInstructions = +args[++i];
     else if (a === '--memory') opt.memory = args[++i];
     else if (a === '--async') opt.async = true;
+    else if (a === '--record-roundtrip') opt.recordRoundTrip = true;
     else if (a === '--record') opt.record = args[++i];
     else if (a === '--expect') opt.expect = args[++i];
     else if (a === '--json') opt.json = args[++i];
@@ -92,7 +94,7 @@ async function main() {
     const feed = () => {
       if (next >= cases.length) { current = null; w.disconnect(); return; }
       current = cases[next++];
-      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions, memory: opt.memory, async: opt.async });
+      w.send({ c: current, native: expected ? null : true, maxInstructions: opt.maxInstructions, memory: opt.memory, async: opt.async, recordRoundTrip: opt.recordRoundTrip });
     };
     const record = (r) => {
       if (expected) r.native = expected.get(r.name)?.native ?? null;
@@ -155,7 +157,7 @@ function worker() {
   const latin1 = (b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1');
   process.on('disconnect', () => process.exit(0));
   process.on('message', async (msg) => {
-    const { c, maxInstructions, memory, async } = msg;
+    const { c, maxInstructions, memory, async, recordRoundTrip } = msg;
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
     // A case that writes files gets a fresh directory. The interpreter runs
     // first: it never writes to the host, so the native run then starts from
@@ -167,7 +169,7 @@ function worker() {
     const pool = memory === 'pool' ? new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20, keep: 1 }) : null;
     try {
       const opts = {
-        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions,
+        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions, recordRoundTrip,
         createMemory: pool ? (o) => pool.create(o) : memory === 'wasm' ? () => new WasmMemory() : undefined,
       };
       let r;
