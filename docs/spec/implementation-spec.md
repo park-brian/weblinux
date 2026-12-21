@@ -674,7 +674,7 @@ The total was 36 to 56 engineer-weeks. JavaScript removes the runtime module wor
 | Compute | gzip of a fixed 10 MB file, and a CoreMark-style loop | At most 4 times native |
 | First prompt | Cold tab, empty cache, on a fixed network profile | Budget set at milestone 2 |
 
-The 4 times figure for Python is a target the design does not yet justify. It depends on the call sequence chosen in experiment 8 and on how browsers optimise an interpreter loop, which experiment 4 measures. If those results are poor, this target is revised before milestone 4, not after.
+The 4 times figure for Python is a target the design does not yet justify. It depends on the call sequence chosen in experiment 8 and on how browsers optimise an interpreter loop, which experiment 4 measures. If those results are poor, this target is revised before milestone 4, not after. Measured in step 8.2 (`tools/bench.js`): one cold run of `fib(30)` is about 60 times native and a warm one about 45, nearly all of the rest in translated code, so 4 times is not reachable with code translated an instruction at a time as it is now. The target is now to keep the benchmark in CI's output and lower it step by step; a new figure is set when a design for faster translated code (register allocation across regions, fewer flag computations) is planned.
 
 ### Experiments in milestone 0
 
