@@ -15,6 +15,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools busybox-static
       - name: Build test programs and the lockstep stepper
         run: ./tools/build-test-programs.sh
+      - name: Build the browser shell's image
+        run: node tools/build-image.js
       - name: Unit tests
         run: npm test
       - name: Run cases natively and in the interpreter
@@ -23,6 +25,8 @@ jobs:
         run: node tools/verify-run.js --memory wasm test/cases.json
       - name: The same cases with processes sharing four small WebAssembly memories
         run: node tools/verify-run.js --memory pool test/cases.json
+      - name: The same cases through the asynchronous run loop
+        run: node tools/verify-run.js --async test/cases.json
       - name: Lockstep against the processor
         run: |
           for p in hello arith strings float longdouble; do node tools/lockstep.js -x build/programs/$p 1 2 3; done
@@ -33,3 +37,10 @@ jobs:
           node tools/lockstep.js -x -c /usr/bin/ls -la /etc
       - name: Decoder against objdump (sample of system binaries)
         run: node tools/verify-decode.js /usr/bin/busybox /usr/bin/ls /usr/bin/git /usr/lib/x86_64-linux-gnu/libc.so.6
+      - name: The shell in a browser tab (Playwright and Chromium)
+        run: |
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+          node tools/browser-shell.js --screenshot build/browser-shell.png
+      - name: The bulk cases in Chromium
+        run: node tools/browser-run.js test/cases.json

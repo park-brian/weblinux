@@ -27,6 +27,7 @@ import * as S from './signals.js';
 import { loadProgram } from './loader.js';
 import { Vfs, normalize } from './vfs.js';
 import { Tty, TtyFile } from './tty.js';
+import { crashReport } from './diagnostics.js';
 
 export { Errno } from './files.js';
 export const { SIGNAL_NAMES } = S;
@@ -42,6 +43,7 @@ const CLONE_VM = 0x100, CLONE_FS = 0x200, CLONE_FILES = 0x400, CLONE_SIGHAND = 0
 const WNOHANG = 1, WUNTRACED = 2, WEXITED = 4, WCONTINUED = 8, WNOWAIT = 0x1000000;
 const SYSCALL_INSN = 2;
 const NORETURN = Symbol('noreturn');
+const RECENT = 64; // system calls kept for crash reports
 const NO_ROOM = Symbol('no room'); // ENOMEM for want of address space: see roomy()
 const INIT_PID = 1;
 
@@ -122,7 +124,7 @@ export class Kernel {
   /**
    * @param {object} opts
    * @param {object} opts.fs a Vfs, or a read-only filesystem (see memfs.js) to show under a writable one
-   * @param {Uint8Array} [opts.stdin]
+   * @param {Uint8Array|Source} [opts.stdin] all of standard input, or a Source the host pushes to over time
    * @param {(fd: number, bytes: Uint8Array) => void} opts.output called for writes to the host's fd 1 and 2
    * @param {string} [opts.cwd]
    * @param {boolean} [opts.trace] record every system call
@@ -138,7 +140,8 @@ export class Kernel {
     this.cwd = cwd;
     this.rng = seed >>> 0 || 1;
     this.createMemory = createMemory;
-    this.console = [new Source(stdin), new Sink(1, output), new Sink(2, output)];
+    this.console = [stdin instanceof Source ? stdin : new Source(stdin), new Sink(1, output), new Sink(2, output)];
+    this.console[0].onChange = () => this.changed();
     this.procs = new Map();
     this.tasks = [];
     this.nextPid = 1000;
@@ -148,9 +151,17 @@ export class Kernel {
     this.resched = false;
     this.insns = 0;
     this.trace = trace ? [] : null;
+    this.recent = [];
+    this.recentNext = 0;
+    /** Reports for processes killed by a fault (diagnostics.js), oldest first. */
+    this.crashes = [];
+    /** Called with each crash report as it happens. */
+    this.onCrash = null;
     this.unknown = new Map(); // syscall number -> count
     this.futexWaiters = new Map();
     this.boot = this.now();
+    /** Called on every change that may unblock a task (the engine's wake). */
+    this.onChange = null;
   }
 
   get proc() { return this.task.proc; }
@@ -161,7 +172,7 @@ export class Kernel {
   now() { return this.wallClock() + this.skew; }
 
   /** Something a blocked task may be waiting for has happened. */
-  changed() { this.events++; }
+  changed() { this.events++; this.onChange?.(); }
 
   // ---- processes ----
 
@@ -417,9 +428,14 @@ export class Kernel {
    * Run until every task has ended, or the instruction budget is spent.
    * Sleeps take no real time: when every task waits for a deadline, the
    * clock jumps to it.
-   * @returns {{timedOut: boolean, deadlock: boolean, done?: boolean, idle?: boolean, deadline?: number}}
+   * @param {object} [opts]
+   * @param {number} [opts.maxInstructions] stop with timedOut once this many have run, in all
+   * @param {number} [opts.slice] instructions a task runs before the next has a turn
+   * @param {boolean} [opts.realTime] return when every task waits, instead of jumping the clock
+   * @param {number} [opts.yieldAt] return with `yielded` after the slice that ends past this `performance.now()`
+   * @returns {{timedOut: boolean, deadlock: boolean, done?: boolean, idle?: boolean, deadline?: number, yielded?: boolean}}
    */
-  run({ maxInstructions = Infinity, slice = 50000, realTime = false } = {}) {
+  run({ maxInstructions = Infinity, slice = 50000, realTime = false, yieldAt = Infinity } = {}) {
     while (this.tasks.length) {
       let ran = false;
       const events = this.events;
@@ -436,6 +452,7 @@ export class Kernel {
         ran = true;
         this.runSlice(task, slice);
         if (this.insns >= maxInstructions) return { timedOut: true, deadlock: false };
+        if (yieldAt !== Infinity && performance.now() >= yieldAt) return { timedOut: false, deadlock: false, yielded: true };
       }
       if (!ran && this.events === events) {
         const next = this.nextDeadline();
@@ -600,15 +617,13 @@ export class Kernel {
   fault(task, e) {
     const sig = S.SIGNAL_NUMBERS[e.signal] ?? S.SIGSEGV;
     const proc = task.proc;
-    if (sig === S.SIGKILL || sig === S.SIGXFSZ && e.message.startsWith('output limit')) {
-      proc.fault = e;
-      this.exitProcess(proc, sig);
-      return;
-    }
     const act = this.action(proc, sig);
     const blocked = (task.sigmask & S.bit(sig)) !== 0n;
-    if (act.handler === S.SIG_DFL || act.handler === S.SIG_IGN || blocked) {
+    if (sig === S.SIGKILL || sig === S.SIGXFSZ && e.message.startsWith('output limit') || act.handler === S.SIG_DFL || act.handler === S.SIG_IGN || blocked) {
       proc.fault = e;
+      const report = crashReport(this, task, e);
+      this.crashes.push(report);
+      this.onCrash?.(report);
       this.exitProcess(proc, sig);
       return;
     }
@@ -751,7 +766,7 @@ export class Kernel {
     const task = this.task;
     const nr = Number(cpu.r[RAX]);
     let ret;
-    const args = this.trace && [0, 1, 2, 3, 4, 5].map((i) => this.arg(i));
+    const args = [0, 1, 2, 3, 4, 5].map((i) => this.arg(i));
     this.blockDeadline = undefined;
     try {
       ret = this.dispatch(nr);
@@ -766,7 +781,10 @@ export class Kernel {
       else throw e;
     }
     if (task.cpu === cpu) task.call = null;
-    if (this.trace) this.trace.push({ pid: task.tid, nr, name: SYSCALL_NAMES[nr] ?? `syscall_${nr}`, args, ret: ret === NORETURN ? 0 : ret });
+    const entry = { pid: task.tid, nr, name: SYSCALL_NAMES[nr] ?? `syscall_${nr}`, args, ret: ret === NORETURN ? 0 : ret };
+    if (this.trace) this.trace.push(entry);
+    // The last calls of every task, for crash reports.
+    this.recent[this.recentNext++ % RECENT] = entry;
     if (ret !== NORETURN && task.cpu === cpu) cpu.r[RAX] = BigInt.asUintN(64, BigInt(ret));
     // Signals the call raised, such as SIGPIPE, are delivered before the next instruction.
     if (this.deliverable(task)) this.resched = true;
@@ -1771,7 +1789,7 @@ export class Kernel {
     if (newTop > oldTop) {
       if (newTop > this.mem.layout.limit && !this.mem.expand?.()) return p.brk;
       if (this.mem.overlaps(oldTop, newTop - oldTop)) return p.brk;
-      this.mem.map(oldTop, newTop - oldTop, PROT_READ | PROT_WRITE);
+      this.mem.map(oldTop, newTop - oldTop, PROT_READ | PROT_WRITE, null, 0, '[heap]');
     } else if (newTop < oldTop) {
       this.mem.unmap(newTop, oldTop - newTop);
     }
@@ -1782,13 +1800,14 @@ export class Kernel {
   sysMmap(addr, len, prot, flags, fd, off) {
     if (len <= 0 || off % PAGE_SIZE) throw errno(E.EINVAL);
     const size = Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
-    let file = null;
+    let file = null, name = '';
     if (!(flags & MAP_ANONYMOUS)) {
       const f = this.fd(fd);
       if (!(f instanceof RegularFile)) throw errno(f instanceof Device ? E.ENODEV : E.EACCES);
       if ((flags & 3) === MAP_SHARED && prot & PROT_WRITE && !f.writable) throw errno(E.EACCES);
       // A snapshot: shared writable mappings are not written back (an accepted limitation).
       file = f.node.contents();
+      name = f.path;
     }
     let at;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
@@ -1805,7 +1824,7 @@ export class Kernel {
     }
     // File pages are copied on first touch, so mapping a large library costs
     // only the pages the program uses.
-    this.mem.map(at, size, prot, file, off);
+    this.mem.map(at, size, prot, file, off, name);
     return at;
   }
 
@@ -1835,7 +1854,7 @@ export class Kernel {
     const keep = Math.min(oldSize, newSize);
     const pages = [];
     for (let a = 0; a < keep; a += PAGE_SIZE) pages.push(mem.pageData(addr + a, 0).slice());
-    mem.map(at, newSize, vma.prot);
+    mem.map(at, newSize, vma.prot, null, 0, vma.name);
     pages.forEach((d, i) => mem.writeBytes(at + i * PAGE_SIZE, d));
     mem.unmap(addr, oldSize);
     return at;

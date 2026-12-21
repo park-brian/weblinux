@@ -115,17 +115,40 @@ export const DEVICES = { null: 0x103, zero: 0x105, full: 0x107, random: 0x108, u
 
 /** Fixed input bytes, as the host's standard input. */
 export class Source extends OpenFile {
-  constructor(data) {
+  /**
+   * @param {Uint8Array} [data] what is there to read from the start
+   * @param {object} [opts]
+   * @param {boolean} [opts.open] more arrives later through push(), until end()
+   */
+  constructor(data = new Uint8Array(0), { open = false } = {}) {
     super(0);
     this.data = data;
     this.pos = 0;
+    this.open = open;
+    /** Set by the kernel: called when data arrives or the stream ends. */
+    this.onChange = null;
   }
+  push(bytes) {
+    if (!this.open) throw new Error('push after end');
+    const rest = this.data.subarray(this.pos);
+    this.data = new Uint8Array(rest.length + bytes.length);
+    this.data.set(rest);
+    this.data.set(bytes, rest.length);
+    this.pos = 0;
+    this.onChange?.();
+  }
+  end() { this.open = false; this.onChange?.(); }
   read(k, len) {
+    if (this.pos >= this.data.length && this.open && len > 0) {
+      if (this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
+      throw BLOCK;
+    }
     const out = this.data.subarray(this.pos, this.pos + Math.max(0, len));
     this.pos += out.length;
     return out;
   }
   stat() { return { mode: S_IFIFO | 0o600, size: 0, ino: 2 }; }
+  poll() { return this.pos < this.data.length || !this.open ? POLLIN : 0; }
 }
 
 /** Output to the host, as standard output or standard error. */

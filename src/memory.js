@@ -45,6 +45,7 @@ export class Fault extends Error {
 /** Part [start, end) of a mapping, keeping its file offset in step. */
 function slice(v, start, end) {
   const out = { start, end, prot: v.prot };
+  if (v.name) out.name = v.name;
   if (v.file) { out.file = v.file; out.offset = v.offset + (start - v.start); }
   return out;
 }
@@ -179,14 +180,17 @@ export class Memory {
   /**
    * Map [addr, addr+len), replacing anything there. Pages are zero-filled, or
    * when `file` is given, copied lazily from file[offset...] (a private mapping).
+   * `name` (a path, or [stack], [heap]) is for crash reports and /proc maps.
    */
-  map(addr, len, prot, file = null, offset = 0) {
+  map(addr, len, prot, file = null, offset = 0, name = '') {
     if (addr % PAGE_SIZE) throw new Error('map: unaligned');
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
     if (addr < this.layout.floor || end > this.layout.limit) throw new Fault('SIGSEGV', addr, 'mapping outside the address space');
     this.carve(addr, end);
     this.dropData(addr, end);
-    this.insert(file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot });
+    const vma = file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot };
+    if (name) vma.name = name;
+    this.insert(vma);
     this.lastPageNo = -1;
     this.flushCode(addr, end);
   }
@@ -209,6 +213,11 @@ export class Memory {
     this.lastPageNo = -1;
     this.flushCode(addr, end);
     return true;
+  }
+
+  /** Name every mapping inside [start, end), as map() does. */
+  label(start, end, name) {
+    for (const v of this.vmas) if (v.start >= start && v.end <= end) v.name = name;
   }
 
   /** Add `prot` to every page in the range, mapping any gaps (loader: segments that share a page). */
