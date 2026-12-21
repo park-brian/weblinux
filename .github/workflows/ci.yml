@@ -31,6 +31,7 @@ jobs:
         run: |
           node tools/verify-run.js --translate --check --memory pool test/cases.json
           node tools/verify-run.js --translate --memory wasm test/cases.json
+          node tools/verify-run.js --translate --check --threshold 2 --memory pool test/cases.json
       - name: Benchmark, interpreted and translated
         run: node tools/bench.js --runs 1
       - name: Alpine from `docker save`, built into an image and run from it

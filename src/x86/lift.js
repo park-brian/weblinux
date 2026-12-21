@@ -48,7 +48,7 @@ const F = 19;                     // flags, i32
 const A = 20, B = 21, RES = 22, ADDR = 23, T = 24, RIP = 25; // i64
 const RET = 26;                   // i32, this region's (instructions << 2) | status
 const SPAN = 27;                  // i64, addresses [lo, lo + SPAN) are in range
-const OVF = 28;                   // i32, imul's overflow
+const OVF = 28;                   // i32, imul's overflow; what m.x87 returned
 const E1 = 29, E2 = 30;           // i64, more scratch (mul, div)
 const H = 31;                     // i32, the next region's lookup cache entry
 const BLK = 32;                   // i32, the number of the block to run next
@@ -97,7 +97,7 @@ const unsupported = () => { throw UNSUPPORTED; };
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
  * @param {(rip: number) => boolean} [seen] whether a block start has run (only the entry block is lifted without it)
  * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: {rip: number, insn: object}[]} | null}
- *   the module (importing memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
+ *   the module (importing function `m.x87` (x87Helper in translate.js), memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
  *   `m.lo` and `m.hi` (the address range), i32 globals `m.marks` (the byte offset of lo's page in the
  *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget)`),
  *   a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
@@ -234,6 +234,32 @@ export function regionKey(blocks, code) {
   return blocks.map((b, i) => b.rip.toString(16) + ':' + String.fromCharCode(...code[i])).join(' ');
 }
 
+/**
+ * An x87 memory operand's size by opcode and reg field, negative for a
+ * store, as x87.js reads and writes it (0: not implemented there). ENV is
+ * the environment (28 bytes, 14 with an operand-size prefix), SAVE
+ * fnsave's image (the environment and the 8 registers).
+ */
+const ENV = 100, SAVE = 200;
+const X87_MEM = {
+  0xd8: [4, 4, 4, 4, 4, 4, 4, 4],
+  0xd9: [4, 0, -4, -4, ENV, 2, -ENV, -2],
+  0xda: [4, 4, 4, 4, 4, 4, 4, 4],
+  0xdb: [4, -4, -4, -4, 0, 10, 0, -10],
+  0xdc: [8, 8, 8, 8, 8, 8, 8, 8],
+  0xdd: [8, -8, -8, -8, SAVE, 0, -SAVE, -2],
+  0xde: [2, 2, 2, 2, 2, 2, 2, 2],
+  0xdf: [2, -2, -2, -2, 0, 8, 0, -8],
+};
+
+/** [size, whether it is a store] of an x87 instruction's memory operand. */
+function x87Operand(insn) {
+  const e = X87_MEM[insn.opcode][insn.reg & 7];
+  if (!e) unsupported();
+  const env = insn.opsize ? 14 : 28, n = Math.abs(e);
+  return [n === ENV ? env : n === SAVE ? env + 80 : n, e < 0];
+}
+
 /** Whether a control transfer goes where a register or memory says: ret, or jmp or call through r/m. */
 const indirect = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xc2 || insn.opcode === 0xc3 || (insn.opcode === 0xff && ((insn.reg & 7) === 2 || (insn.reg & 7) === 4)));
 /** Whether an instruction is a call, which a return comes back after. */
@@ -255,6 +281,7 @@ function targets(insn, next) {
 // Module is built once and given each block's body in turn.
 const REGION = new Module();
 const RUN_TYPE = REGION.type(['i32', 'i32', 'i32'], ['i32']);
+const X87_FN = REGION.importFunc('m', 'x87', REGION.type(['f64', 'f64', 'i32'], ['i32']));
 REGION.importMemory('m', 'mem', { min: 1, max: 65535 });
 REGION.importTable('m', 'tab', { elem: 'funcref', min: 1 });
 REGION.importGlobal('m', 'lo', 'i64');
@@ -760,6 +787,9 @@ class Lifter {
       case 0x90:
         if (insn.rexB) unsupported(); // xchg r8, rax
         return;
+      case 0x9b: return; // fwait: x87 exceptions never trap
+      case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
+        return this.x87(insn);
       case 0x98: // cbw / cwde / cdqe
         this.setReg(RAX, sz, insn, () => { this.getReg(RAX, sz / 2, insn); this.sext(sz / 2); });
         return;
@@ -871,6 +901,36 @@ class Lifter {
       }
     }
     unsupported();
+  }
+
+  /**
+   * An x87 instruction, as a call to m.x87 (step 4.8), which runs it with the
+   * interpreter's exact 80-bit code on the CPU's x87 state; translated code
+   * never holds that state. The region checks the memory operand's range
+   * and, for a store, its pages' code marks, and passes its address, and
+   * the flags where the instruction reads or writes them (fcmov, fcomi).
+   * The call returns the flags as the instruction leaves them, or the
+   * status word for fnstsw ax, or -1 (nothing changed) for the interpreter
+   * to run it: on a page fault, or where it is not implemented.
+   */
+  x87(insn) {
+    const c = this.c;
+    const op = insn.opcode, r = insn.reg & 7;
+    const mem = insn.mod !== 3;
+    if (mem) {
+      const [size, writes] = x87Operand(insn);
+      this.ea(insn, size);
+      if (writes) this.codeCheck(size);
+    }
+    const flags = !mem && ((op === 0xda && r <= 3) || (op === 0xdb && (r <= 3 || r === 5 || r === 6)) || (op === 0xdf && (r === 5 || r === 6)));
+    const fnstswAx = !mem && op === 0xdf && r === 4 && (insn.rm & 7) === 0;
+    c.f64Const(this.rip);
+    if (mem) c.localGet(ADDR).op(OP.f64_convert_i64_s); else c.f64Const(0);
+    if (flags) c.localGet(this.F); else c.i32Const(0);
+    c.call(X87_FN).localTee(OVF).i32Const(0).op(OP.i32_lt_s);
+    this.exitIf(EXIT.FALLBACK);
+    if (flags) c.localGet(OVF).localSet(F);
+    if (fnstswAx) this.setReg(RAX, 2, insn, () => c.localGet(OVF).op(OP.i64_extend_i32_u));
   }
 
   /**

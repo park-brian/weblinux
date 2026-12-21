@@ -75,6 +75,13 @@ export class X87 {
 
   get rc() { return (this.cw >> 10) & 3; }
 
+  /** The whole state, for setState() to put back. */
+  state() { return { cw: this.cw, sw: this.sw, top: this.top, regs: this.regs.slice(), tags: this.tags.slice() }; }
+
+  setState({ cw, sw, top, regs, tags }) {
+    Object.assign(this, { cw, sw, top, regs: regs.slice(), tags: tags.slice() });
+  }
+
   // ---- stack ----
 
   phys(i) { return (this.top + i) & 7; }
@@ -462,11 +469,12 @@ export class X87 {
 
   // ---- instruction execution ----
 
-  exec(insn, unimplemented) {
+  /** Run x87 instruction `insn`; `ea`, if given, is its memory operand's address (translated code computes it). */
+  exec(insn, unimplemented, ea) {
     const op = insn.opcode, r = insn.reg & 7;
     const cpu = this.cpu, mem = cpu.mem;
     if (insn.mod !== 3) {
-      const a = cpu.ea(insn);
+      const a = ea ?? cpu.ea(insn);
       const m32 = () => this.fromFloat(mem.read32(a));
       const m64 = () => this.fromDouble(mem.read64(a));
       const i16 = () => this.fromInt(BigInt.asIntN(16, BigInt(mem.read16(a))));

@@ -357,6 +357,48 @@ const CASES = [
   ['ff d0', 'call rax'],
   ['ff 23', 'jmp qword ptr [rbx]'],
   ['ff 53 08', 'call qword ptr [rbx+8]'],
+  // x87 (step 4.8), through m.x87, on random stacks, tags and control words.
+  ['d9 03', 'fld dword ptr [rbx]'],
+  ['dd 03', 'fld qword ptr [rbx]'],
+  ['db 2b', 'fld tbyte ptr [rbx]'],
+  ['df 03', 'fild word ptr [rbx]'],
+  ['db 03', 'fild dword ptr [rbx]'],
+  ['df 2b', 'fild qword ptr [rbx]'],
+  ['d9 16', 'fst dword ptr [rsi]'],
+  ['dd 1e', 'fstp qword ptr [rsi]'],
+  ['db 3e', 'fstp tbyte ptr [rsi]'],
+  ['db 1e', 'fistp dword ptr [rsi]'],
+  ['dd 0e', 'fisttp qword ptr [rsi]'],
+  ['df 3e', 'fistp qword ptr [rsi]'],
+  ['df 16', 'fist word ptr [rsi]'],
+  ['d8 c1', 'fadd st, st(1)'],
+  ['de e2', 'fsubrp st(2), st'],
+  ['d8 0c 8b', 'fmul dword ptr [rbx+rcx*4]'],
+  ['dc 33', 'fdiv qword ptr [rbx]'],
+  ['de 3b', 'fidivr word ptr [rbx]'],
+  ['db f1', 'fcomi st, st(1)'],
+  ['df ea', 'fucomip st, st(2)'],
+  ['da c1', 'fcmovb st, st(1)'],
+  ['db d3', 'fcmovnbe st, st(3)'],
+  ['df e0', 'fnstsw ax'],
+  ['dd 3e', 'fnstsw word ptr [rsi]'],
+  ['d9 3e', 'fnstcw word ptr [rsi]'],
+  ['d9 2b', 'fldcw word ptr [rbx]'],
+  ['d9 c9', 'fxch st(1)'],
+  ['d9 e0', 'fchs'],
+  ['d9 fa', 'fsqrt'],
+  ['d9 fc', 'frndint'],
+  ['d9 e8', 'fld1'],
+  ['d8 d1', 'fcom st(1)'],
+  ['de d9', 'fcompp'],
+  ['d9 36', 'fnstenv [rsi]'],
+  ['66 d9 36', 'fnstenv [rsi] (14 bytes)'],
+  ['d9 23', 'fldenv [rbx]'],
+  ['dd 36', 'fnsave [rsi]'],
+  ['dd 23', 'frstor [rbx]'],
+  ['db e3', 'fninit'],
+  ['d9 f8', 'fprem'],
+  ['9b', 'fwait'],
 ];
 
 // A small xorshift generator, so failures repeat.
@@ -394,7 +436,7 @@ function setup() {
 }
 
 function state(cpu, mem) {
-  return { r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, xmm: cpu.xmm.slice(), windows: WINDOWS.map(([a, n]) => mem.readBytes(a, n)) };
+  return { r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, xmm: cpu.xmm.slice(), x87: cpu.x87.state(), windows: WINDOWS.map(([a, n]) => mem.readBytes(a, n)) };
 }
 
 test('every lifted instruction matches the interpreter from random states', () => {
@@ -435,13 +477,21 @@ test('every lifted instruction matches the interpreter from random states', () =
         for (const a of [RBX, RSI]) { const b = new Uint8Array(w); put(b, 0, special(w)); mem.writeBytes(a, b); }
       }
       cpu.mxcsr = w && trial % 10 === 9 ? 0x1f80 | [0x2000, 0x4000, 0x6000, 0x8000, 0x40][trial % 5] : 0x1f80;
+      // x87: a stack of special doubles and random 80-bit values, some registers empty, and now and then another rounding or precision.
+      const x = cpu.x87;
+      x.top = trial & 7;
+      for (let p = 0; p < 8; p++) {
+        x.regs[p] = trial % 2 ? x.fromDouble(special(8)) : ((rand64() & 0xffffn) << 64n) | rand64();
+        x.tags[p] = (trial + p) % 5 !== 0;
+      }
+      x.cw = trial % 10 === 9 ? (0x37f & ~0xf00) | (Number(rand64() & 0xfn) << 8) : 0x37f;
       const before = state(cpu, mem);
       const regs = cpu.r.slice(), mxcsr = cpu.mxcsr;
       let fault = null;
       try { cpu.step(); } catch (e) { if (!(e instanceof Fault)) throw e; fault = e; }
       const want = state(cpu, mem);
       // Again from the same state, translated.
-      cpu.r = regs.slice(); cpu.rip = at; cpu.flags = before.flags; cpu.xmm.set(before.xmm); cpu.mxcsr = mxcsr;
+      cpu.r = regs.slice(); cpu.rip = at; cpu.flags = before.flags; cpu.xmm.set(before.xmm); cpu.mxcsr = mxcsr; cpu.x87.setState(before.x87);
       WINDOWS.forEach(([a], k) => mem.writeBytes(a, before.windows[k]));
       const n = tr.enter(cpu, mem, 100);
       const got = state(cpu, mem);
@@ -498,6 +548,20 @@ test('every condition and flag reader after a flag writer matches the interprete
       }
     }
   }
+});
+
+test('an x87 instruction that faults part way through changes nothing, translated', () => {
+  // fistp dword ptr [rbx]; int3, with the stack empty (so the status word takes
+  // an invalid operation before the store) and rbx on a page inside the
+  // address space's range that is not mapped.
+  const at = CODE + 0x7800, mem = setup();
+  mem.writeBytes(at, Uint8Array.of(0xdb, 0x1b, 0xcc));
+  const cpu = new CPU(mem);
+  cpu.rip = at; cpu.r[3] = 0x600000n;
+  const before = cpu.x87.state();
+  assert.equal(new Translator({ threshold: 1 }).enter(cpu, mem, 10), 0);
+  assert.deepEqual([cpu.rip, cpu.x87.state()], [at, before]);
+  assert.throws(() => cpu.step(), Fault);
 });
 
 test('a block runs to its control transfer; regions chain', () => {
