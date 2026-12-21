@@ -80,7 +80,7 @@ export const SYSCALL_NAMES = {
   203: 'sched_setaffinity', 204: 'sched_getaffinity', 213: 'epoll_create', 217: 'getdents64', 218: 'set_tid_address', 221: 'fadvise64',
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
-  273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
+  273: 'set_robust_list', 277: 'sync_file_range', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
   286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 299: 'recvmmsg', 302: 'prlimit64', 307: 'sendmmsg', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 324: 'membarrier', 332: 'statx',
   334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
@@ -917,7 +917,7 @@ export class Kernel {
       case 24: this.resched = true; return 0;
       case 25: return this.roomy(() => this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4)));
       case 26: this.mem.saveShared(this.argNum(0), this.argNum(0) + this.argNum(1)); return 0; // msync
-      case 74: case 75: case 73: case 221: case 162: return 0; // fsync, fdatasync, flock, fadvise64, sync
+      case 74: case 75: case 73: case 221: case 162: case 277: return 0; // fsync, fdatasync, flock, fadvise64, sync, sync_file_range
       case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
       case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
       case 82: return this.sysRename(AT_FDCWD, this.argPtr(0), AT_FDCWD, this.argPtr(1), 0);
