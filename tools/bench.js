@@ -3,6 +3,11 @@
 //
 //   node tools/bench.js [--busybox PATH] [--runs N] [--json FILE]
 //
+// It fails when a workload's speedup falls below its floor (step 4.9): a
+// third or so of what a single cold run on a CI runner reaches, so that
+// only a real regression (translation off, a region that stopped
+// chaining) trips it, not a runner's noise.
+//
 // Each workload runs on the WebAssembly memory back end, from a memory pool
 // as in the shell, once with the interpreter alone and once with
 // translation on, and must give the same output both ways. The best of N
@@ -29,10 +34,10 @@ for (let i = 0; i < args.length; i++) {
 
 const bb = opt.busybox;
 const WORKLOADS = [
-  { name: 'sha256sum of 256 KB', argv: [bb, 'sha256sum'], stdin: readFileSync(bb).subarray(0, 256 << 10) },
-  { name: 'gzip -1 of 128 KB', argv: [bb, 'gzip', '-1', '-c'], stdin: readFileSync(bb).subarray(0, 128 << 10) },
-  { name: 'shell loop, 2,000 iterations', argv: [bb, 'sh', '-c', 'i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; echo $i'] },
-  { name: 'shell start', argv: [bb, 'sh', '-c', 'true'] },
+  { name: 'sha256sum of 256 KB', argv: [bb, 'sha256sum'], stdin: readFileSync(bb).subarray(0, 256 << 10), floor: 10 },
+  { name: 'gzip -1 of 128 KB', argv: [bb, 'gzip', '-1', '-c'], stdin: readFileSync(bb).subarray(0, 128 << 10), floor: 10 },
+  { name: 'shell loop, 2,000 iterations', argv: [bb, 'sh', '-c', 'i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; echo $i'], floor: 5 },
+  { name: 'shell start', argv: [bb, 'sh', '-c', 'true'], floor: 0 }, // one cold run is mostly lifting and compiling
 ];
 
 const fs = new HostFS('/', 256 << 20);
@@ -87,7 +92,7 @@ const rows = [];
 for (const w of WORKLOADS) {
   const i = best(w, false), t = best(w, true);
   if (i.out !== t.out) throw new Error(`${w.name}: translated output differs`);
-  rows.push({ name: w.name, insns: i.insns, interpMs: i.ms, transMs: t.ms, translatedShare: t.translated / t.insns, split: await split(w) });
+  rows.push({ name: w.name, floor: w.floor, insns: i.insns, interpMs: i.ms, transMs: t.ms, translatedShare: t.translated / t.insns, split: await split(w) });
 }
 
 const m = (n) => (n / 1e6).toFixed(1);
@@ -101,3 +106,6 @@ for (const r of rows) {
 console.log(`\nWhere a translated run's time goes:\n\n| Workload | ${PARTS.join(' | ')} |\n|---|${PARTS.map(() => '---:').join('|')}|`);
 for (const r of rows) console.log(`| ${r.name} | ${PARTS.map((p) => `${(r.split[p] * 100).toFixed(0)}%`).join(' | ')} |`);
 if (opt.json) writeFileSync(opt.json, JSON.stringify({ node: process.version, rows }, null, 1));
+const slow = rows.filter((r) => r.interpMs / r.transMs < r.floor);
+for (const r of slow) console.error(`${r.name}: ${(r.interpMs / r.transMs).toFixed(1)}x, below its floor of ${r.floor}x`);
+if (slow.length) process.exit(1);
