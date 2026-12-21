@@ -597,6 +597,19 @@ test('the next address space in a slot takes over the regions the last one left,
   assert.deepEqual(stats(), [2, 1, 1]); // another program: instantiated from the lifted region
 });
 
+test('a block hot only over many address spaces is lifted, for the next to take at its first run', () => {
+  // inc rax; int3, at an address no other test uses.
+  const at = CODE + 0x4000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
+  const tr = new Translator({ threshold: 3 });
+  const enter = (mem) => { const cpu = new CPU(mem); cpu.rip = at; return tr.enter(cpu, mem, 10); };
+  const twice = () => { const mem = setup(); mem.writeBytes(at, code); return enter(mem) + enter(mem); };
+  assert.equal(twice(), 0);
+  assert.equal(twice(), 0); // the fourth run, the second here: lifted, not instantiated
+  assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 0]);
+  assert.equal(twice(), 2); // taken at the first run
+  assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 1]);
+});
+
 test('address spaces share decodings of the same bytes, and count runs each on their own', () => {
   // inc rax; int3, at an address no other test uses.
   const at = CODE + 0x7000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);

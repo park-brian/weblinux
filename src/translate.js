@@ -129,10 +129,17 @@ export class Translator {
     // region lifted before from the same bytes, if there is one, or this
     // address space's own when another left its region on the instruction.
     // Code written since counts again from zero, as new code would.
+    // Runs are also counted on the decoding, over every address space with
+    // the same bytes: a block that is hot only over many processes is lifted
+    // then, for the processes after to take at their first run (step 5.2).
     const hits = regions.hits.get(rip);
     const n = (hits ?? 0) + 1;
     regions.hits.set(rip, n);
-    if (hits !== undefined && n < this.threshold) return null;
+    insn.runs = (insn.runs ?? 0) + 1;
+    if (hits !== undefined && n < this.threshold) {
+      if (insn.runs >= this.threshold && !insn.lifted) this.lift(cpu, regions, rip, insn);
+      return null;
+    }
     return insn.region = regions.run.get(rip) ?? this.adopt(cpu, regions, rip) ?? this.reuse(cpu, regions, rip) ?? (n < this.threshold ? null : this.translate(cpu, regions, rip, insn));
   }
 
@@ -158,6 +165,13 @@ export class Translator {
   }
 
   translate(cpu, regions, rip, insn) {
+    const e = this.lift(cpu, regions, rip, insn);
+    return e && this.instantiate(regions, rip, e);
+  }
+
+  /** The region at rip lifted and compiled, or null if it cannot be. */
+  lift(cpu, regions, rip, insn) {
+    insn.lifted = true;
     // Lifting stops at code that cannot be fetched, and takes in the blocks that have run.
     const fetch = (at) => { try { return cpu.fetch(at); } catch { return null; } };
     const region = liftRegion(rip, fetch, (at) => regions.hits.get(at) > 0);
@@ -174,7 +188,7 @@ export class Translator {
       lifted.set(rip, [...list, e]);
     }
     this.stats.lifted++;
-    return this.instantiate(regions, rip, e);
+    return e;
   }
 
   /** Region `e` (a lifted entry) instantiated in this address space. */
