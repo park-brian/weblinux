@@ -33,13 +33,27 @@ import { liftRegion, lookupEntry, regionKey } from './x86/lift.js';
 import { EXIT, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 import { Fault, PAGE_SIZE, PROT_EXEC, PROT_WRITE } from './memory.js';
 
-/** Compiled modules by key, shared by every address space and translator. */
+/**
+ * Modules by key, shared by every address space and translator; a preloaded
+ * region's module is kept as its bytes until it is first instantiated, and
+ * as null if they do not compile.
+ */
 const modules = new Map();
-/** Lifted regions by entry rip, shared likewise: [{ rip, module, blocks, code (each block's bytes), stops (rips) }]. */
+/** Lifted regions by entry rip, shared likewise: [{ rip, key, blocks, code (each block's bytes), stops (rips) }]. */
 const lifted = new Map();
 const LIFTED_PER_RIP = 4;
 
-/** Keep lifted region `e` ({ rip, module, blocks, code, stops }) for any address space to take. */
+/** The module of region `key`, or null if there is none. */
+function compiled(key) {
+  let m = modules.get(key) ?? null;
+  if (m instanceof Uint8Array) {
+    try { m = new WebAssembly.Module(m); } catch { m = null; }
+    modules.set(key, m);
+  }
+  return m;
+}
+
+/** Keep lifted region `e` ({ rip, key, blocks, code, stops }) for any address space to take. */
 function keep(e) {
   const list = lifted.get(e.rip) ?? [];
   if (list.length === LIFTED_PER_RIP) list.shift();
@@ -47,15 +61,15 @@ function keep(e) {
 }
 
 /**
- * A region lifted in an earlier session, with its module compiled again
- * from the bytes `onLift` gave (the translation cache, web/translation-cache.js):
- * kept as if lifted here.
+ * A region lifted elsewhere, as `onLift` gave it (web/translation-cache.js):
+ * kept as if lifted here, and compiled from `bytes` when an address space
+ * first takes it.
  */
-export function preload({ rip, module, blocks, code, stops }) {
+export function preload({ rip, bytes, blocks, code, stops }) {
   const key = regionKey(blocks, code);
   if (modules.has(key)) return;
-  modules.set(key, module);
-  keep({ rip, module, blocks, code, stops });
+  modules.set(key, bytes);
+  keep({ rip, key, blocks, code, stops });
 }
 
 /** The modules a region's code depends on, from src/: a change to any makes earlier translations stale. */
@@ -217,7 +231,7 @@ export class Translator {
 
   /** A region lifted before from the same bytes at rip, instantiated here; null if there is none. */
   reuse(cpu, regions, rip) {
-    const e = lifted.get(rip)?.find((e) => matches(cpu, regions.mem, e));
+    const e = lifted.get(rip)?.find((e) => matches(cpu, regions.mem, e) && compiled(e.key));
     if (!e) return null;
     this.stats.reused++;
     return this.instantiate(regions, rip, e);
@@ -238,9 +252,9 @@ export class Translator {
     for (const stop of region?.stops ?? []) stop.insn.blockEnd = true;
     if (!region?.bytes) { insn.failed = true; this.stats.failed++; return null; }
     const { blocks } = region;
-    const e = { rip, module: modules.get(region.key), blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
-    if (!e.module) {
-      modules.set(region.key, e.module = new WebAssembly.Module(region.bytes));
+    const e = { rip, key: region.key, blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
+    if (!compiled(e.key)) {
+      modules.set(e.key, new WebAssembly.Module(region.bytes));
       this.stats.compiled++;
       keep(e);
       this.onLift?.({ rip, bytes: region.bytes, blocks, code: e.code, stops: e.stops });
@@ -251,7 +265,7 @@ export class Translator {
 
   /** Region `e` (a lifted entry) instantiated in this address space. */
   instantiate(regions, rip, e) {
-    const r = { fn: new WebAssembly.Instance(e.module, regions.imports).exports.run, entry: e, blocks: e.blocks, checked: 0, slot: -1, owner: null };
+    const r = { fn: new WebAssembly.Instance(compiled(e.key), regions.imports).exports.run, entry: e, blocks: e.blocks, checked: 0, slot: -1, owner: null };
     regions.add(rip, r);
     return r;
   }

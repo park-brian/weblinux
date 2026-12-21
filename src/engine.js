@@ -51,6 +51,9 @@ export class Engine {
     w?.();
   }
 
+  /** Whether every task waits, as a shell at its prompt does. */
+  get waiting() { return this.waker !== null; }
+
   /** End run() at its next yield. */
   stop() { this.stopped = true; this.wake(); }
 
