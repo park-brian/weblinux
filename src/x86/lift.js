@@ -52,7 +52,15 @@ const OVF = 28;                   // i32, imul's overflow
 const E1 = 29, E2 = 30;           // i64, more scratch (mul, div)
 const H = 31;                     // i32, the next region's lookup cache entry
 const BLK = 32;                   // i32, the number of the block to run next
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32'];
+// Lazy flags (step 4.6): the last flag-writing add, sub, cmp or logic
+// instruction's kind and size (FK, 0 when F is up to date) and its operands
+// and result, from which flags() computes F when something needs it.
+const FK = 33;                    // i32, FLAGS_ADD/SUB/LOGIC | size << 2
+const FA = 34, FB = 35, FR = 36;  // i64
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i32', 'i64', 'i64', 'i64'];
+const FLAGS_ADD = 1, FLAGS_SUB = 2, FLAGS_LOGIC = 3;
+/** What the lifter knows about F at a point in a block: up to date, pending from an instruction it lifted, or whatever FK says (a block's start). */
+const SETTLED = 0, FROM_FK = -1;
 
 /** The region lookup cache (RUNTIME.LOOKUP): entries of [rip, table slot + 1], 8 bytes each, direct-mapped. */
 export const LOOKUP_ENTRIES = 0x8000;
@@ -144,8 +152,9 @@ export function liftRegion(entry, fetch, seen = () => false) {
     c.end();
   });
   c.end().end();
-  // Exit: everything back to the record.
+  // Exit: everything back to the record, the flags computed if they are pending.
   for (const n of regs) c.localGet(REC).localGet(G(n)).mem('i64_store', R.GPR + 8 * n);
+  settle(c);
   c.localGet(REC).localGet(F).mem('i32_store', R.FLAGS);
   c.localGet(REC).localGet(RIP).mem('i64_store', R.RIP);
   c.localGet(REC).localGet(RET).i32Const(3).op(OP.i32_and).mem('i32_store', R.STATUS);
@@ -190,11 +199,21 @@ function liftBlock(rip, fetch, max) {
     lifter.k = count;
     lifter.rip = at;
     lifter.next = at + insn.len;
+    const pending = lifter.pending;
     try {
+      lifter.touched = false;
       lifter.insn(insn);
+      // An instruction that reads or merges into F needs it up to date: lift it again after computing it.
+      if (lifter.touched && pending !== SETTLED) {
+        c.b.length = mark;
+        settle(c);
+        lifter.pending = SETTLED;
+        lifter.insn(insn);
+      }
     } catch (e) {
       if (e !== UNSUPPORTED) throw e;
       c.b.length = mark;
+      lifter.pending = pending;
       stop = insn;
       break;
     }
@@ -238,6 +257,44 @@ REGION.importGlobal('m', 'hi', 'i64');
 REGION.importGlobal('m', 'marks', 'i32');
 REGION.importGlobal('m', 'lookup', 'i32');
 REGION.export('run', 'func', REGION.func(RUN_TYPE, LOCALS, new Code()));
+const FLAGS_FN = REGION.func(REGION.type(['i32', 'i64', 'i64', 'i64', 'i32'], ['i32']), ['i64', 'i32'], flagsBody());
+
+/** F computed from pending flags: settle the lazy flags (FK = 0 after). */
+function settle(c) {
+  c.localGet(FK).localGet(FA).localGet(FB).localGet(FR).localGet(F).call(FLAGS_FN).localSet(F).i32Const(0).localSet(FK);
+}
+
+/**
+ * flags(fk, a, b, r, f): f with CF, PF, AF, ZF, SF and OF as the add, sub
+ * or logic instruction fk describes (FK) leaves them, from its operands and
+ * result (zero-extended at its size); f itself when fk is 0. As alu() in cpu.js.
+ */
+function flagsBody() {
+  const c = new Code();
+  const [K, A, B, R, F0, SH, X] = [0, 1, 2, 3, 4, 5, 6];
+  c.localGet(K).op(OP.i32_eqz).if().localGet(F0).return().end();
+  c.localGet(K).i32Const(2).op(OP.i32_shr_u).i32Const(3).op(OP.i32_shl).i32Const(1).op(OP.i32_sub).op(OP.i64_extend_i32_u).localSet(SH);
+  const bit = (n) => c.localGet(SH).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and).i32Const(n).op(OP.i32_shl);
+  // SF, ZF, PF, and the flags the instruction leaves alone.
+  c.localGet(R).op(OP.i64_eqz).i32Const(6).op(OP.i32_shl);
+  c.localGet(R); bit(7); c.op(OP.i32_or);
+  c.localGet(R).op(OP.i32_wrap_i64).i32Const(0xff).op(OP.i32_and).op(OP.i32_popcnt).i32Const(1).op(OP.i32_and)
+    .i32Const(1).op(OP.i32_xor).i32Const(2).op(OP.i32_shl).op(OP.i32_or);
+  c.localGet(F0).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(X);
+  // Logic leaves CF, OF and AF clear.
+  c.localGet(K).i32Const(3).op(OP.i32_and).i32Const(FLAGS_LOGIC).op(OP.i32_eq).if().localGet(X).return().end();
+  const add = () => c.localGet(K).i32Const(3).op(OP.i32_and).i32Const(FLAGS_ADD).op(OP.i32_eq);
+  c.localGet(X);
+  // CF: add r < a; sub a < b.
+  c.localGet(R).localGet(A).op(OP.i64_lt_u).localGet(A).localGet(B).op(OP.i64_lt_u); add(); c.op(OP.select).op(OP.i32_or);
+  // OF: add (a ^ r) & (b ^ r); sub (a ^ b) & (a ^ r); at the sign bit.
+  c.localGet(A).localGet(R).op(OP.i64_xor).localGet(B).localGet(R).op(OP.i64_xor).op(OP.i64_and)
+    .localGet(A).localGet(B).op(OP.i64_xor).localGet(A).localGet(R).op(OP.i64_xor).op(OP.i64_and);
+  add(); c.op(OP.select); bit(11); c.op(OP.i32_or);
+  // AF
+  c.localGet(A).localGet(B).op(OP.i64_xor).localGet(R).op(OP.i64_xor).op(OP.i32_wrap_i64).i32Const(AF).op(OP.i32_and).op(OP.i32_or);
+  return c;
+}
 
 /** Emits one instruction at a time into a Code, inside the function's exit block. */
 class Lifter {
@@ -247,7 +304,12 @@ class Lifter {
     this.k = 0;      // instructions completed before this one
     this.rip = 0;
     this.next = 0;
+    this.pending = FROM_FK; // the flags: SETTLED, FROM_FK, or FK's value for an instruction lifted in this block
+    this.touched = false;   // whether the instruction being lifted used F
   }
+
+  /** The flags local, for code that reads or merges into it (which then needs it settled: liftBlock). */
+  get F() { this.touched = true; return F; }
 
   // ---- values: each pushes an i64 zero-extended from its size ----
 
@@ -393,12 +455,16 @@ class Lifter {
   /** Push the i32 truth of condition code cc (0..15), from F. */
   cond(cc) {
     const c = this.c;
-    const bit = (n) => { c.localGet(F).i32Const(n).op(OP.i32_shr_u).i32Const(1).op(OP.i32_and); };
+    if (this.pending > 0 && this.fused(this.pending & 3, this.pending >> 2, cc >> 1)) {
+      if (cc & 1) c.i32Const(1).op(OP.i32_xor);
+      return;
+    }
+    const bit = (n) => { c.localGet(this.F).i32Const(n).op(OP.i32_shr_u).i32Const(1).op(OP.i32_and); };
     switch (cc >> 1) {
       case 0: bit(11); break;
-      case 1: c.localGet(F).i32Const(1).op(OP.i32_and); break;
+      case 1: c.localGet(this.F).i32Const(1).op(OP.i32_and); break;
       case 2: bit(6); break;
-      case 3: c.localGet(F).i32Const(CF | ZF).op(OP.i32_and).i32Const(0).op(OP.i32_ne); break;
+      case 3: c.localGet(this.F).i32Const(CF | ZF).op(OP.i32_and).i32Const(0).op(OP.i32_ne); break;
       case 4: bit(7); break;
       case 5: bit(2); break;
       case 6: bit(7); bit(11); c.op(OP.i32_xor); break;
@@ -408,12 +474,42 @@ class Lifter {
   }
 
   /**
+   * Push the truth of condition pair `cond` (cc >> 1) straight from the
+   * pending flags' operands, if it has a short form; else push nothing and
+   * return false.
+   */
+  fused(kind, size, cond) {
+    const c = this.c;
+    const sign = () => c.localGet(FR).i64Const(size * 8 - 1).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and);
+    const signed = (op) => { c.localGet(FA); this.sext(size); c.localGet(FB); this.sext(size); c.op(op); };
+    if (cond === 2) { c.localGet(FR).op(OP.i64_eqz); return true; }      // e
+    if (cond === 4) { sign(); return true; }                            // s
+    if (kind === FLAGS_SUB) {
+      switch (cond) {
+        case 1: c.localGet(FA).localGet(FB).op(OP.i64_lt_u); return true; // b
+        case 3: c.localGet(FA).localGet(FB).op(OP.i64_le_u); return true; // be
+        case 6: signed(OP.i64_lt_s); return true;                         // l
+        case 7: signed(OP.i64_le_s); return true;                         // le
+      }
+    } else if (kind === FLAGS_LOGIC) {
+      switch (cond) {
+        case 0: case 1: c.i32Const(0); return true;                       // o, b: OF and CF are clear
+        case 3: c.localGet(FR).op(OP.i64_eqz); return true;               // be
+        case 6: sign(); return true;                                      // l
+        case 7: sign(); c.localGet(FR).op(OP.i64_eqz).op(OP.i32_or); return true; // le
+      }
+    } else if (cond === 1) { c.localGet(FR).localGet(FA).op(OP.i64_lt_u); return true; } // add's b
+    return false;
+  }
+
+  /**
    * ALU op 0..7 (add, or, adc, sbb, and, sub, xor, cmp) on A and B at `size`:
-   * RES and F as alu() in cpu.js leaves them.
+   * RES and F as alu() in cpu.js leaves them. Add, sub, cmp and the logic ops
+   * leave their flags pending (FK), for flags() or a fused condition.
    */
   alu(op, size) {
     const c = this.c;
-    const carry = () => c.localGet(F).i32Const(1).op(OP.i32_and).op(OP.i64_extend_i32_u);
+    const carry = () => c.localGet(this.F).i32Const(1).op(OP.i32_and).op(OP.i64_extend_i32_u);
     switch (op) {
       case 0: c.localGet(A).localGet(B).op(OP.i64_add); break;
       case 2: c.localGet(A).localGet(B).op(OP.i64_add); carry(); c.op(OP.i64_add); break;
@@ -425,29 +521,26 @@ class Lifter {
     }
     this.mask(size);
     c.localSet(RES);
-    const logic = op === 1 || op === 4 || op === 6;
-    // CF, computed before F changes (adc and sbb read the old carry).
-    if (!logic) {
-      switch (op) {
-        case 0: c.localGet(RES).localGet(A).op(OP.i64_lt_u); break;
-        case 2: c.localGet(RES).localGet(A).op(OP.i64_le_u).localGet(RES).localGet(A).op(OP.i64_lt_u)
-          .localGet(F).i32Const(1).op(OP.i32_and).op(OP.select); break;
-        case 3: c.localGet(A).localGet(B).op(OP.i64_le_u).localGet(A).localGet(B).op(OP.i64_lt_u)
-          .localGet(F).i32Const(1).op(OP.i32_and).op(OP.select); break;
-        default: c.localGet(A).localGet(B).op(OP.i64_lt_u);
-      }
-      // OF
-      if (op === 0 || op === 2) c.localGet(A).localGet(RES).op(OP.i64_xor).localGet(B).localGet(RES).op(OP.i64_xor).op(OP.i64_and);
-      else c.localGet(A).localGet(B).op(OP.i64_xor).localGet(A).localGet(RES).op(OP.i64_xor).op(OP.i64_and);
-      this.signBit(size, 11);
-      c.op(OP.i32_or);
-      this.af();
-      c.op(OP.i32_or);
-    } else {
-      c.i32Const(0);
+    if (op !== 2 && op !== 3) {
+      const logic = op === 1 || op === 4 || op === 6;
+      const fk = (logic ? FLAGS_LOGIC : op ? FLAGS_SUB : FLAGS_ADD) | (size << 2);
+      if (!logic) c.localGet(A).localSet(FA).localGet(B).localSet(FB);
+      c.localGet(RES).localSet(FR).i32Const(fk).localSet(FK);
+      this.pending = fk;
+      return;
     }
+    // adc and sbb: CF, from the old carry, then OF and AF, at once.
+    c.localGet(op === 2 ? RES : A).localGet(op === 2 ? A : B).op(OP.i64_le_u)
+      .localGet(op === 2 ? RES : A).localGet(op === 2 ? A : B).op(OP.i64_lt_u)
+      .localGet(this.F).i32Const(1).op(OP.i32_and).op(OP.select);
+    if (op === 2) c.localGet(A).localGet(RES).op(OP.i64_xor).localGet(B).localGet(RES).op(OP.i64_xor).op(OP.i64_and);
+    else c.localGet(A).localGet(B).op(OP.i64_xor).localGet(A).localGet(RES).op(OP.i64_xor).op(OP.i64_and);
+    this.signBit(size, 11);
+    c.op(OP.i32_or);
+    this.af();
+    c.op(OP.i32_or);
     this.szp(size);
-    c.op(OP.i32_or).localGet(F).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+    c.op(OP.i32_or).localGet(this.F).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
   }
 
   /** F's SZP from RES, CF from the i32 `cf()` pushes, OF from `of()`, AF cleared: shifts and imul. */
@@ -457,7 +550,7 @@ class Lifter {
     of();
     c.i32Const(11).op(OP.i32_shl).op(OP.i32_or);
     this.szp(size);
-    c.op(OP.i32_or).localGet(F).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+    c.op(OP.i32_or).localGet(this.F).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
   }
 
   /** CF and OF of a rotate (op 0 rol, 1 ror) from RES; nothing else changes. */
@@ -467,7 +560,7 @@ class Lifter {
     if (op === 0) { bit(0); bit(0); bit(bits - 1); }                  // CF = bit 0; OF = msb ^ CF
     else { bit(bits - 1); bit(bits - 1); bit(bits - 2); }             // CF = msb; OF = msb ^ the next
     c.op(OP.i32_xor).i32Const(11).op(OP.i32_shl).op(OP.i32_or);
-    c.localGet(F).i32Const(~(CF | OF)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+    c.localGet(this.F).i32Const(~(CF | OF)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
   }
 
   /** Sign-extend the i64 on the stack from `size` bytes. */
@@ -750,7 +843,7 @@ class Lifter {
           this.af();
           c.op(OP.i32_or);
           this.szp(size);
-          c.op(OP.i32_or).localGet(F).i32Const(~(OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+          c.op(OP.i32_or).localGet(this.F).i32Const(~(OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
           d.write(() => c.localGet(RES));
           return;
         }
@@ -1087,15 +1180,15 @@ class Lifter {
       c.localSet(RES);
       this.setReg(insn.reg, sz, insn, () => c.localGet(RES));
       c.localGet(A).op(OP.i64_eqz).localGet(RES).op(OP.i64_eqz).i32Const(6).op(OP.i32_shl).op(OP.i32_or)
-        .localGet(F).i32Const(~(CF | ZF)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+        .localGet(this.F).i32Const(~(CF | ZF)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
       return;
     }
     // A zero source sets ZF and leaves the destination as it was (even a 32-bit one's top half).
     c.localGet(A).op(OP.i64_eqz).if();
-    c.localGet(F).i32Const(ZF).op(OP.i32_or).localSet(F);
+    c.localGet(this.F).i32Const(ZF).op(OP.i32_or).localSet(this.F);
     c.else();
     this.setReg(insn.reg, sz, insn, () => { if (fwd) c.localGet(A).op(OP.i64_ctz); else c.i64Const(63).localGet(A).op(OP.i64_clz).op(OP.i64_sub); });
-    c.localGet(F).i32Const(~ZF).op(OP.i32_and).localSet(F);
+    c.localGet(this.F).i32Const(~ZF).op(OP.i32_and).localSet(this.F);
     c.end();
   }
 
@@ -1117,7 +1210,7 @@ class Lifter {
     else { this.getReg(insn.reg, sz, insn); c.i64Const(bits - 1).op(OP.i64_and); }
     c.localSet(B);
     c.localGet(A).localGet(B).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and)
-      .localGet(F).i32Const(~CF).op(OP.i32_and).op(OP.i32_or).localSet(F);
+      .localGet(this.F).i32Const(~CF).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
     if (kind === 0) return;
     d.write(() => {
       c.localGet(A).i64Const(1).localGet(B).op(OP.i64_shl);

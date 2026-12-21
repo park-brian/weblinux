@@ -95,6 +95,27 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 4.6 (2026-12-21)
+
+- **The lazy flags from 4.2, brought back.** The code built then and set
+  aside applied to the current lifter with only offsets changed: add,
+  sub, cmp and the logic instructions keep their kind, size, operands and
+  result in locals (FK, FA, FB, FR) instead of computing F; `jcc`,
+  `setcc` and `cmov` after them test the operands directly where there is
+  a short form (e, s, b, be, l, le, and o and b after logic); anything
+  else that reads or merges into F, and every exit, computes F first with
+  a helper function in the module.
+- **Measured by CPU time.** Wall times on this machine vary by a fifth
+  or more between runs of the same code, more than the change, so the
+  comparison takes the least CPU time of nine runs per workload, with the
+  two builds alternating four times. sha256: 23.9 ms against 26.9 (11
+  percent less); gzip: 62.2 against 64.6 (4 percent); the shell loop
+  within the noise. That is the gain that was missing in 4.2, when
+  translated code was a fifth of the time or less.
+- **Checks.** The flag reader test (every condition and flag reader after
+  each flag writer) and the region check pass, and a planted fused
+  condition (`b` as `le_u`) fails the lifting test.
+
 ### Notes from step 4.5 (2026-12-21)
 
 - **How regions end.** Counting in the lifted code (a temporary counter
@@ -607,8 +628,8 @@ milestone granularity and split when milestone 4 is done.
 | 4.3 Where the time goes | `tools/bench.js` reports where each workload's translated run spends its time (translated code, interpreter, translation, kernel, memory, garbage collection, other), from a CPU profile. Then the largest shares it showed, the interpreter and translation in every new process: a lifted region is kept with its blocks' bytes, and a later process running the same bytes at the same address instantiates it at its entry's first run, without counting or lifting | The split in the benchmark output, in CI; a test of reuse across address spaces; bulk cases and region check clean | done |
 | 4.4 Garbage and guest memory | The next largest shares after 4.3 (10 to 24 percent each), by allocation and CPU profiles per function: decoded instructions shared by every address space (checked against the bytes at each first fetch), with block counts kept per address space; interpreted `rep movs` and `rep stos` a page at a time; the scan for pages in use (release, fork, swaps) in WebAssembly | Each workload's gc and memory shares down by half; bulk cases and region check clean | done (see the notes) |
 | 4.5 Indirect jumps and returns | A region takes in the block after each of its calls that has run, and a `ret` or an indirect `jmp`/`call` goes on to whichever of the region's blocks its target is (the return-address shortcut). Inline caches across regions were measured first and left out: a chained exit is already cheap (see the notes) | Shell start and the shell loop benchmarks recorded; region check clean; a planted dispatch bug caught | done |
-| 4.6 Flag liveness | Retry lazy flags (the last flag writer's operands kept in locals, flags computed only where read, `jcc`/`setcc`/`cmov` fused with the comparison), now that translated code is the largest share of every long workload | The flag reader test and region check clean; sha256, gzip and the shell loop faster, or dropped again | next |
-| 4.7 SSE floating point | Scalar and packed `float`/`double` arithmetic, conversions and comparisons with the x86 NaN and rounding rules (`mxcsr` round-to-nearest fast path, others fall back) | Lifting test with NaN, infinity and denormal inputs; vectors clean | planned |
+| 4.6 Flag liveness | Retry lazy flags (the last flag writer's operands kept in locals, flags computed only where read, `jcc`/`setcc`/`cmov` fused with the comparison), now that translated code is the largest share of every long workload | The flag reader test and region check clean; sha256, gzip and the shell loop faster, or dropped again | done (sha256 11 percent less CPU time, gzip 4; the shell loop unchanged) |
+| 4.7 SSE floating point | Scalar and packed `float`/`double` arithmetic, conversions and comparisons with the x86 NaN and rounding rules (`mxcsr` round-to-nearest fast path, others fall back) | Lifting test with NaN, infinity and denormal inputs; vectors clean | next |
 | 4.8 x87 helpers | x87 instructions call into exact 80-bit helpers instead of stopping the block | Lockstep of the x87 programs clean with translation on | planned |
 | 4.9 Benchmarks in CI | `tools/bench.js --json` stored per run, and a failing check when a workload drops by more than a set margin | Runs in CI | planned |
 
@@ -653,3 +674,4 @@ milestone granularity and split when milestone 4 is done.
 | 2026-12-21 | 4.3 | 14 | The benchmark shows where each workload's time goes. Regions are reused across processes from matching bytes, instantiated at first run: sha256 469M instructions/s, gzip 237M/s, shell loop 207M/s on repeated runs |
 | 2026-12-21 | 4.4 | 15 | Decodings shared by every address space, block counts per address space, `rep movs` and `rep stos` interpreted a page at a time, and the scan for pages in use in WebAssembly: a shell start makes 9 MB of garbage instead of 16, gzip 17 MB instead of 91, and gzip runs at 439M instructions/s (1.7x). The bulk cases take 4.1 s in Chromium (6.7 s) |
 | 2026-12-21 | 4.5 | 16 | Returns and indirect jumps go on inside their region when the target is one of its blocks, and a call's region takes in the block after it. Counting region exits showed chained exits are cheap, so inline caches across regions were left out. Flag liveness is next |
+| 2026-12-21 | 4.6 | 17 | Lazy flags: add, sub, cmp and logic leave their operands for a fused condition or a helper that computes the flags where they are read. sha256 takes 11 percent less CPU time, gzip 4 percent |
