@@ -137,13 +137,14 @@ if (!crossOrigin) {
   await page.reload();
   await until(/^~ [$#]$/m, 'the first prompt after a reload');
   const again = Date.now() - t1;
-  await page.click('#term');
-  if (!/^kept 0 600 moved$/m.test(await run(check))) await fail('files changed before the reload');
+  // The stats of the start alone: the check below lifts regions of its own.
   if (translated) {
     while (!(m = await stats())) await page.waitForTimeout(100);
     if (m.cached < first.saved || m.lifted * 4 > first.lifted) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
     cache = `; ${first.prebuilt} translations from the image, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
   }
+  await page.click('#term');
+  if (!/^kept 0 600 moved$/m.test(await run(check))) await fail('files changed before the reload');
   const reset = new URL(page.url());
   reset.searchParams.set('reset', '1');
   await page.goto(reset.href);
