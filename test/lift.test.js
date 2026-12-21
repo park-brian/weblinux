@@ -10,7 +10,7 @@ import { PROT_READ, PROT_WRITE, PROT_EXEC, Fault } from '../src/memory.js';
 import { WasmMemory } from '../src/wasm-memory.js';
 import { CPU } from '../src/x86/cpu.js';
 import { Translator } from '../src/translate.js';
-import { liftBlock } from '../src/x86/lift.js';
+import { liftRegion } from '../src/x86/lift.js';
 
 const CODE = 0x400000, DATA = 0x500000, STACK = 0x700000;
 const RBX = DATA + 0x100, RSI = DATA + 0x200, RSP = STACK + 0x8000;
@@ -360,8 +360,8 @@ test('every lifted instruction matches the interpreter from random states', () =
   CASES.forEach(([code, text], i) => {
     const at = CODE + i * 64;
     mem.writeBytes(at, Uint8Array.of(...hex(code), 0xcc)); // int3 ends the block
-    const block = liftBlock(at, (a) => new CPU(mem).fetch(a));
-    assert.ok(block && block.count === 1, `${text} is lifted`);
+    const region = liftRegion(at, (a) => new CPU(mem).fetch(a));
+    assert.ok(region?.blocks?.[0].count === 1, `${text} is lifted`);
     const indexed = new CPU(mem).fetch(at).index === 1;
     for (let trial = 0; trial < 150; trial++) {
       const cpu = new CPU(mem);
@@ -415,6 +415,24 @@ test('a block runs to its control transfer; regions chain', () => {
   assert.equal(cpu.rip, CODE + 8);
   assert.equal(cpu.insnCount, 3000);
   assert.equal(tr.stats.entries, 1);
+});
+
+test('a region takes in the blocks it branches to that have run, and loops inside', () => {
+  const mem = setup();
+  // A: dec rcx; jz done.  B: add rax, 2; jmp A.  done: int3
+  mem.writeBytes(CODE, Uint8Array.of(0x48, 0xff, 0xc9, 0x74, 0x06, 0x48, 0x83, 0xc0, 0x02, 0xeb, 0xf5, 0xcc));
+  const cpu = new CPU(mem);
+  cpu.rip = CODE; cpu.r[1] = 1000n;
+  const tr = new Translator({ threshold: 1 });
+  // A becomes a region alone (B has not run); B's region takes in A, so the loop runs in it.
+  assert.equal(tr.enter(cpu, mem, 1e9), 999 * 4 + 2);
+  assert.equal(cpu.r[0], 999n * 2n);
+  assert.equal(cpu.rip, CODE + 11);
+  assert.equal(tr.stats.entries, 1);
+  assert.deepEqual(mem.regions.run.get(CODE + 5).blocks.map((b) => [b.rip - CODE, b.count, b.next.map((t) => t - CODE)]), [[5, 2, [0]], [0, 2, [5]]]);
+  // Code changing in any of its blocks drops it.
+  mem.regions.drop(CODE, CODE + 1);
+  assert.equal(mem.regions.run.size, 0);
 });
 
 test('regions are dropped when their code is unmapped or written', () => {
