@@ -7,9 +7,10 @@
 // tool counts so the next instruction to implement is always the most common
 // missing one.
 
-import { decode, MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
+import { decode, MAP_1BYTE, MAP_0F } from './decode.js';
 import { Fault, PROT_EXEC, PROT_READ, PROT_WRITE, PAGE_SIZE } from '../memory.js';
 import { execSSE } from './sse.js';
+import { execSSE4 } from './sse4.js';
 import { X87 } from './x87.js';
 
 export const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, TF = 0x100, IF = 0x200, DF = 0x400, OF = 0x800;
@@ -499,7 +500,7 @@ export class CPU {
     if (insn.map === -1) return this.vsyscall(insn.vsyscall, rip);
     if (insn.map === MAP_1BYTE) return this.exec1(insn, rip);
     if (insn.map === MAP_0F) return this.exec0F(insn, rip);
-    if (insn.map === MAP_0F38) return this.exec0F38(insn, rip);
+    if (execSSE4(this, insn)) return; // maps 0F 38 and 0F 3A
     throw new Unimplemented(insn, insn.bytes, rip);
   }
 
@@ -914,10 +915,6 @@ export class CPU {
     throw new Unimplemented(insn, insn.bytes, rip);
   }
 
-  exec0F38(insn, rip) {
-    throw new Unimplemented(insn, insn.bytes, rip);
-  }
-
   bitTest(insn, rip) {
     const sz = insn.opsz;
     const bits = sz * 8;
@@ -995,15 +992,18 @@ export class CPU {
   }
 }
 
-// A baseline x86-64 processor: SSE2, no SSE3 or later, no AVX, no XSAVE.
-// Programs that check features pick their baseline code paths. The vendor is
+// An x86-64-v2 processor: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B
+// and LAHF in 64-bit mode, and no AVX or XSAVE (so no OSXSAVE either, and
+// xgetbv is invalid, as on such a processor). Programs that check features
+// pick their x86-64-v2 code paths. The vendor is
 // Intel because glibc reads the feature bits only for vendors it knows, and
 // leaves 2 and 4 describe a plain cache hierarchy for glibc's memcpy tuning.
 function defaultCpuid(leaf, sub) {
   const str = (s) => [0, 4, 8].map((i) => s.charCodeAt(i) | (s.charCodeAt(i + 1) << 8) | (s.charCodeAt(i + 2) << 16) | (s.charCodeAt(i + 3) << 24));
   switch (leaf) {
     case 0: { const [b, d, c] = str('GenuineIntel'); return [4, b, c, d]; }
-    case 1: return [0x000006f6, 0x00010800, 0,
+    case 1: return [0x000006f6, 0x00010800,
+      (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23), // SSE3, SSSE3, CX16, SSE4.1, SSE4.2, POPCNT
       (1 << 0) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 15) | (1 << 19) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26)];
     case 2: return [0x00feff01, 0, 0, 0]; // descriptor 0xff: see leaf 4
     case 4: // deterministic cache parameters: 32K L1d, 32K L1i, 256K L2, 8M L3, 64-byte lines

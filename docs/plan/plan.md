@@ -95,6 +95,26 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 6.7 (2026-12-21)
+
+- **The instructions.** `src/x86/sse.js` gains SSE3 (`addsub`, horizontal
+  adds and subtracts, `lddqu`, `movddup`, `movsldup`, `movshdup`), and the
+  new `src/x86/sse4.js` holds SSSE3, SSE4.1 and SSE4.2, including
+  `crc32` and the four string compares. CPUID leaf 1 now advertises SSE3,
+  SSSE3, CX16, SSE4.1, SSE4.2 and POPCNT; AVX stays off, so libraries
+  that dispatch at run time pick their v2 code.
+- **Vectors.** `tools/gen-vectors.js` has an `sse4` group: 228 forms run
+  on the real processor. They found one bug, the order in which `dpps`
+  adds its products, which shows only in which NaN comes out.
+- **Lifted.** The forms that Python runs most, by a profile of the
+  distribution cases: `palignr` (as a shuffle), `pshufb` (as a swizzle),
+  the lanewise min, max, compare, multiply and absolute forms, and the
+  register forms of `pmovsx`/`pmovzx`. The string compares stay in the
+  interpreter.
+- **BusyBox from Ubuntu 26.04.** A CI step copies it out of the image and
+  runs a shell with it. It has 5,355 instructions on `ymm` registers but
+  reaches them only after asking CPUID, so it runs without AVX.
+
 ### Notes from step 6.6 (2026-12-21)
 
 - **Images from Dockerfiles.** `test/images/` has an Alpine 3.21 and a
@@ -1142,8 +1162,8 @@ Milestone 6, split after a survey of real programs (notes below):
 | 6.4 Local sockets | `socketpair` and `AF_UNIX` stream and datagram sockets, bound in the filesystem or the abstract namespace: `socket`, `bind`, `listen`, `accept4`, `connect`, `send`/`recv` families with `SCM_RIGHTS`, `shutdown`, `getsockname`, `getpeername`, socket options as needed | socketpair, asyncio subprocess and multiprocessing cases; a C test passing a descriptor | done |
 | 6.5 Shared memory across processes | `MAP_SHARED` anonymous and file mappings (and so `/dev/shm`, `memfd_create`) seen by every process that maps them: as only one task runs at a time, shared pages are copied out of the memory of the process that last ran and into the next one's when the scheduler switches between them, and written to the file at `msync` and `munmap` | The shared mmap case; a C test of a counter shared by a parent and two children | done |
 | 6.6 Distribution images in CI | Alpine and Debian images with Python and git (`docker build` in CI, `docker save`, `build-image.js --from`), running the distribution cases from the image through the asynchronous loop | Those cases pass from both images in CI | done |
-| 6.7 x86-64-v2 | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT in the interpreter (then the lifter for the hot ones), advertised by CPUID; AVX stays unadvertised, and CPUID and XGETBV agree on it. Programs built for newer distribution baselines run | Lockstep vectors for every new form; BusyBox 1.37 (the page crash) runs | next |
-| 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | planned |
+| 6.7 x86-64-v2 | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT in the interpreter (then the lifter for the hot ones), advertised by CPUID; AVX stays unadvertised, and CPUID and XGETBV agree on it. Programs built for newer distribution baselines run | Lockstep vectors for every new form; BusyBox 1.37 (the page crash) runs | done |
+| 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | next |
 | 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | planned |
 
 | Milestone | Steps, in order |
@@ -1206,3 +1226,4 @@ Milestone 6, split after a survey of real programs (notes below):
 | 2026-12-21 | 6.5 | 32 | Shared mappings seen by every process that maps them, copied to whichever runs; futexes in them work across processes; all 30 distribution cases pass |
 | 2026-12-21 | 6.6 (first part) | 33 | Regions chain through one small function per table instead of each importing the table, which in V8 gave every instance its own copy of it: translating a Python import of 8,000 regions took 1.6 GB of heap, now 0.2 GB, and runs twice as fast |
 | 2026-12-21 | 6.6 | 34 | The distribution cases run from Alpine and Debian images in CI, against the same images in Docker: 30 of 30 on each, after fixing x87 in regions passed between address spaces and adding /dev/shm |
+| 2026-12-21 | 6.7 | 35 | SSE3, SSSE3, SSE4.1 and SSE4.2 in the interpreter, checked against 924 vectors from the processor, with the forms Python uses most lifted; CPUID advertises x86-64-v2, and BusyBox from Ubuntu 26.04 runs |

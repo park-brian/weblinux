@@ -1,4 +1,5 @@
-// SSE and SSE2 instructions for the reference interpreter.
+// SSE, SSE2 and SSE3 instructions for the reference interpreter (SSSE3 and
+// SSE4 are in sse4.js).
 //
 // `execSSE(cpu, insn)` returns true when it handled the instruction. Lane-wise
 // integer operations are table driven: one entry gives the lane width and a
@@ -52,7 +53,7 @@ const PACKED_INT = {
   0xef: [8, (a, b) => a ^ b],
 };
 
-function lanes(bytes, w) {
+export function lanes(bytes, w) {
   const out = [];
   for (let i = 0; i < 16; i += w) {
     let v = 0n;
@@ -62,7 +63,7 @@ function lanes(bytes, w) {
   return out;
 }
 
-function store(cpu, reg, vals, w) {
+export function store(cpu, reg, vals, w) {
   const d = reg * 16;
   vals.forEach((v, k) => {
     for (let j = 0; j < w; j++) cpu.xmm[d + k * w + j] = Number((v >> BigInt(8 * j)) & 0xffn);
@@ -106,7 +107,7 @@ const FP_OPS = {
  * MXCSR's rounding control, flush-to-zero and denormals-are-zero, or null in
  * the default state, where JavaScript's own arithmetic is exact.
  */
-function fpMode(cpu) {
+export function fpMode(cpu) {
   const mx = cpu.mxcsr;
   if (!(mx & 0xe040)) return null;
   return { rc: (mx >> 13) & 3, ftz: (mx & 0x8000) !== 0, daz: (mx & 0x40) !== 0 };
@@ -131,6 +132,23 @@ const IEEE_OPS = {
 function fpExact(op, a, b, w, mode) {
   if (!mode || !ieee.isFinite(b, w) || (op !== 0x51 && !ieee.isFinite(a, w))) return null;
   return IEEE_OPS[op](a, b, w, mode);
+}
+
+/** add (0x58), sub (0x5c) or mul (0x59) of lane bit patterns, under MXCSR's `mode` (fpMode). */
+export function laneArith(op, a, b, w, mode) {
+  return fpExact(op, a, b, w, mode) ?? fpBinary(daz(a, w, mode), daz(b, w, mode), w, FP_OPS[op]);
+}
+
+/**
+ * Lane `b` rounded to an integral value (roundps and the like): rounding
+ * control `imm` & 3, or MXCSR's when `imm` & 4.
+ */
+export function roundLane(b, w, imm, mxcsr) {
+  if (isNaNBits(b, w)) return b | QUIET[w];
+  const mode = fpMode({ mxcsr });
+  const x = toF(daz(b, w, mode), w);
+  const rc = imm & 4 ? (mxcsr >> 13) & 3 : imm & 3;
+  return fromF([roundEven, Math.floor, Math.ceil, Math.trunc][rc](x), w);
 }
 
 function fpMinMax(a, b, w, max) {
@@ -237,6 +255,17 @@ export function execSSE(cpu, insn) {
         return true;
       }
       case 0x12: case 0x13: case 0x16: case 0x17: { // movlps/movlpd/movhps/movhpd (memory forms)
+        if (pfx === 0xf2 && op === 0x12) { // movddup (SSE3)
+          const v = lanes(cpu.readXmmRM(insn, 8), 8)[0];
+          store(cpu, reg, [v, v], 8);
+          return true;
+        }
+        if (pfx === 0xf3 && (op === 0x12 || op === 0x16)) { // movsldup, movshdup (SSE3)
+          if (insn.mod !== 3) cpu.alignCheck(insn);
+          const v = lanes(cpu.readXmmRM(insn), 4), k = op === 0x16 ? 1 : 0;
+          store(cpu, reg, [v[k], v[k], v[2 + k], v[2 + k]], 4);
+          return true;
+        }
         if (pfx === 0xf2 || pfx === 0xf3 || (insn.mod === 3 && (op & 1))) return false;
         const hi = op >= 0x16 ? 8 : 0;
         if (op & 1) { // store 8 bytes
@@ -339,6 +368,25 @@ export function execSSE(cpu, insn) {
         cpu.setReg(insn.reg, 4, BigInt(m), insn);
         return true;
       }
+    case 0xd0: case 0x7c: case 0x7d: { // addsubpd/ps, haddpd/ps, hsubpd/ps (SSE3)
+      if (pfx !== 0x66 && pfx !== 0xf2) return false;
+      if (insn.mod !== 3) cpu.alignCheck(insn);
+      const w = pfx === 0x66 ? 8 : 4, mode = fpMode(cpu);
+      const b = lanes(cpu.readXmmRM(insn), w), a = lanes(xmmBytes(cpu, reg), w);
+      const sub = (x, y) => laneArith(0x5c, x, y, w, mode), add = (x, y) => laneArith(0x58, x, y, w, mode);
+      if (op === 0xd0) store(cpu, reg, a.map((x, i) => (i & 1 ? add : sub)(x, b[i])), w);
+      else {
+        const f = op === 0x7c ? add : sub, out = [];
+        for (const v of [a, b]) for (let i = 0; i < v.length; i += 2) out.push(f(v[i], v[i + 1]));
+        store(cpu, reg, out, w);
+      }
+      return true;
+    }
+    case 0xf0: { // lddqu (SSE3): an unaligned load
+      if (pfx !== 0xf2 || insn.mod === 3) return false;
+      cpu.xmm.set(cpu.readXmmRM(insn), reg * 16);
+      return true;
+    }
     case 0x14: case 0x15: { // unpcklps/pd, unpckhps/pd
       if (pfx !== 0 && pfx !== 0x66) return false;
       const w = pfx === 0x66 ? 8 : 4;
