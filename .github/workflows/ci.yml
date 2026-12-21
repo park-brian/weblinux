@@ -12,7 +12,7 @@ jobs:
         with:
           node-version: 22
       - name: Install musl and BusyBox
-        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools busybox-static
+        run: (sudo apt-get update -q || true) && sudo apt-get install -y -q musl-tools busybox-static
       - name: Build test programs and the lockstep stepper
         run: ./tools/build-test-programs.sh
       - name: Build the browser shell's image

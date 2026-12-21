@@ -1369,6 +1369,107 @@ class Lifter {
         return false;
       }
     }
+    return this.float(insn);
+  }
+
+  // ---- SSE floating point (4.7): scalar forms, as sse.js computes them ----
+
+  /** Exit with FALLBACK unless MXCSR rounds to nearest and neither flushes nor reads denormals as zero. */
+  defaultMxcsr() {
+    this.c.localGet(REC).mem('i32_load', R.FX + 24).i32Const(0xe040).op(OP.i32_and);
+    this.exitIf(EXIT.FALLBACK);
+  }
+
+  /** The i64 on the stack (a vector's lane 0 when `extract`) as a float of w bytes, or back. */
+  lane0(w) { if (w === 8) this.c.simd('i64x2_extract_lane', 0); else this.c.simd('i32x4_extract_lane', 0).op(OP.i64_extend_i32_u); }
+  toF(w) { if (w === 8) this.c.op(OP.f64_reinterpret_i64); else this.c.op(OP.i32_wrap_i64).op(OP.f32_reinterpret_i32); }
+  fromF(w) { if (w === 8) this.c.op(OP.i64_reinterpret_f64); else this.c.op(OP.i32_reinterpret_f32).op(OP.i64_extend_i32_u); }
+  /** Push whether local `l` holds the bits of a NaN of w bytes. */
+  isNaN(l, w) {
+    this.c.localGet(l).i64Const(w === 8 ? 0x7fffffffffffffffn : 0x7fffffff).op(OP.i64_and)
+      .i64Const(w === 8 ? 0x7ff0000000000000n : 0x7f800000).op(OP.i64_gt_u);
+  }
+  /** Push lane 0 of the xmm/m32/m64 source as an i64 (its address computed and checked already). */
+  fsrc(insn, w) { if (insn.mod === 3) { this.xget(insn.rm); this.lane0(w); } else this.load(w); }
+  /** Replace lane 0 of xmm `reg` with the i64 `value()` pushes. */
+  setLane0(reg, w, value) {
+    this.xset(reg, () => {
+      this.xget(reg); value();
+      if (w === 8) this.c.simd('i64x2_replace_lane', 0); else this.c.op(OP.i32_wrap_i64).simd('i32x4_replace_lane', 0);
+    });
+  }
+
+  /** Scalar SSE arithmetic, comparisons and conversions; false if the instruction is not one. */
+  float(insn) {
+    const c = this.c;
+    const op = insn.opcode, pfx = insn.mandatory, reg = insn.reg;
+    const scalar = pfx === 0xf2 || pfx === 0xf3, w = pfx === 0xf2 || pfx === 0x66 ? 8 : 4;
+    const F64 = { 0x58: OP.f64_add, 0x59: OP.f64_mul, 0x5c: OP.f64_sub, 0x5e: OP.f64_div, 0x51: OP.f64_sqrt, 0x5d: OP.f64_lt, 0x5f: OP.f64_gt };
+    const F32 = { 0x58: OP.f32_add, 0x59: OP.f32_mul, 0x5c: OP.f32_sub, 0x5e: OP.f32_div, 0x51: OP.f32_sqrt, 0x5d: OP.f32_lt, 0x5f: OP.f32_gt };
+    if (scalar && F64[op]) { // addsd, subsd, mulsd, divsd, sqrtsd, minsd, maxsd and their ss forms
+      if (insn.mod !== 3) this.ea(insn, w);
+      this.defaultMxcsr();
+      this.xget(reg); this.lane0(w); c.localSet(A);
+      this.fsrc(insn, w); c.localSet(B);
+      const fop = (w === 8 ? F64 : F32)[op];
+      if (op === 0x5d || op === 0x5f) { // the first operand if it is less (greater), else the second, NaN or not
+        c.localGet(A).localGet(B).localGet(A); this.toF(w); c.localGet(B); this.toF(w); c.op(fop).op(OP.select).localSet(RES);
+      } else {
+        if (op !== 0x51) { c.localGet(A); this.toF(w); }
+        c.localGet(B); this.toF(w); c.op(fop); this.fromF(w); c.localSet(RES);
+        // NaNs: the first operand's, else the second's, made quiet; else the default NaN for an invalid operation.
+        const quiet = (l) => c.localGet(l).i64Const(w === 8 ? 0x0008000000000000n : 0x00400000).op(OP.i64_or);
+        c.i64Const(w === 8 ? 0xfff8000000000000n : 0xffc00000).localGet(RES); this.isNaN(RES, w); c.op(OP.select).localSet(RES);
+        quiet(B); c.localGet(RES); this.isNaN(B, w); c.op(OP.select).localSet(RES);
+        if (op !== 0x51) { quiet(A); c.localGet(RES); this.isNaN(A, w); c.op(OP.select).localSet(RES); }
+      }
+      this.setLane0(reg, w, () => c.localGet(RES));
+      return true;
+    }
+    if ((op === 0x2e || op === 0x2f) && !scalar) { // ucomis, comis: ZF, PF and CF; OF, AF and SF clear
+      if (insn.mod !== 3) this.ea(insn, w);
+      this.xget(reg); this.lane0(w); c.localSet(A);
+      this.fsrc(insn, w); c.localSet(B);
+      const cmp = (f) => { c.localGet(A); this.toF(w); c.localGet(B); this.toF(w); c.op(f); };
+      this.isNaN(A, w); this.isNaN(B, w); c.op(OP.i32_or).localSet(OVF); // unordered
+      c.localGet(OVF); cmp(w === 8 ? OP.f64_lt : OP.f32_lt); c.op(OP.i32_or);                                       // CF
+      c.localGet(OVF); cmp(w === 8 ? OP.f64_eq : OP.f32_eq); c.op(OP.i32_or).i32Const(6).op(OP.i32_shl).op(OP.i32_or); // ZF
+      c.localGet(OVF).i32Const(2).op(OP.i32_shl).op(OP.i32_or);                                                      // PF
+      c.localGet(this.F).i32Const(~(CF | PF | AF | ZF | SF | OF)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
+      return true;
+    }
+    if (op === 0x2a && scalar) { // cvtsi2sd, cvtsi2ss
+      const size = insn.rexW ? 8 : 4;
+      const s = this.rm(insn, size);
+      s.prepare();
+      this.defaultMxcsr();
+      this.setLane0(reg, w, () => {
+        s.read();
+        if (size === 4) c.op(OP.i32_wrap_i64);
+        c.op(w === 8 ? (size === 8 ? OP.f64_convert_i64_s : OP.f64_convert_i32_s) : (size === 8 ? OP.f32_convert_i64_s : OP.f32_convert_i32_s));
+        this.fromF(w);
+      });
+      return true;
+    }
+    if ((op === 0x2c || op === 0x2d) && scalar) { // cvttsd2si, cvtsd2si and their ss forms: out of range or NaN gives the indefinite integer
+      const bits = insn.rexW ? 64 : 32;
+      if (insn.mod !== 3) this.ea(insn, w);
+      if (op === 0x2d) this.defaultMxcsr();
+      this.fsrc(insn, w); this.toF(w);
+      if (w === 4) c.op(OP.f64_promote_f32);
+      if (op === 0x2d) c.op(OP.f64_nearest);
+      c.op(OP.i64_reinterpret_f64).localSet(T);
+      const x = () => c.localGet(T).op(OP.f64_reinterpret_i64);
+      this.setReg(reg, bits / 8, insn, () => {
+        // In range when it truncates into [-2^(bits-1), 2^(bits-1)): above -2^31 - 1 (32 bits) or the
+        // double below -2^63 (64 bits), and below 2^(bits-1).
+        x(); c.f64Const(bits === 64 ? -9223372036854777856 : -2147483649).op(OP.f64_gt);
+        x(); c.f64Const(2 ** (bits - 1)).op(OP.f64_lt).op(OP.i32_and);
+        c.if('i64'); x(); c.op(bits === 64 ? OP.i64_trunc_f64_s : OP.i32_trunc_f64_s); if (bits === 32) c.op(OP.i64_extend_i32_u);
+        c.else().i64Const(bits === 64 ? -0x8000000000000000n : 0x80000000).end();
+      });
+      return true;
+    }
     return false;
   }
 }

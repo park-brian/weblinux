@@ -41,7 +41,7 @@ jobs:
       # is built here rather than kept in the repository.
       - name: Build the shell's image
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q busybox-static
+          (sudo apt-get update -q || true) && sudo apt-get install -y -q busybox-static
           node tools/build-image.js
       - name: Assemble the site
         run: tools/build-site.sh _site

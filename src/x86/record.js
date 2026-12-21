@@ -56,6 +56,7 @@ export function writeRegisters(cpu, dv, off) {
   dv.setBigUint64(off + R.FS_BASE, cpu.fsBase, true);
   dv.setBigUint64(off + R.GS_BASE, cpu.gsBase, true);
   dv.setUint32(off + R.STATUS, 0, true);
+  dv.setUint32(off + R.FX + 24, cpu.mxcsr, true); // read by translated floating point, never written
   new Uint8Array(dv.buffer).set(cpu.xmm, off + R.XMM);
 }
 
