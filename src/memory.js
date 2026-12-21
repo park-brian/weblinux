@@ -44,11 +44,13 @@ export class Fault extends Error {
   }
 }
 
-/** Part [start, end) of a mapping, keeping its file offset in step. */
+/** Part [start, end) of a mapping, keeping its offset (in its file or shared pages) in step. */
 function slice(v, start, end) {
   const out = { start, end, prot: v.prot };
   if (v.name) out.name = v.name;
-  if (v.file) { out.file = v.file; out.offset = v.offset + (start - v.start); }
+  if (v.file) out.file = v.file;
+  if (v.shared) out.shared = v.shared;
+  if (v.file || v.shared) out.offset = v.offset + (start - v.start);
   return out;
 }
 
@@ -70,6 +72,8 @@ export class Memory {
     this.users = 1;
     /** Where the loader and kernel place things. */
     this.layout = LINUX_LAYOUT;
+    /** Whether any mapping is shared (shared.js): only then is there anything to sync. */
+    this.hasShared = false;
   }
 
 
@@ -78,6 +82,7 @@ export class Memory {
     const m = new this.constructor();
     m.vmas = this.vmas.map((v) => ({ ...v }));
     m.maxPages = this.maxPages;
+    m.hasShared = this.hasShared;
     m.copyPages(this);
     return m;
   }
@@ -200,14 +205,20 @@ export class Memory {
    * Map [addr, addr+len), replacing anything there. Pages are zero-filled, or
    * when `file` is given, copied lazily from file[offset...] (a private mapping).
    * `name` (a path, or [stack], [heap]) is for crash reports and /proc maps.
+   * `shared` (shared.js) makes the pages those of every mapping of it, from
+   * its page `offset / PAGE_SIZE` on.
    */
-  map(addr, len, prot, file = null, offset = 0, name = '') {
+  map(addr, len, prot, file = null, offset = 0, name = '', shared = null) {
     if (addr % PAGE_SIZE) throw new Error('map: unaligned');
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
     if (addr < this.layout.floor || end > this.layout.limit) throw new Fault('SIGSEGV', addr, 'mapping outside the address space');
+    this.saveShared(addr, end);
     this.carve(addr, end);
     this.dropData(addr, end);
-    const vma = file ? { start: addr, end, prot, file, offset } : { start: addr, end, prot };
+    const vma = { start: addr, end, prot };
+    if (file) vma.file = file;
+    if (shared) { vma.shared = shared; this.hasShared = true; }
+    if (file || shared) vma.offset = offset;
     if (name) vma.name = name;
     this.insert(vma);
     this.lastPageNo = -1;
@@ -216,6 +227,7 @@ export class Memory {
 
   unmap(addr, len) {
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
+    this.saveShared(addr, end);
     this.carve(addr, end);
     this.dropData(addr, end);
     this.lastPageNo = -1;
@@ -297,12 +309,34 @@ export class Memory {
     return a + len <= this.layout.limit ? a : -1;
   }
 
-  /** Zero a range in place (MADV_DONTNEED). */
+  /** Zero a range in place (MADV_DONTNEED). Shared pages keep their contents, as on Linux. */
   zero(addr, len) {
     const start = Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
-    this.dropData(start, end);
+    if (!this.hasShared) this.dropData(start, end);
+    else for (const v of this.vmas) if (!v.shared && v.end > start && v.start < end) this.dropData(Math.max(v.start, start), Math.min(v.end, end));
     this.lastPageNo = -1;
     this.flushCode(start, end);
+  }
+
+  // ---- shared mappings (shared.js) ----
+
+  /** Before this address space runs: take over the pages of every shared mapping that another one holds. */
+  syncShared() {
+    for (const v of this.vmas) v.shared?.claim(this);
+  }
+
+  /**
+   * Save to their stores the shared pages this address space holds in
+   * [start, end) (msync, and before they are unmapped). With no range: all of
+   * them, and it holds them no longer (it is going).
+   */
+  saveShared(start = 0, end = Infinity) {
+    if (!this.hasShared) return;
+    for (const v of this.vmas) {
+      if (v.shared?.holder !== this || v.end <= start || v.start >= end) continue;
+      v.shared.save();
+      if (end === Infinity) v.shared.holder = null;
+    }
   }
 
   // ---- bulk access, ignoring permissions (loader and kernel validate first) ----
@@ -460,5 +494,5 @@ export class Memory {
   }
   copyPages(from) { for (const [no, d] of from.data) this.data.set(no, d.slice()); }
   /** Drop everything, when the last user of the address space is gone. */
-  release() { this.vmas = []; this.data.clear(); this.flushCode(); this.regions = null; this.lastPageNo = -1; }
+  release() { this.saveShared(); this.vmas = []; this.data.clear(); this.flushCode(); this.regions = null; this.lastPageNo = -1; }
 }
