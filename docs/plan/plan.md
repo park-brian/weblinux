@@ -88,10 +88,80 @@ numbers are taken by hand by opening the page.
 | 3.2 CPU record | `src/x86/record.js`: the record layout shared by the interpreter and translator (registers, `rip`, flags, `fs` and `gs` bases, `mxcsr`, XMM registers, x87 state, exit status and fault address) and the runtime area layout (task records, status words, lookup cache). The interpreter keeps its own state and copies it to and from the record when control passes between it and translated code | A round trip through the record leaves every register unchanged (unit test over random states). Bulk cases pass with every slice going through the record in the runtime area. Lockstep stays clean with a round trip every 1,000 instructions | done |
 | 3.3 Eager WebAssembly memory | Translated code reads and writes the WebAssembly memory directly, so the page store must not depend on first touch there. The WebAssembly back end copies private file mappings in at `mmap` time and counts every page of an accessible mapping as present, so `fork`, slot swaps and release see what translated stores wrote. Inaccessible (`PROT_NONE`) ranges stay unallocated | A test writes a mapped page straight into the WebAssembly memory, then forks and swaps slots, and the child sees it. Bulk cases pass on `wasm` and `pool`. Fork cost of a BusyBox shell recorded | done |
 | 3.4 Block translator | `src/x86/lift.js` and `src/translate.js`. The interpreter counts executions per block start; a block run 50 times is translated (on the engine thread in this milestone). A region is one basic block: `mov`, `lea`, `add`/`sub`/`and`/`or`/`xor`/`cmp`/`test`, `inc`/`dec`, `neg`/`not`, shifts by constants, `push`, `pop`, `jcc`, `jmp`, `call`, `ret`, `setcc`, `cmovcc`, `movzx`, `movsx`, `imul`. The block ends before the first instruction outside that list, and the interpreter runs it. Registers live in locals, loaded from the record on entry and stored on exit; flags are computed in full by each instruction that writes them. Every memory access checks its address against the bottom 64 KB and the 4 GB limit and exits with the faulting instruction's `rip` instead of trapping, so the interpreter raises the fault precisely. One module per region, instantiated per address space. The run loop calls regions back to back while the next `rip` has one, and copies the record back to the interpreter only when it falls back | Bulk cases pass with translation on (`verify-run --translate`), in Node and in the browser runner. `tools/bench.js` records instructions per second, interpreted and translated, on a loop-heavy program and the shell's start | done |
-| 3.5 Region check | `tools/region-check.js`: during bulk runs, runs each translated region and the interpreter from the same state and compares registers, flags, memory written and exit (`test/lift.test.js` already does this per instruction from random states) | Clean over all cases. Runs in CI | next |
-| 3.6 Invalidation | Code page tracking, `mprotect`, `munmap` and writes to code pages invalidate translations and decoded blocks | A self-modifying test program and a JIT-style test program match native | planned |
-| 3.7 Wider lifting | SSE2 through `v128` and scalar floats with the x86 NaN rules, x87 and string instructions through helpers, division with fault exits, flag liveness within a block. First, by the 3.4 profile of the shell: the SSE integer forms libc's string functions use (`pxor`, `movd`, `movdqu`, `pcmpeqb`, `pmovmskb`), `bsf`/`tzcnt`, `bt`, `rep movs`/`stos`, `mul`/`div`, shifts by `cl`; and fewer JavaScript-to-WebAssembly calls per block (direct chaining) | Interpreted share under 5 percent in the bulk run cases. Expansion factor recorded | planned |
-| 3.8 Translator worker | Translation off the engine worker, batches of regions per module, lazy instantiation per address space | Manual: the browser shell runs translated. Browser runner passes with translation on | planned |
+| 3.5 Region check | `Translator({ check })` and `verify-run --translate --check`: the first entries of every region (4 by default) also run in the interpreter from the same state, and the two must agree on registers, flags, `rip`, instruction count and the contents of every page the interpreter wrote; an exit before a faulting instruction must be followed by a fault in the interpreter. The interpreter's writes are undone from page snapshots taken at its first write to each page | Clean over the bulk cases, in CI. A deliberately broken lifting rule is caught | done |
+| 3.6 Invalidation | Code-page marks in the runtime area (one byte per page; the permission table's first use): set when an instruction on the page is decoded, cleared when the page's decodings are dropped. Every translated store checks the marks of the pages it touches and exits before the store if one is marked, so the interpreter makes the store, which drops the page's decodings and regions as it does today | `test/programs/smc.c` (a function that patches its own immediate in a hot loop) and `test/programs/jit.c` (writes code to an RWX mapping, runs it hot, rewrites it, runs it again) match native, interpreted and translated, and pass the region check | done |
+| 3.7 Lifting for the shell | The forms that stop the shell's blocks most, by the 3.4 profile: SSE2 integer moves and lane ops on `v128` (`movd`/`movq`, `movdqa`/`movdqu`/`movups`/`movaps` loads and stores, `pxor`/`por`/`pand`/`pandn`, `pcmpeqb/w/d`, `pminub`, `psubb`, `pmovmskb`), `bsf`/`bsr`/`tzcnt`, `bt` by register and immediate, shifts and rotates by `cl`, one-operand `mul`/`imul`, and `div`/`idiv` with an exit before a divide fault. XMM registers are copied between the CPU and the record on entry and exit (256 bytes each way); translated code reads and writes them in the record | Interpreted share of the shell loop benchmark under 3 percent, region check clean, bulk cases pass translated | done |
+| 3.8 Direct chaining | Regions call the next region without returning to JavaScript: one function table per address space, a lookup cache in the runtime area mapping `rip` to a table slot (filled by JavaScript when it instantiates a region), and a `return_call_indirect` at each exit whose target is cached, with the instruction budget passed along so a loop still returns | The shell loop benchmark at least 2x faster than in 3.4; budget and signals still honoured (bulk cases, `--async`) | next |
+| 3.9 Translation in the page | The browser shell and `run.html` translate by default (`?translate=0` turns it off); translation stays on the engine worker (it is synchronous and small: a region compiles in well under a millisecond), and moving it to its own worker waits until profiles show compile time matters. SSE floating point, x87 and string instructions follow in milestone 4's wider lifting | Browser shell check passes translated, in CI, and the page shows the share of translated instructions in its stats line | planned |
+
+### Notes from steps 3.5 to 3.7 (2026-12-21)
+
+- **Region check.** `verify-run --translate --check` passes all 49 cases and
+  runs in CI. A planted bug in the AF rule, which no case's output shows,
+  fails 45 of them with the region and instruction named. A unit test
+  checks that a disagreeing region is caught.
+- **Invalidation.** `smc` and `jit` fail without the store check (stale
+  code runs) and pass with it, interpreted, translated, on `pool` and under
+  the region check. Two things made the programs honest: the compiler turns
+  a byte-copy loop into a call to `memcpy` (which is interpreted, and so
+  invalidates anyway), and a loop entered by falling through has its first
+  iteration in a cold block. The test programs write through volatile
+  pointers from a function of their own.
+- **Blocks after a stop.** A block also starts after an instruction that a
+  block stopped before. Before, the interpreter ran on from such an
+  instruction to the next control transfer, so one unhandled form cost the
+  rest of its block. With the new forms, the shell loop went from 9 to 1.5
+  percent interpreted.
+- **Lifting.** 130 more forms, compared with the interpreter from random
+  states in `test/lift.test.js` (305 forms in all). The XMM registers are
+  copied into the record with the general registers. A 64-bit `div` whose
+  dividend needs `rdx` falls back to the interpreter.
+- **Benchmark** (Node 22, best of 3; 3.4 in brackets):
+
+  | Workload | Interpreted | Translated | Speedup | Translated share |
+  |---|---:|---:|---:|---:|
+  | sha256sum of 256 KB | 5.7M/s | 87.4M/s | 15.2x (14.0x) | 100% |
+  | gzip -1 of 128 KB | 3.8M/s | 56.3M/s | 14.8x (9.0x) | 100% |
+  | shell loop, 2,000 iterations | 3.9M/s | 16.0M/s | 4.1x (2.3x) | 99% |
+  | shell start | 2.5M/s | 6.3M/s | 2.6x (1.6x) | 86% |
+
+  The store checks cost nothing measurable. The shell loop is now bound by
+  the JavaScript call per block, which is 3.8.
+
+### Review of the plan for 3.5 to 3.9 (2026-12-21)
+
+- **Order.** The region check comes first because it guards everything
+  after it: 3.6 and 3.7 change what translated code does, and the check
+  compares it with the interpreter on real programs rather than on single
+  instructions. Invalidation comes before wider lifting and before
+  translation goes on in the page, since a stale region silently runs old
+  code.
+- **What the region check can miss.** It compares the pages the
+  interpreter wrote. A region that writes a page the interpreter did not
+  would go unseen; `test/lift.test.js` covers that per instruction, by
+  comparing whole memory windows. It checks only the first few entries of
+  each region, which is where the region's code is the same as every later
+  entry; states that only appear later are left to the bulk cases' output
+  comparison.
+- **Why marks on decoded pages, not just translated ones.** The
+  interpreter's decoded-instruction cache goes stale too if translated code
+  writes the page, so the marks follow `mem.codePages`, which already
+  tracks both. The cost is a load and a branch per translated store (two
+  for a store that may cross a page); the benchmark records it.
+- **Where the marks live.** In the runtime area's permission table (1 MB,
+  one byte per 4 KB page of the address space's range). Milestone 6 adds
+  permission bits to the same bytes; code is bit 7.
+- **SSE without floats.** 3.7 takes only integer SSE forms, whose results
+  are exact, so the region check applies unchanged. Floating point needs
+  the x86 NaN rules and waits for milestone 4.
+- **Chaining needs tail calls** (Chrome 112, Firefox 121, Safari 18.2, Node
+  20). The encoder has `return_call_indirect`. Until 3.8 the JavaScript loop
+  stays as the fallback, and it remains the path when the cache misses.
+- **The translator worker is deferred.** A region compiles synchronously in
+  well under a millisecond, and the engine already runs in a worker, so a
+  second worker would add a copy and a round trip for nothing measurable
+  yet. It returns when profiles show compile time.
+- **Pull request 9** takes 3.5, 3.6 and 3.7; 3.8 and 3.9 follow.
 
 ### Notes from step 3.4 (2026-12-21)
 
@@ -201,3 +271,4 @@ milestone 3 is done and the experiment results are in, since both change them.
 | 2026-12-21 | 2.5 | 6 | All 47 bulk cases pass in Chromium (3.4 MB archive of traced files, WebAssembly memories, the asynchronous loop). `wl.js --strace`; crash reports with registers, code, named mappings and the last system calls, in `verify-run` failures, `wl.js` and the page's console. Milestone 2 done |
 | 2026-12-21 | 3.2, 3.3 | 8 | `src/x86/record.js`. All bulk cases pass with every slice going through the record (`verify-run --record-roundtrip`, sparse and pool), and lockstep stays clean with a round trip every 1,000 instructions (`-r`), x87 included. The WebAssembly back end is eager: file mappings copied at `mmap`, the memory covers every mapping, and fork, swaps and release work on non-zero mapped pages. A BusyBox shell (10.7 MB mapped, 528 pages held) forks and releases in 3.5 ms |
 | 2026-12-21 | 3.4 | 8 | Block translator: `src/x86/lift.js` lifts a basic block to one WebAssembly function, `src/translate.js` counts block starts, translates at 50 runs and chains regions. All bulk cases pass translated in Node and Chromium; 175 instruction forms match the interpreter from random states. SHA-256 runs 14x faster than interpreted (88M instructions/s), gzip 9x, a shell loop 2.3x |
+| 2026-12-21 | 3.5, 3.6, 3.7 | 9 | Region check (`verify-run --translate --check`) clean over all cases and in CI. Translated stores exit before writing a page with decoded instructions; self-modifying and JIT-style test programs match native. SSE2 integer forms, bit scans and tests, shifts by `cl`, `mul` and `div` lifted, and a block starts after every instruction a block stopped before: the shell loop runs 99% translated, 4.1x the interpreter, gzip 14.8x |

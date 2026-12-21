@@ -27,9 +27,9 @@ jobs:
         run: node tools/verify-run.js --memory pool test/cases.json
       - name: The same cases through the asynchronous run loop
         run: node tools/verify-run.js --async test/cases.json
-      - name: The same cases with hot blocks translated to WebAssembly
+      - name: The same cases with hot blocks translated to WebAssembly, and the region check
         run: |
-          node tools/verify-run.js --translate test/cases.json
+          node tools/verify-run.js --translate --check test/cases.json
           node tools/verify-run.js --translate --memory pool test/cases.json
       - name: Benchmark, interpreted and translated
         run: node tools/bench.js --runs 1

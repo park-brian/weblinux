@@ -16,6 +16,7 @@
 
 import { liftBlock } from './x86/lift.js';
 import { EXIT, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
+import { Fault, PAGE_SIZE, PROT_WRITE } from './memory.js';
 
 /** Compiled modules by key, shared by every address space and translator. */
 const modules = new Map();
@@ -24,8 +25,8 @@ const modules = new Map();
 class Regions {
   constructor(mem) {
     this.space = mem.space; // instances are bound to this memory
-    this.imports = { m: { mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit) } };
-    this.run = new Map();    // rip -> { fn, len }
+    this.imports = { m: { mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase() } };
+    this.run = new Map();    // rip -> { fn, len, count, checked }
     this.counts = new Map(); // rip -> executions so far; -1 once lifting failed
   }
 
@@ -41,9 +42,11 @@ export class Translator {
   /**
    * @param {object} [opts]
    * @param {number} [opts.threshold] executions of a block start before it is translated
+   * @param {number} [opts.check] entries of each region also run in the interpreter and compared (the region check)
    */
-  constructor({ threshold = 50 } = {}) {
+  constructor({ threshold = 50, check = 0 } = {}) {
     this.threshold = threshold;
+    this.check = check;
     this.stats = { lifted: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
   }
 
@@ -53,7 +56,7 @@ export class Translator {
   /** The region at rip, translating it if this execution makes it hot; null if it has none. */
   region(cpu, regions, rip) {
     const r = regions.run.get(rip);
-    if (r) return r.fn;
+    if (r) return r;
     const n = (regions.counts.get(rip) ?? 0) + 1;
     if (n <= 0) return null;
     regions.counts.set(rip, n);
@@ -63,13 +66,15 @@ export class Translator {
   translate(cpu, regions, rip) {
     // Lifting stops at code that cannot be fetched.
     const block = liftBlock(rip, (at) => { try { return cpu.fetch(at); } catch { return null; } });
-    if (!block) { regions.counts.set(rip, -1); this.stats.failed++; return null; }
+    // The interpreter runs the instruction a block stopped before; a block starts after it.
+    if (block?.stop) block.stop.blockEnd = true;
+    if (!block?.bytes) { regions.counts.set(rip, -1); this.stats.failed++; return null; }
     let mod = modules.get(block.key);
     if (!mod) { modules.set(block.key, mod = new WebAssembly.Module(block.bytes)); this.stats.compiled++; }
-    const fn = new WebAssembly.Instance(mod, regions.imports).exports.run;
-    regions.run.set(rip, { fn, len: block.len });
+    const r = { fn: new WebAssembly.Instance(mod, regions.imports).exports.run, len: block.len, count: block.count, checked: 0 };
+    regions.run.set(rip, r);
     this.stats.lifted++;
-    return fn;
+    return r;
   }
 
   /**
@@ -81,8 +86,8 @@ export class Translator {
   enter(cpu, mem, budget) {
     let regions = mem.regions;
     if (regions?.space !== mem.space) regions = mem.regions = new Regions(mem); // new, or moved by expand()
-    let fn = this.region(cpu, regions, cpu.rip);
-    if (!fn) return 0;
+    let r = this.region(cpu, regions, cpu.rip);
+    if (!r) return 0;
     mem.activate();
     const { u8, base } = mem.runtimeArea();
     const dv = new DataView(u8.buffer);
@@ -90,9 +95,9 @@ export class Translator {
     writeRegisters(cpu, dv, off);
     let n = 0;
     for (;;) {
-      const ret = fn(off);
+      const ret = r.checked < this.check ? this.compare(cpu, mem, dv, off, r) : r.fn(off);
       n += ret >>> 2;
-      if ((ret & 3) !== EXIT.NEXT || n >= budget || !(fn = this.region(cpu, regions, recordRip(dv, off)))) break;
+      if ((ret & 3) !== EXIT.NEXT || n >= budget || !(r = this.region(cpu, regions, recordRip(dv, off)))) break;
     }
     readRegisters(cpu, dv, off);
     cpu.insnCount += n;
@@ -100,4 +105,75 @@ export class Translator {
     this.stats.insns += n;
     return n;
   }
+
+  /**
+   * The region check: run region `r` from the state in the record, and the
+   * interpreter from the same state, and throw if they disagree. The
+   * interpreter goes first, with a snapshot of each page before its first
+   * write to it, so its writes can be undone before the region runs. Returns
+   * what the region returned.
+   */
+  compare(cpu, mem, dv, off, r) {
+    r.checked++;
+    readRegisters(cpu, dv, off);
+    const start = snapshot(cpu);
+    const insnCount = cpu.insnCount;
+    const saved = new Map(); // page number -> contents before the interpreter wrote it
+    const pageData = mem.pageData;
+    mem.pageData = function (addr, access) {
+      const no = Math.floor(addr / PAGE_SIZE);
+      if (access & PROT_WRITE && !saved.has(no)) saved.set(no, pageData.call(this, addr, 0).slice());
+      return pageData.call(this, addr, access);
+    };
+    const states = [snapshot(cpu)]; // after each step
+    let fault = null;
+    try {
+      while (states.length <= r.count) { cpu.step(); states.push(snapshot(cpu)); }
+    } catch (e) {
+      if (!(e instanceof Fault)) throw e;
+      fault = e;
+    } finally {
+      delete mem.pageData;
+    }
+    const steps = states.length - 1;
+    const written = [...saved.keys()].map((no) => [no, mem.readBytes(no * PAGE_SIZE, PAGE_SIZE)]);
+    for (const [no, d] of saved) mem.writeBytes(no * PAGE_SIZE, d);
+    mem.lastPageNo = -1;
+    cpu.insnCount = insnCount;
+    cpu.r = start.r; cpu.rip = start.rip; cpu.flags = start.flags; cpu.xmm.set(start.xmm);
+
+    const ret = r.fn(off);
+    const k = ret >>> 2, status = ret & 3;
+    readRegisters(cpu, dv, off);
+    const got = snapshot(cpu);
+    const where = `region at 0x${start.rip.toString(16)} (${r.count} instructions, entry ${r.checked})`;
+    const fail = (why) => { throw new Error(`region check: ${where}: ${why}`); };
+    if (status === EXIT.NEXT && (k !== r.count || steps !== r.count)) fail(`ran ${k} instructions, the interpreter ${steps}${fault ? ` then faulted: ${fault.message}` : ''}`);
+    if (status === EXIT.FAULT && (!fault || steps !== k)) fail(`exited before instruction ${k} for a fault; the interpreter ${fault ? `faulted at ${steps}` : 'did not fault'}`);
+    if (status === EXIT.FALLBACK && steps < k) fail(`fell back at instruction ${k}; the interpreter faulted at ${steps}: ${fault?.message}`);
+    const diff = differ(states[k], got);
+    if (diff) fail(`after ${k} instructions, ${diff}`);
+    // Memory as the interpreter left it, when it ran exactly as far.
+    if (steps === k && !(fault && status !== EXIT.FAULT)) {
+      for (const [no, want] of written) {
+        const have = mem.readBytes(no * PAGE_SIZE, PAGE_SIZE);
+        const i = want.findIndex((b, j) => b !== have[j]);
+        if (i >= 0) fail(`memory at 0x${(no * PAGE_SIZE + i).toString(16)} is 0x${have[i].toString(16)}, the interpreter wrote 0x${want[i].toString(16)}`);
+      }
+    }
+    return ret;
+  }
+}
+
+const snapshot = (cpu) => ({ r: cpu.r.slice(), rip: cpu.rip, flags: cpu.flags, xmm: cpu.xmm.slice() });
+
+/** How two snapshots differ, or null. */
+function differ(want, got) {
+  const hex = (v) => '0x' + v.toString(16);
+  for (let i = 0; i < 16; i++) if (want.r[i] !== got.r[i]) return `register ${i} is ${hex(got.r[i])}, the interpreter has ${hex(want.r[i])}`;
+  if (want.rip !== got.rip) return `rip is ${hex(got.rip)}, the interpreter has ${hex(want.rip)}`;
+  if (want.flags !== got.flags) return `flags are ${hex(got.flags)}, the interpreter has ${hex(want.flags)}`;
+  const j = want.xmm.findIndex((b, i) => b !== got.xmm[i]);
+  if (j >= 0) return `xmm${j >> 4} byte ${j & 15} is ${hex(got.xmm[j])}, the interpreter has ${hex(want.xmm[j])}`;
+  return null;
 }

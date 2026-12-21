@@ -12,14 +12,16 @@
 // Every memory access checks its address against the address space's range
 // (and the end of the memory) before the instruction changes anything, and
 // exits with EXIT.FAULT and that instruction's rip instead of trapping, so
-// the interpreter runs it and raises the fault precisely. Translated code does
+// the interpreter runs it and raises the fault precisely. Every store also
+// checks the pages it writes for code marks, and exits with EXIT.FALLBACK
+// before writing a page that holds decoded instructions. Translated code does
 // not check page permissions: an unmapped page inside the range reads as zero
 // and a read-only page can be written (checked code, milestone 6).
 
 import { Module, Code, OP } from '../wasm/encode.js';
 import { MAP_1BYTE, MAP_0F } from './decode.js';
 import { R, EXIT } from './record.js';
-import { BIAS } from '../wasm-memory.js';
+import { BIAS, CODE_MARK } from '../wasm-memory.js';
 
 const M64 = 0xffffffffffffffffn;
 const MASK = [0n, 0xffn, 0xffffn, 0n, 0xffffffffn, 0n, 0n, 0n, M64];
@@ -39,11 +41,15 @@ const A = 18, B = 19, RES = 20, ADDR = 21, T = 22, RIP = 23; // i64
 const RET = 24;                   // i32, the return value
 const SPAN = 25;                  // i64, addresses [lo, lo + SPAN) are in range
 const OVF = 26;                   // i32, imul's overflow
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32'];
+const E1 = 27, E2 = 28;           // i64, more scratch (mul, div)
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64'];
+const M32 = 0xffffffffn;
+const ZERO = new Array(16).fill(0);
 
 /**
  * Whether an instruction transfers control, so the next one starts a block.
- * The interpreter uses this to count executions per block start.
+ * The interpreter uses this to count executions per block start (and also
+ * starts one after an instruction a block stopped before, translate.js).
  */
 export function endsBlock(insn) {
   const op = insn.opcode;
@@ -63,14 +69,16 @@ const unsupported = () => { throw new Unsupported(); };
  * Lift the block at `rip`.
  * @param {number} rip
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
- * @returns {{bytes: Uint8Array, count: number, len: number, key: string} | null} the module (importing
- *   memory `m.mem` and i64 globals `m.lo`, `m.hi`, exporting `run`), the instructions and bytes it
- *   covers, and a cache key; null if the first instruction is not handled
+ * @returns {{bytes?: Uint8Array, count?: number, len?: number, key?: string, stop: object|null} | null} the module (importing
+ *   memory `m.mem`, i64 globals `m.lo` and `m.hi` (the address range) and i32 global `m.marks` (the
+ *   byte offset of lo's page in the permission table), exporting `run`), the instructions and bytes it
+ *   covers, a cache key, and the unhandled instruction it stopped before, if any (alone when that
+ *   is the first; null when nothing can be fetched)
  */
 export function liftBlock(rip, fetch) {
   const c = new Code();
   const lifter = new Lifter(c);
-  let at = rip, count = 0;
+  let at = rip, count = 0, stop = null;
   const key = [rip.toString(16)];
   // Entry: registers and flags from the record, and the span of valid addresses.
   for (let n = 0; n < 16; n++) c.localGet(REC).mem('i64_load', R.GPR + 8 * n).localSet(G(n));
@@ -92,6 +100,7 @@ export function liftBlock(rip, fetch) {
     } catch (e) {
       if (!(e instanceof Unsupported)) throw e;
       c.b.length = mark;
+      stop = insn;
       break;
     }
     key.push(Array.from(insn.bytes, (b) => b.toString(16).padStart(2, '0')).join(''));
@@ -99,7 +108,7 @@ export function liftBlock(rip, fetch) {
     at += insn.len;
     if (endsBlock(insn)) { ended = true; break; }
   }
-  if (!count) return null;
+  if (!count) return stop && { stop };
   // Falling out of the last instruction: RIP was set by a control transfer, or is the next instruction.
   if (!ended) c.i64Const(at).localSet(RIP);
   c.i32Const((count << 2) | EXIT.NEXT).localSet(RET);
@@ -115,9 +124,10 @@ export function liftBlock(rip, fetch) {
   m.importMemory('m', 'mem', { min: 1, max: 65535 });
   m.importGlobal('m', 'lo', 'i64');
   m.importGlobal('m', 'hi', 'i64');
+  m.importGlobal('m', 'marks', 'i32');
   const f = m.func(m.type(['i32'], ['i32']), LOCALS.slice(), c);
   m.export('run', 'func', f);
-  return { bytes: m.bytes(), count, len: at - rip, key: key.join(' ') };
+  return { bytes: m.bytes(), count, len: at - rip, key: key.join(' '), stop };
 }
 
 /** Emits one instruction at a time into a Code, inside the function's exit block. */
@@ -200,6 +210,24 @@ class Lifter {
     this.check(size);
   }
 
+  /**
+   * Exit with FALLBACK, before this instruction, if [ADDR, ADDR + size)
+   * touches a page holding decoded instructions (wasm-memory.js, code marks),
+   * so the interpreter makes the store and drops what it decoded there.
+   */
+  codeCheck(size) {
+    const c = this.c;
+    const mark = (end) => {
+      c.localGet(ADDR);
+      if (end) c.i64Const(end).op(OP.i64_add);
+      c.globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u');
+    };
+    mark(0);
+    if (size > 1) { mark(size - 1); c.op(OP.i32_or); }
+    c.i32Const(CODE_MARK).op(OP.i32_and);
+    this.exitIf(EXIT.FALLBACK);
+  }
+
   /** Push the i32 memory index of ADDR. */
   host() { this.c.localGet(ADDR).op(OP.i32_wrap_i64).i32Const(BIAS).op(OP.i32_sub); }
 
@@ -218,13 +246,15 @@ class Lifter {
   /**
    * An r/m operand: `prepare` computes and checks its address (memory) and
    * must run before the instruction changes any state; then `read` pushes
-   * its value and `write` stores one.
+   * its value and `write` stores one. `write` says whether the instruction
+   * writes the operand, which a memory operand checks for code pages.
    */
-  rm(insn, size) {
+  rm(insn, size, write = false) {
     if (insn.mod === 3) {
       return { prepare() {}, read: () => this.getReg(insn.rm, size, insn), write: (v) => this.setReg(insn.rm, size, insn, v) };
     }
-    return { prepare: () => this.ea(insn, size), read: () => this.load(size), write: (v) => this.store(size, v) };
+    const prepare = () => { this.ea(insn, size); if (write) this.codeCheck(size); };
+    return { prepare, read: () => this.load(size), write: (v) => this.store(size, v) };
   }
 
   mask(size) { if (size < 8) this.c.i64Const(MASK[size]).op(OP.i64_and); }
@@ -321,6 +351,16 @@ class Lifter {
     c.op(OP.i32_or).localGet(F).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(F);
   }
 
+  /** CF and OF of a rotate (op 0 rol, 1 ror) from RES; nothing else changes. */
+  rotateFlags(op, bits) {
+    const c = this.c;
+    const bit = (b) => { c.localGet(RES).i64Const(b).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and); };
+    if (op === 0) { bit(0); bit(0); bit(bits - 1); }                  // CF = bit 0; OF = msb ^ CF
+    else { bit(bits - 1); bit(bits - 1); bit(bits - 2); }             // CF = msb; OF = msb ^ the next
+    c.op(OP.i32_xor).i32Const(11).op(OP.i32_shl).op(OP.i32_or);
+    c.localGet(F).i32Const(~(CF | OF)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+  }
+
   /** Sign-extend the i64 on the stack from `size` bytes. */
   sext(size) {
     if (size === 1) this.c.op(OP.i64_extend8_s);
@@ -362,6 +402,7 @@ class Lifter {
     const c = this.c;
     c.localGet(G(RSP)).i64Const(8).op(OP.i64_sub).localSet(ADDR);
     this.check(8);
+    this.codeCheck(8);
     this.store(8, value);
     c.localGet(ADDR).localSet(G(RSP));
   }
@@ -404,7 +445,7 @@ class Lifter {
       const size = op & 1 ? sz : 1;
       switch (op & 7) {
         case 0: case 1: {
-          const d = this.rm(insn, size);
+          const d = this.rm(insn, size, aop !== 7);
           d.prepare(); d.read(); c.localSet(A); this.getReg(insn.reg, size, insn); c.localSet(B);
           this.alu(aop, size);
           if (aop !== 7) d.write(() => c.localGet(RES));
@@ -462,7 +503,7 @@ class Lifter {
       case 0x80: case 0x81: case 0x83: {
         const size = op === 0x80 ? 1 : sz;
         const aop = insn.reg & 7;
-        const d = this.rm(insn, size);
+        const d = this.rm(insn, size, aop !== 7);
         d.prepare(); d.read(); c.localSet(A); c.i64Const(insn.imm & MASK[size]).localSet(B);
         this.alu(aop, size);
         if (aop !== 7) d.write(() => c.localGet(RES));
@@ -477,7 +518,7 @@ class Lifter {
       }
       case 0x86: case 0x87: { // xchg r/m, r
         const size = op === 0x86 ? 1 : sz;
-        const d = this.rm(insn, size);
+        const d = this.rm(insn, size, true);
         d.prepare(); d.read(); c.localSet(T);
         d.write(() => this.getReg(insn.reg, size, insn));
         this.setReg(insn.reg, size, insn, () => c.localGet(T));
@@ -492,7 +533,7 @@ class Lifter {
       }
       case 0x88: case 0x89: {
         const size = op === 0x88 ? 1 : sz;
-        const d = this.rm(insn, size);
+        const d = this.rm(insn, size, true);
         d.prepare();
         d.write(() => this.getReg(insn.reg, size, insn));
         return;
@@ -530,6 +571,8 @@ class Lifter {
       case 0xb8: case 0xb9: case 0xba: case 0xbb: case 0xbc: case 0xbd: case 0xbe: case 0xbf:
         this.setReg((op & 7) | (insn.rexB << 3), sz, insn, () => c.i64Const(insn.imm & MASK[sz]));
         return;
+      case 0xd2: case 0xd3:
+        return this.shiftCl(insn, op & 1 ? sz : 1);
       case 0xc0: case 0xc1: case 0xd0: case 0xd1:
         return this.shift(insn, op & 1 ? sz : 1, op <= 0xc1 ? Number(insn.imm & 0xffn) : 1);
       case 0xc3: // ret
@@ -541,7 +584,7 @@ class Lifter {
       case 0xc6: case 0xc7: {
         if ((insn.reg & 7) !== 0) unsupported();
         const size = op === 0xc6 ? 1 : sz;
-        const d = this.rm(insn, size);
+        const d = this.rm(insn, size, true);
         d.prepare();
         d.write(() => c.i64Const(insn.imm & MASK[size]));
         return;
@@ -564,7 +607,7 @@ class Lifter {
         return;
       case 0xf6: case 0xf7: {
         const size = op === 0xf6 ? 1 : sz;
-        const d = this.rm(insn, size);
+        const d = this.rm(insn, size, (insn.reg & 6) === 2);
         switch (insn.reg & 7) {
           case 0: case 1:
             d.prepare(); d.read(); c.localSet(A); c.i64Const(insn.imm & MASK[size]).localSet(B);
@@ -579,13 +622,13 @@ class Lifter {
             d.write(() => c.localGet(RES));
             return;
         }
-        return unsupported(); // mul, imul, div, idiv
+        return (insn.reg & 7) < 6 ? this.mul(insn, size, d) : this.div(insn, size, d);
       }
       case 0xfe: case 0xff: {
         const r = insn.reg & 7;
         const size = op === 0xfe ? 1 : sz;
         if (r === 0 || r === 1) {
-          const d = this.rm(insn, size);
+          const d = this.rm(insn, size, true);
           d.prepare(); d.read(); c.localSet(A); c.i64Const(1).localSet(B);
           c.localGet(A).i64Const(1).op(r ? OP.i64_sub : OP.i64_add);
           this.mask(size);
@@ -604,7 +647,7 @@ class Lifter {
         if (r === 2 || r === 4) { // call / jmp r/m64
           const s = this.rm(insn, 8);
           s.prepare(); s.read(); c.localSet(T);
-          if (r === 2) { c.localGet(G(RSP)).i64Const(8).op(OP.i64_sub).localSet(ADDR); this.check(8); }
+          if (r === 2) { c.localGet(G(RSP)).i64Const(8).op(OP.i64_sub).localSet(ADDR); this.check(8); this.codeCheck(8); }
           this.jumpTo(() => c.localGet(T));
           if (r === 2) { this.store(8, () => c.i64Const(this.next)); c.localGet(ADDR).localSet(G(RSP)); }
           return;
@@ -626,7 +669,7 @@ class Lifter {
     const c = this.c;
     const op = insn.reg & 7;
     if (op === 2 || op === 3) unsupported(); // rcl, rcr
-    const d = this.rm(insn, size);
+    const d = this.rm(insn, size, true);
     d.prepare();
     count &= size === 8 ? 63 : 31;
     if (count === 0) { d.write(() => d.read()); return; } // no flags; a 32-bit register is still zero-extended
@@ -644,11 +687,7 @@ class Lifter {
         this.mask(size);
       }
       c.localSet(RES);
-      const bitOfRes = (b) => { c.localGet(RES).i64Const(b).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and); };
-      if (op === 0) { bitOfRes(0); bitOfRes(0); bitOfRes(bits - 1); } // cf = bit 0; of = msb ^ cf
-      else { bitOfRes(bits - 1); bitOfRes(bits - 1); bitOfRes(bits - 2); } // cf = msb; of = msb ^ next
-      c.op(OP.i32_xor).i32Const(11).op(OP.i32_shl).op(OP.i32_or);
-      c.localGet(F).i32Const(~(CF | OF)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+      this.rotateFlags(op, bits);
       d.write(() => c.localGet(RES));
       return;
     }
@@ -671,6 +710,9 @@ class Lifter {
     const c = this.c;
     const op = insn.opcode, sz = insn.opsz;
     if (op === 0x0d || (op >= 0x18 && op <= 0x1f)) return; // prefetch, hint nops, endbr64
+    if (this.sse(insn)) return;
+    if (op === 0xbc || op === 0xbd) return this.bitScan(insn);
+    if (op === 0xa3 || op === 0xab || op === 0xb3 || op === 0xbb || op === 0xba) return this.bitTest(insn);
     if (op >= 0x40 && op <= 0x4f) { // cmovcc: the source is read (and may fault) whatever the condition
       const s = this.rm(insn, sz);
       s.prepare();
@@ -679,7 +721,7 @@ class Lifter {
     }
     if (op >= 0x80 && op <= 0x8f) return this.jcc(insn, op & 15);
     if (op >= 0x90 && op <= 0x9f) {
-      const d = this.rm(insn, 1);
+      const d = this.rm(insn, 1, true);
       d.prepare();
       d.write(() => { this.cond(op & 15); c.op(OP.i64_extend_i32_u); });
       return;
@@ -715,5 +757,344 @@ class Lifter {
       }
     }
     unsupported();
+  }
+  // ---- more integer instructions (3.7) ----
+
+  /** Shifts and rotates by cl: as shift() with the count known only at run time. A count of 0 changes no flags. */
+  shiftCl(insn, size) {
+    const c = this.c;
+    const op = insn.reg & 7;
+    if (op === 2 || op === 3) unsupported(); // rcl, rcr
+    const bits = size * 8;
+    const d = this.rm(insn, size, true);
+    d.prepare();
+    d.read(); c.localSet(A);
+    c.localGet(G(1)).i64Const(size === 8 ? 63 : 31).op(OP.i64_and).localSet(B); // the count
+    c.localGet(B).op(OP.i64_eqz).if();
+    d.write(() => c.localGet(A)); // a 32-bit register is still zero-extended
+    c.else();
+    const bitOf = (local, n) => { c.localGet(local); n(); c.op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and); };
+    const countMinus1 = () => c.localGet(B).i64Const(1).op(OP.i64_sub);
+    if (op < 2) {
+      // n = count % bits; the result's flags as in shift().
+      if (size >= 4) {
+        if (size === 8) c.localGet(A).localGet(B).op(op ? OP.i64_rotr : OP.i64_rotl);
+        else c.localGet(A).op(OP.i32_wrap_i64).localGet(B).op(OP.i32_wrap_i64).op(op ? OP.i32_rotr : OP.i32_rotl).op(OP.i64_extend_i32_u);
+      } else {
+        c.localGet(B).i64Const(bits).op(OP.i64_rem_u).localSet(T);
+        if (op) c.i64Const(bits).localGet(T).op(OP.i64_sub).i64Const(bits).op(OP.i64_rem_u).localSet(T); // ror = rol by bits - n
+        c.localGet(A).localGet(T).op(OP.i64_shl).localGet(A).i64Const(bits).localGet(T).op(OP.i64_sub).i64Const(bits).op(OP.i64_rem_u).op(OP.i64_shr_u).op(OP.i64_or);
+        this.mask(size);
+      }
+      c.localSet(RES);
+      this.rotateFlags(op, bits);
+    } else if (op === 4 || op === 6) {
+      c.localGet(A).localGet(B).op(OP.i64_shl); this.mask(size); c.localSet(RES);
+      // CF: the last bit shifted out, none once the count passes the width (sizes 1 and 2).
+      const cf = () => { bitOf(A, () => c.i64Const(bits).localGet(B).op(OP.i64_sub)); c.i32Const(0).localGet(B).i64Const(bits).op(OP.i64_le_u).op(OP.select); };
+      this.shiftFlags(size, cf, () => { c.localGet(RES); this.signBit(size, 0); cf(); c.op(OP.i32_xor); });
+    } else if (op === 5) {
+      c.localGet(A).localGet(B).op(OP.i64_shr_u).localSet(RES);
+      this.shiftFlags(size, () => bitOf(A, countMinus1), () => { c.localGet(A); this.signBit(size, 0); });
+    } else {
+      c.localGet(A); this.sext(size); c.localSet(T);
+      c.localGet(T).localGet(B).op(OP.i64_shr_s); this.mask(size); c.localSet(RES);
+      this.shiftFlags(size, () => bitOf(T, countMinus1), () => c.i32Const(0));
+    }
+    d.write(() => c.localGet(RES));
+    c.end();
+  }
+
+  /** One-operand mul and imul: rdx:rax (ax for bytes) = rax * r/m. */
+  mul(insn, size, d) {
+    const c = this.c;
+    const signed = (insn.reg & 7) === 5;
+    const bits = size * 8;
+    d.prepare();
+    d.read(); if (signed) this.sext(size); c.localSet(A);
+    this.getReg(RAX, size, insn); if (signed) this.sext(size); c.localSet(B);
+    if (size < 8) {
+      c.localGet(A).localGet(B).op(OP.i64_mul).localSet(T); // exact
+      c.localGet(T); this.mask(size); c.localSet(RES);       // low half
+      if (size === 1) this.setReg(RAX, 2, insn, () => c.localGet(T));
+      else {
+        this.setReg(RAX, size, insn, () => c.localGet(RES));
+        this.setReg(RDX, size, insn, () => c.localGet(T).i64Const(bits).op(OP.i64_shr_u));
+      }
+      // Overflow: the product is not its low half (sign-extended, for imul).
+      c.localGet(RES);
+      if (signed) this.sext(size);
+      c.localGet(T).op(OP.i64_ne);
+    } else {
+      // 128-bit product from 32-bit halves: lo in RES, the unsigned high half in T.
+      const half = (x, hi) => { c.localGet(x); if (hi) c.i64Const(32).op(OP.i64_shr_u); else c.i64Const(M32).op(OP.i64_and); };
+      const prod = (x, hx, y, hy) => { half(x, hx); half(y, hy); c.op(OP.i64_mul); };
+      prod(A, 0, B, 0); c.localSet(E1);                                     // p00
+      c.localGet(E1).i64Const(32).op(OP.i64_shr_u);
+      prod(A, 0, B, 1); c.i64Const(M32).op(OP.i64_and).op(OP.i64_add);
+      prod(A, 1, B, 0); c.i64Const(M32).op(OP.i64_and).op(OP.i64_add).localSet(E2); // mid
+      c.localGet(E2).i64Const(32).op(OP.i64_shl).localGet(E1).i64Const(M32).op(OP.i64_and).op(OP.i64_or).localSet(RES);
+      prod(A, 1, B, 1);
+      prod(A, 0, B, 1); c.i64Const(32).op(OP.i64_shr_u).op(OP.i64_add);
+      prod(A, 1, B, 0); c.i64Const(32).op(OP.i64_shr_u).op(OP.i64_add);
+      c.localGet(E2).i64Const(32).op(OP.i64_shr_u).op(OP.i64_add).localSet(T);
+      if (signed) { // high half, signed: subtract b where a < 0 and a where b < 0
+        c.localGet(T).localGet(B).i64Const(0).localGet(A).i64Const(0).op(OP.i64_lt_s).op(OP.select).op(OP.i64_sub)
+          .localGet(A).i64Const(0).localGet(B).i64Const(0).op(OP.i64_lt_s).op(OP.select).op(OP.i64_sub).localSet(T);
+      }
+      this.setReg(RAX, 8, insn, () => c.localGet(RES));
+      this.setReg(RDX, 8, insn, () => c.localGet(T));
+      c.localGet(T);
+      if (signed) c.localGet(RES).i64Const(63).op(OP.i64_shr_s); else c.i64Const(0);
+      c.op(OP.i64_ne);
+    }
+    c.localSet(OVF);
+    this.shiftFlags(size, () => c.localGet(OVF), () => c.localGet(OVF));
+  }
+
+  /**
+   * div and idiv. A zero divisor or a quotient too large exits with FAULT
+   * before the instruction, so the interpreter raises SIGFPE. A 64-bit
+   * division whose dividend needs rdx (128 bits) falls back to the interpreter.
+   */
+  div(insn, size, d) {
+    const c = this.c;
+    const signed = (insn.reg & 7) === 7;
+    const bits = size * 8;
+    const MIN = -0x8000000000000000n;
+    d.prepare();
+    d.read(); if (signed) this.sext(size); c.localSet(B); // divisor
+    // The dividend into A.
+    if (size === 1) { this.getReg(RAX, 2, insn); if (signed) this.sext(2); }
+    else if (size === 8) c.localGet(G(RAX));
+    else {
+      this.getReg(RDX, size, insn); c.i64Const(bits).op(OP.i64_shl); this.getReg(RAX, size, insn); c.op(OP.i64_or);
+      if (signed && size === 2) this.sext(4); // for 4, the 64 bits are the signed dividend already
+    }
+    c.localSet(A);
+    if (size === 8) { // rdx must be the dividend's extension
+      c.localGet(G(RDX));
+      if (signed) c.localGet(A).i64Const(63).op(OP.i64_shr_s); else c.i64Const(0);
+      c.op(OP.i64_ne);
+      this.exitIf(EXIT.FALLBACK);
+    }
+    c.localGet(B).op(OP.i64_eqz);
+    if (signed) c.localGet(B).i64Const(-1).op(OP.i64_eq).localGet(A).i64Const(MIN).op(OP.i64_eq).op(OP.i32_and).op(OP.i32_or);
+    this.exitIf(EXIT.FAULT);
+    c.localGet(A).localGet(B).op(signed ? OP.i64_div_s : OP.i64_div_u).localSet(RES);
+    if (size < 8) { // the quotient must fit
+      if (signed) { c.localGet(RES); c.localGet(RES); this.mask(size); this.sext(size); c.op(OP.i64_ne); }
+      else c.localGet(RES).i64Const(MASK[size]).op(OP.i64_gt_u);
+      this.exitIf(EXIT.FAULT);
+    }
+    c.localGet(A).localGet(B).op(signed ? OP.i64_rem_s : OP.i64_rem_u).localSet(T);
+    if (size === 1) this.setReg(RAX, 2, insn, () => { c.localGet(T).i64Const(0xff).op(OP.i64_and).i64Const(8).op(OP.i64_shl).localGet(RES).i64Const(0xff).op(OP.i64_and).op(OP.i64_or); });
+    else { this.setReg(RAX, size, insn, () => c.localGet(RES)); this.setReg(RDX, size, insn, () => c.localGet(T)); }
+  }
+
+  /** bsf, bsr, and with F3 tzcnt, lzcnt. */
+  bitScan(insn) {
+    const c = this.c;
+    const sz = insn.opsz, bits = sz * 8;
+    const fwd = insn.opcode === 0xbc;
+    const s = this.rm(insn, sz);
+    s.prepare(); s.read(); c.localSet(A);
+    if (insn.mandatory === 0xf3) { // the count (bits for zero); CF if the source is zero, ZF if the count is
+      c.localGet(A);
+      if (fwd) { if (sz < 8) c.i64Const(1n << BigInt(bits)).op(OP.i64_or); c.op(OP.i64_ctz); }
+      else { c.op(OP.i64_clz); if (sz < 8) c.i64Const(64 - bits).op(OP.i64_sub); }
+      c.localSet(RES);
+      this.setReg(insn.reg, sz, insn, () => c.localGet(RES));
+      c.localGet(A).op(OP.i64_eqz).localGet(RES).op(OP.i64_eqz).i32Const(6).op(OP.i32_shl).op(OP.i32_or)
+        .localGet(F).i32Const(~(CF | ZF)).op(OP.i32_and).op(OP.i32_or).localSet(F);
+      return;
+    }
+    // A zero source sets ZF and leaves the destination as it was (even a 32-bit one's top half).
+    c.localGet(A).op(OP.i64_eqz).if();
+    c.localGet(F).i32Const(ZF).op(OP.i32_or).localSet(F);
+    c.else();
+    this.setReg(insn.reg, sz, insn, () => { if (fwd) c.localGet(A).op(OP.i64_ctz); else c.i64Const(63).localGet(A).op(OP.i64_clz).op(OP.i64_sub); });
+    c.localGet(F).i32Const(~ZF).op(OP.i32_and).localSet(F);
+    c.end();
+  }
+
+  /** bt, bts, btr, btc: by register on a register, or by an immediate. CF is the bit; nothing else changes. */
+  bitTest(insn) {
+    const c = this.c;
+    const sz = insn.opsz, bits = sz * 8;
+    let kind;
+    if (insn.opcode === 0xba) {
+      if ((insn.reg & 7) < 4) unsupported();
+      kind = (insn.reg & 7) - 4;
+    } else {
+      if (insn.mod !== 3) unsupported(); // a register bit offset can reach outside a memory operand
+      kind = { 0xa3: 0, 0xab: 1, 0xb3: 2, 0xbb: 3 }[insn.opcode];
+    }
+    const d = this.rm(insn, sz, kind !== 0);
+    d.prepare(); d.read(); c.localSet(A);
+    if (insn.opcode === 0xba) c.i64Const(Number(insn.imm & 0xffn) % bits);
+    else { this.getReg(insn.reg, sz, insn); c.i64Const(bits - 1).op(OP.i64_and); }
+    c.localSet(B);
+    c.localGet(A).localGet(B).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32Const(1).op(OP.i32_and)
+      .localGet(F).i32Const(~CF).op(OP.i32_and).op(OP.i32_or).localSet(F);
+    if (kind === 0) return;
+    d.write(() => {
+      c.localGet(A).i64Const(1).localGet(B).op(OP.i64_shl);
+      if (kind === 1) c.op(OP.i64_or);
+      else if (kind === 2) c.i64Const(-1).op(OP.i64_xor).op(OP.i64_and);
+      else c.op(OP.i64_xor);
+    });
+  }
+
+  // ---- SSE2 integer forms (3.7): XMM registers live in the record ----
+
+  xget(n) { this.c.localGet(REC).simd('v128_load', R.XMM + 16 * n); }
+  xset(n, value) { this.c.localGet(REC); value(); this.c.simd('v128_store', R.XMM + 16 * n); }
+
+  /** Compute and check a 16-byte memory operand's address; `aligned` exits with FAULT where it is not 16-byte aligned. */
+  ea16(insn, aligned, write = false, size = 16) {
+    this.ea(insn, size);
+    if (aligned) { this.c.localGet(ADDR).op(OP.i32_wrap_i64).i32Const(15).op(OP.i32_and); this.exitIf(EXIT.FAULT); }
+    if (write) this.codeCheck(size);
+  }
+
+  /** Push the xmm/m128 source operand (its address prepared already for memory). */
+  xsrc(insn) {
+    if (insn.mod === 3) this.xget(insn.rm);
+    else { this.host(); this.c.simd('v128_load', 0, 0); }
+  }
+
+  /** Push a vector with i64 lane 0 from `lo()` and lane 1 zero. */
+  lowOnly(lo) { this.c.simd('v128_const', ZERO); lo(); this.c.simd('i64x2_replace_lane', 0); }
+
+  /** SSE2 integer and move forms; false if the instruction is not one. */
+  sse(insn) {
+    const c = this.c;
+    const op = insn.opcode, pfx = insn.mandatory, reg = insn.reg;
+    const PACKED = {
+      0x74: 'i8x16_eq', 0x75: 'i16x8_eq', 0x76: 'i32x4_eq', 0x64: 'i8x16_gt_s', 0x65: 'i16x8_gt_s', 0x66: 'i32x4_gt_s',
+      0xda: 'i8x16_min_u', 0xde: 'i8x16_max_u', 0xfc: 'i8x16_add', 0xfd: 'i16x8_add', 0xfe: 'i32x4_add', 0xd4: 'i64x2_add',
+      0xf8: 'i8x16_sub', 0xf9: 'i16x8_sub', 0xfa: 'i32x4_sub', 0xfb: 'i64x2_sub',
+      0xdb: 'v128_and', 0xeb: 'v128_or', 0xef: 'v128_xor', 0xdf: 'v128_andnot',
+    };
+    const LOGIC = { 0x54: 0xdb, 0x55: 0xdf, 0x56: 0xeb, 0x57: 0xef }; // andps/pd, andnps/pd, orps/pd, xorps/pd
+    let name = pfx === 0x66 ? PACKED[op] : undefined;
+    if (!name && LOGIC[op] && (pfx === 0 || pfx === 0x66)) name = PACKED[LOGIC[op]];
+    if (name) {
+      if (insn.mod !== 3) this.ea16(insn, true);
+      this.xset(reg, () => {
+        if (name === 'v128_andnot') { this.xsrc(insn); this.xget(reg); } // ~dst & src
+        else { this.xget(reg); this.xsrc(insn); }
+        c.simd(name);
+      });
+      return true;
+    }
+    const movFull = (aligned) => { // load (opcode bit 4 clear in 10/28/6f) or store
+      const load = op === 0x10 || op === 0x28 || op === 0x6f;
+      if (insn.mod === 3) { if (load) this.xset(reg, () => this.xget(insn.rm)); else this.xset(insn.rm, () => this.xget(reg)); return true; }
+      this.ea16(insn, aligned, !load);
+      if (load) this.xset(reg, () => this.xsrc(insn));
+      else { this.host(); this.xget(reg); c.simd('v128_store', 0, 0); }
+      return true;
+    };
+    switch (op) {
+      case 0x10: case 0x11:
+        if (pfx === 0 || pfx === 0x66) return movFull(false);
+        if (pfx === 0xf3 || pfx === 0xf2) { // movss, movsd
+          const n = pfx === 0xf3 ? 4 : 8;
+          const lane = n === 4 ? ['i32x4_extract_lane', 'i32x4_replace_lane'] : ['i64x2_extract_lane', 'i64x2_replace_lane'];
+          const merge = (dst, src) => this.xset(dst, () => { this.xget(dst); this.xget(src); c.simd(lane[0], 0).simd(lane[1], 0); });
+          if (insn.mod === 3) { if (op === 0x10) merge(reg, insn.rm); else merge(insn.rm, reg); return true; }
+          this.ea16(insn, false, op === 0x11, n);
+          if (op === 0x10) this.xset(reg, () => { this.host(); c.simd(n === 4 ? 'v128_load32_zero' : 'v128_load64_zero', 0, 0); });
+          else { this.host(); this.xget(reg); c.simd(lane[0], 0).mem(n === 4 ? 'i32_store' : 'i64_store', 0, 0, 0); }
+          return true;
+        }
+        return false;
+      case 0x28: case 0x29:
+        return (pfx === 0 || pfx === 0x66) && movFull(true);
+      case 0x6f: case 0x7f:
+        return (pfx === 0x66 || pfx === 0xf3) && movFull(pfx === 0x66);
+      case 0x6e: { // movd/movq xmm, r/m
+        if (pfx !== 0x66) return false;
+        const s = this.rm(insn, insn.rexW ? 8 : 4);
+        s.prepare();
+        this.xset(reg, () => this.lowOnly(() => s.read()));
+        return true;
+      }
+      case 0x7e:
+        if (pfx === 0x66) { // movd/movq r/m, xmm
+          const d = this.rm(insn, insn.rexW ? 8 : 4, true);
+          d.prepare();
+          d.write(() => { this.xget(reg); c.simd('i64x2_extract_lane', 0); });
+          return true;
+        }
+        if (pfx === 0xf3) { // movq xmm, xmm/m64
+          const s = this.rm(insn, 8);
+          if (insn.mod === 3) this.xset(reg, () => this.lowOnly(() => { this.xget(insn.rm); c.simd('i64x2_extract_lane', 0); }));
+          else { s.prepare(); this.xset(reg, () => this.lowOnly(() => s.read())); }
+          return true;
+        }
+        return false;
+      case 0xd6: { // movq xmm/m64, xmm
+        if (pfx !== 0x66) return false;
+        const low = () => { this.xget(reg); c.simd('i64x2_extract_lane', 0); };
+        if (insn.mod === 3) { this.xset(insn.rm, () => this.lowOnly(low)); return true; }
+        this.ea(insn, 8); this.codeCheck(8);
+        this.store(8, low);
+        return true;
+      }
+      case 0xd7: // pmovmskb
+        if (pfx !== 0x66 || insn.mod !== 3) return false;
+        this.setReg(reg, 4, insn, () => { this.xget(insn.rm); c.simd('i8x16_bitmask').op(OP.i64_extend_i32_u); });
+        return true;
+      case 0x70: { // pshufd (66), pshufhw (F3), pshuflw (F2)
+        if (pfx === 0) return false;
+        const imm = Number(insn.imm & 0xffn);
+        const lanes = [];
+        if (pfx === 0x66) for (let i = 0; i < 4; i++) { const k = (imm >> (2 * i)) & 3; lanes.push(4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3); }
+        else {
+          const base = pfx === 0xf3 ? 4 : 0;
+          const words = [0, 1, 2, 3, 4, 5, 6, 7];
+          for (let i = 0; i < 4; i++) words[base + i] = base + ((imm >> (2 * i)) & 3);
+          for (const w of words) lanes.push(2 * w, 2 * w + 1);
+        }
+        if (insn.mod !== 3) this.ea16(insn, true);
+        this.xset(reg, () => { this.xsrc(insn); this.xsrc(insn); c.simd('i8x16_shuffle', lanes); });
+        return true;
+      }
+      case 0x60: case 0x61: case 0x62: case 0x6c: case 0x68: case 0x69: case 0x6a: case 0x6d: { // punpckl/h
+        if (pfx !== 0x66) return false;
+        const w = { 0x60: 1, 0x61: 2, 0x62: 4, 0x6c: 8, 0x68: 1, 0x69: 2, 0x6a: 4, 0x6d: 8 }[op];
+        const base = op >= 0x68 && op !== 0x6c ? 8 : 0;
+        const lanes = [];
+        for (let i = 0; lanes.length < 16; i += w) {
+          for (let j = 0; j < w; j++) lanes.push(base + i + j);      // destination
+          for (let j = 0; j < w; j++) lanes.push(16 + base + i + j); // source
+        }
+        if (insn.mod !== 3) this.ea16(insn, true);
+        this.xset(reg, () => { this.xget(reg); this.xsrc(insn); c.simd('i8x16_shuffle', lanes); });
+        return true;
+      }
+      case 0x73: { // psrlq, psrldq, psllq, pslldq by an immediate
+        if (pfx !== 0x66 || insn.mod !== 3) return false;
+        const n = Number(insn.imm & 0xffn), r = insn.reg & 7, x = insn.rm;
+        if (r === 3 || r === 7) {
+          const lanes = Array.from({ length: 16 }, (_, i) => {
+            const from = r === 3 ? i + n : i - n;
+            return from >= 0 && from < 16 ? from : 16; // 16 is a byte of the zero vector
+          });
+          this.xset(x, () => { this.xget(x); c.simd('v128_const', ZERO).simd('i8x16_shuffle', lanes); });
+          return true;
+        }
+        if (r === 2 || r === 6) {
+          if (n > 63) this.xset(x, () => c.simd('v128_const', ZERO));
+          else this.xset(x, () => { this.xget(x); c.i32Const(n).simd(r === 2 ? 'i64x2_shr_u' : 'i64x2_shl'); });
+          return true;
+        }
+        return false;
+      }
+    }
+    return false;
   }
 }

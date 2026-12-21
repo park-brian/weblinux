@@ -480,8 +480,9 @@ export class Kernel {
     const mem = task.proc.mem;
     const tr = this.translator && Translator.supports(mem) ? this.translator : null;
     try {
-      // At a block start (after a control transfer) translated code may run
-      // on; whatever it returns, the interpreter runs the next instruction.
+      // At a block start (after a control transfer, or after an instruction
+      // a block stopped before) translated code may run on; whatever it
+      // returns, the interpreter runs the next instruction.
       let atStart = true;
       for (let i = 0; i < budget && !this.resched; i++) {
         // A task sharing a slot of a WebAssembly memory (wasm-memory.js) gets
@@ -494,7 +495,7 @@ export class Kernel {
           if (i >= budget) break;
         }
         const insn = cpu.step();
-        if (tr) atStart = insn.ends ??= endsBlock(insn);
+        if (tr) atStart = insn.blockEnd ??= endsBlock(insn);
       }
     } catch (e) {
       if (!(e instanceof Fault)) throw e;

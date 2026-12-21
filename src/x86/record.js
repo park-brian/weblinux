@@ -17,6 +17,7 @@ export const R = {
   GS_BASE: 152,    // u64
   STATUS: 160,     // u32, why translated code returned (EXIT below)
   FX: 192,         // 512 bytes in fxsave's layout: x87 state, mxcsr (FX + 24), xmm0..15 (FX + 160)
+  XMM: 352,        // = FX + 160
 };
 export const RECORD_SIZE = 768;
 
@@ -47,7 +48,7 @@ export const recordOffset = (i) => RUNTIME.RECORDS + i * RECORD_SIZE;
 /** The rip in the record at `off`, read without a BigInt. */
 export const recordRip = (dv, off) => dv.getUint32(off + R.RIP, true) + dv.getUint32(off + R.RIP + 4, true) * 2 ** 32;
 
-/** Copy the CPU's general registers, rip, flags and segment bases into the record at `off` of `dv`'s buffer. */
+/** Copy the CPU's general registers, rip, flags, segment bases and XMM registers into the record at `off` of `dv`'s buffer. */
 export function writeRegisters(cpu, dv, off) {
   for (let i = 0; i < 16; i++) dv.setBigUint64(off + R.GPR + 8 * i, cpu.r[i], true);
   dv.setBigUint64(off + R.RIP, BigInt(cpu.rip), true);
@@ -55,6 +56,7 @@ export function writeRegisters(cpu, dv, off) {
   dv.setBigUint64(off + R.FS_BASE, cpu.fsBase, true);
   dv.setBigUint64(off + R.GS_BASE, cpu.gsBase, true);
   dv.setUint32(off + R.STATUS, 0, true);
+  new Uint8Array(dv.buffer).set(cpu.xmm, off + R.XMM);
 }
 
 /** The reverse of writeRegisters. */
@@ -64,6 +66,7 @@ export function readRegisters(cpu, dv, off) {
   cpu.flags = dv.getUint32(off + R.FLAGS, true);
   cpu.fsBase = dv.getBigUint64(off + R.FS_BASE, true);
   cpu.gsBase = dv.getBigUint64(off + R.GS_BASE, true);
+  cpu.xmm.set(new Uint8Array(dv.buffer, off + R.XMM, 256));
 }
 
 /**
@@ -73,12 +76,12 @@ export function readRegisters(cpu, dv, off) {
  * @param {number} off the record's byte offset in it
  */
 export function writeRecord(cpu, u8, off) {
-  writeRegisters(cpu, new DataView(u8.buffer, u8.byteOffset), off);
+  writeRegisters(cpu, new DataView(u8.buffer), u8.byteOffset + off);
   u8.set(cpu.fxImage(), off + R.FX);
 }
 
 /** Load the CPU's whole state from a record. */
 export function readRecord(cpu, u8, off) {
-  readRegisters(cpu, new DataView(u8.buffer, u8.byteOffset), off);
+  readRegisters(cpu, new DataView(u8.buffer), u8.byteOffset + off);
   cpu.loadFxImage(u8.slice(off + R.FX, off + R.FX + 512));
 }

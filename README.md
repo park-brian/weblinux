@@ -38,6 +38,7 @@ node tools/verify-decode.js /usr/bin              # decoder vs objdump over ever
 node tools/verify-run.js test/cases.json          # native vs interpreter: exit status, stdout, stderr
 node tools/verify-run.js --busybox /usr/bin/busybox --dir /usr/bin --args --version
 node tools/verify-run.js --translate test/cases.json  # the same with hot blocks translated to WebAssembly
+node tools/verify-run.js --translate --check test/cases.json  # and each region compared with the interpreter
 node tools/lockstep.js -x build/programs/arith    # first instruction whose result differs from the CPU
 node tools/bench.js                               # instructions per second, interpreted and translated
 ```

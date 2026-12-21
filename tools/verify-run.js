@@ -20,6 +20,8 @@
 //                            standard input arriving after the program starts
 //   --translate              run hot blocks as WebAssembly (step 3.4); implies --memory wasm
 //                            unless pool is given
+//   --check                  with --translate, also run the first 4 entries of every region in the
+//                            interpreter and fail the case where they disagree (the region check)
 //   --record-roundtrip       pass each task's state through its CPU record around every slice
 //   --record FILE            save native results, so a later run (or a browser) can compare without running natively
 //   --expect FILE            compare against recorded native results instead of running natively
@@ -37,6 +39,7 @@ import { cpus } from 'node:os';
 import { runProgram, runProgramAsync } from '../src/run.js';
 import { Source } from '../src/linux/files.js';
 import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
+import { Translator } from '../src/translate.js';
 import { isElf64X86 } from '../src/elf.js';
 import { HostFS } from './lib/hostfs.js';
 import { verdict, report, ENV, loadCases } from './lib/cases.js';
@@ -57,7 +60,8 @@ async function main() {
     else if (a === '--memory') opt.memory = args[++i];
     else if (a === '--async') opt.async = true;
     else if (a === '--record-roundtrip') opt.recordRoundTrip = true;
-    else if (a === '--translate') opt.translate = true;
+    else if (a === '--translate') opt.translate ||= true;
+    else if (a === '--check') opt.translate = { check: 4 };
     else if (a === '--record') opt.record = args[++i];
     else if (a === '--expect') opt.expect = args[++i];
     else if (a === '--json') opt.json = args[++i];
@@ -162,6 +166,7 @@ function worker() {
   process.on('message', async (msg) => {
     const { c, maxInstructions, async, recordRoundTrip, translate } = msg;
     const memory = translate && msg.memory === 'sparse' ? 'wasm' : msg.memory;
+    const translator = translate && new Translator(translate === true ? {} : translate);
     const stdin = c.stdin != null ? new TextEncoder().encode(c.stdin) : new Uint8Array(0);
     // A case that writes files gets a fresh directory. The interpreter runs
     // first: it never writes to the host, so the native run then starts from
@@ -173,7 +178,7 @@ function worker() {
     const pool = memory === 'pool' ? new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20, keep: 1 }) : null;
     try {
       const opts = {
-        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions, recordRoundTrip, translate,
+        path: c.argv[0], argv: c.argv, env: ENV, stdin, fs, cwd, maxInstructions, recordRoundTrip, translate: translator,
         createMemory: pool ? (o) => pool.create(o) : memory === 'wasm' ? () => new WasmMemory() : undefined,
       };
       let r;
