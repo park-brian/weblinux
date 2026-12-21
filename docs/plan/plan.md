@@ -1476,7 +1476,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.1 Cheaper lifting | Each block lifted once: a block's code does not depend on its region, so it is kept by address and taken again where fetching gives the same decoded instructions (the decoder's objects, kept by address and bytes). Modules are encoded as lists of byte arrays put together once, and a region takes its blocks' code without copying it | The same bytes for every region of the Python run; tests, bulk cases and region check clean; the Python run faster | done (9.1 s to 7.6 s) |
 | 8.2 Threshold and Python benchmark | The lift threshold measured again with 8.1, and the spec's Python benchmark (`fib(30)`, against native) in `tools/bench.js` from the host's Python, with its time split | The benchmark in CI's output; the threshold kept or changed by the numbers | done (threshold kept; see the notes) |
 | 8.3 Prebuilt translations for distributions | `build-translations.js` runs `test/images/<image>.commands` (the shell's tools, Python, git, perl and the package manager without a network) in the Alpine and Debian page images, so the page starts them warm (5.7) | CI builds them from each image and the browser check there preloads them; their size recorded | dropped (see the notes) |
-| 8.4 Smaller translated code | Find what the 85 bytes of WebAssembly an instruction are (per instruction kind, from the Python run's regions: address computation, flag updates, memory checks, the dispatch after each block) and shrink the largest, such as shared helpers in place of repeated sequences | Bytes an instruction and the Python run's time recorded before and after; region check and bulk cases clean | next |
+| 8.4 Smaller translated code | Find what the 85 bytes of WebAssembly an instruction are (per instruction kind, from the Python run's regions: address computation, flag updates, memory checks, the dispatch after each block) and shrink the largest, such as shared helpers in place of repeated sequences | Bytes an instruction and the Python run's time recorded before and after; region check and bulk cases clean | done (85 to 66 bytes; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1516,6 +1516,26 @@ next step:
   large.
 - Translations fetched by program (with the file they were lifted from, on
   its first `exec`) instead of all at once.
+
+### Notes from step 8.4 (2026-12-21)
+
+- Each lifted instruction's bytes by opcode, over the Python run's 46,792
+  different instructions: 59 bytes an instruction in blocks, and the
+  region's own code (entry, dispatch, exit) a quarter of every module. A
+  `mov` load was 102 bytes, a store 48, a `pop` 109: nearly all of it the
+  memory check, inline at every access that its block had not proven
+  already, with two exits of 20 bytes each (a 64-bit `rip` and the status).
+- The check is now one function in each module, `check(addr, span, size,
+  access)`, which returns 0, FAULT or FALLBACK, and each access calls it and
+  exits with what it returns. Block code went from 59 to 39 bytes an
+  instruction, and the whole region from 85 to 66 (Python `fib(28)`: 13.7
+  to 10.6 MB). Run time is unchanged within this machine's noise (an
+  alternating comparison with main, three runs each, cold and warm); V8's
+  optimizing tier inlines a function this small.
+- What is left is the region's own code, now a third of its bytes: the
+  dispatch compares the next `rip` with each target as a 64-bit constant,
+  and a block ending in a return or an indirect jump with all 16 of the
+  region's blocks. That is the next thing to shrink, with the exits.
 
 ### Review of the milestone 8 plan (2026-12-21)
 
@@ -1600,3 +1620,4 @@ next step:
 | 2026-12-21 | 7.6 | 43 | The site has Alpine and Debian images beside BusyBox, picked under the terminal; the deployed page installs packages through a relay on the visitor's machine, which answers only its own pages and the Pages site |
 | 2026-12-21 | 8.1 | 45 | Each block lifted once, modules encoded in one copy: Python `fib(28)` 9.1 s to 7.6 s, with the same module bytes |
 | 2026-12-21 | 8.2 | 46 | The Python benchmark in `tools/bench.js` and CI, and every workload's time against native: `fib(30)` 59 times native cold; the lift threshold stays at 100; the spec's Python target revised |
+| 2026-12-21 | 8.4 | 48 | Memory checks out of line in one function per module: 85 to 66 bytes of WebAssembly an instruction, run time unchanged |

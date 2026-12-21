@@ -59,7 +59,8 @@ const BLK = 32;                   // i32, the number of the block to run next
 // and result, from which flags() computes F when something needs it.
 const FK = 33;                    // i32, FLAGS_ADD/SUB/LOGIC | size << 2
 const FA = 34, FB = 35, FR = 36;  // i64
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i32', 'i64', 'i64', 'i64'];
+const S = 37;                     // i32, what check() found
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i32', 'i64', 'i64', 'i64', 'i32'];
 const FLAGS_ADD = 1, FLAGS_SUB = 2, FLAGS_LOGIC = 3;
 /** What the lifter knows about F at a point in a block: up to date, pending from an instruction it lifted, or whatever FK says (a block's start). */
 const SETTLED = 0, FROM_FK = -1;
@@ -332,6 +333,23 @@ export const CHAIN = (() => {
   m.export('chain', 'func', m.func(m.type(['i32', 'i32', 'i32', 'i32'], ['i32']), [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).returnCallIndirect(run)));
   return new WebAssembly.Module(new Uint8Array(m.bytes()));
 })();
+/**
+ * check(addr, span, size, need) for Lifter.check: 0 if [addr, addr + size)
+ * is in range and its pages allow the access `need` (READABLE or WRITABLE),
+ * else the exit status, FAULT or FALLBACK.
+ */
+const CHECK_FN = REGION.func(REGION.type(['i64', 'i64', 'i64', 'i32'], ['i32']), [], (c) => {
+  const [ADDR, SPAN, SIZE, NEED] = [0, 1, 2, 3];
+  c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).localGet(SIZE).op(OP.i64_sub).op(OP.i64_gt_u)
+    .if().i32Const(EXIT.FAULT).return().end();
+  const bits = (end) => {
+    c.localGet(ADDR);
+    if (end) c.localGet(SIZE).op(OP.i64_add).i64Const(1).op(OP.i64_sub);
+    c.globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u');
+  };
+  bits(false); bits(true);
+  c.op(OP.i32_and).localGet(NEED).op(OP.i32_and).op(OP.i32_eqz).i32Const(EXIT.FALLBACK).op(OP.i32_mul);
+});
 const FLAGS_FN = REGION.func(REGION.type(['i32', 'i64', 'i64', 'i64', 'i32'], ['i32']), ['i64', 'i32'], flagsBody());
 
 /** F computed from pending flags: settle the lazy flags (FK = 0 after). */
@@ -452,9 +470,11 @@ class Lifter {
    * of range, and with FALLBACK if its pages do not allow the access.
    */
   check(size, write = false) {
-    this.c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).i64Const(size).op(OP.i64_sub).op(OP.i64_gt_u);
-    this.exitIf(EXIT.FAULT);
-    this.permCheck(size, write);
+    // In CHECK_FN, out of line: inline, a check was most of a load's code.
+    const c = this.c;
+    c.localGet(ADDR).localGet(SPAN).i64Const(size).i32Const(write ? WRITABLE : READABLE).call(CHECK_FN).localTee(S).if();
+    c.i64Const(this.rip).localSet(RIP).localGet(S).i32Const(this.k << 2).op(OP.i32_or).localSet(RET).br(this.depth + 1);
+    c.end();
   }
 
   /** Push the memory operand's offset (without a segment base), as lea computes it. */
@@ -489,20 +509,6 @@ class Lifter {
     const grow = (iv) => (iv && Math.max(iv[1], e) - Math.min(iv[0], d) <= PAGE ? [Math.min(iv[0], d), Math.max(iv[1], e)] : [d, e]);
     // A store's check proves reads too: a writable page is readable.
     this.proven.set(key, { regs, read: grow(p.read), write: write ? grow(p.write) : p.write });
-  }
-
-  /** Exit with FALLBACK if a page of [ADDR, ADDR + size) does not allow the access (its permission bytes). */
-  permCheck(size, write) {
-    const c = this.c;
-    const bits = (end) => {
-      c.localGet(ADDR);
-      if (end) c.i64Const(end).op(OP.i64_add);
-      c.globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u');
-    };
-    bits(0);
-    if (size > 1) { bits(size - 1); c.op(OP.i32_and); }
-    c.i32Const(write ? WRITABLE : READABLE).op(OP.i32_and).op(OP.i32_eqz);
-    this.exitIf(EXIT.FALLBACK);
   }
 
   /** Push the i32 memory index of ADDR. */
@@ -1047,7 +1053,7 @@ class Lifter {
     c.localGet(G(RDI)).localSet(ADDR);
     inRange(ADDR);
     // While LEN > 0: the pages from address to address + LEN - 1 allow the
-    // access (permCheck() for a length known only when running).
+    // access (CHECK_FN's test, for a length known only when running).
     c.localGet(LEN).op(OP.i64_eqz).op(OP.i32_eqz).if();
     this.depth++;
     const allowed = (address, bit) => {
