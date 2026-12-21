@@ -19,6 +19,7 @@
 // bulk run tool what to implement next.
 
 import { procRoot } from './procfs.js';
+import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
@@ -70,11 +71,12 @@ export const SYSCALL_NAMES = {
   131: 'sigaltstack', 137: 'statfs', 138: 'fstatfs', 140: 'getpriority', 141: 'setpriority', 143: 'sched_getparam',
   144: 'sched_setscheduler', 145: 'sched_getscheduler', 146: 'sched_get_priority_max', 147: 'sched_get_priority_min',
   157: 'prctl', 158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 200: 'tkill', 201: 'time', 202: 'futex',
-  203: 'sched_setaffinity', 204: 'sched_getaffinity', 217: 'getdents64', 218: 'set_tid_address', 221: 'fadvise64',
-  228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 234: 'tgkill', 247: 'waitid',
+  203: 'sched_setaffinity', 204: 'sched_getaffinity', 213: 'epoll_create', 217: 'getdents64', 218: 'set_tid_address', 221: 'fadvise64',
+  228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
-  273: 'set_robust_list', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
-  334: 'rseq', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2',
+  273: 'set_robust_list', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
+  286: 'timerfd_settime', 287: 'timerfd_gettime', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 309: 'getcpu', 318: 'getrandom', 332: 'statx',
+  334: 'rseq', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
 
 export class Process {
@@ -127,6 +129,9 @@ export class Task {
     this.insns = 0;
   }
 }
+
+/** The earlier of two deadlines, either of which may be undefined. */
+const earliest = (a, b) => (a === undefined ? b : b === undefined ? a : Math.min(a, b));
 
 export class Kernel {
   /**
@@ -849,6 +854,19 @@ export class Kernel {
       case 2: return this.sysOpen(AT_FDCWD, this.argPtr(0), this.argInt(1), this.argInt(2));
       case 3: return this.sysClose(this.argInt(0));
       case 85: return this.sysOpen(AT_FDCWD, this.argPtr(0), O_CREAT | O_TRUNC | 1 /* O_WRONLY */, this.argInt(1)); // creat
+      case 213: if (this.argInt(0) <= 0) throw errno(E.EINVAL); return this.allocFd(new Epoll(0, this), 0, false);
+      case 291: if (this.argInt(0) & ~O_CLOEXEC) throw errno(E.EINVAL); return this.allocFd(new Epoll(0, this), 0, (this.argInt(0) & O_CLOEXEC) !== 0);
+      case 233: return this.sysEpollCtl(this.argInt(0), this.argInt(1), this.argInt(2), this.argPtr(3));
+      case 232: return this.sysEpollWait(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3) < 0 ? undefined : this.argInt(3));
+      case 281: return this.sysEpollWait(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3) < 0 ? undefined : this.argInt(3), this.argPtr(4));
+      case 441: return this.sysEpollWait(this.argInt(0), this.argPtr(1), this.argInt(2), this.argPtr(3) > 0 ? this.readTimespec(this.argPtr(3)) : undefined, this.argPtr(4));
+      case 284: return this.sysEventfd(this.argU32(0), 0);
+      case 290: return this.sysEventfd(this.argU32(0), this.argInt(1));
+      case 283: return this.sysTimerfdCreate(this.argInt(0), this.argInt(1));
+      case 286: return this.sysTimerfdSettime(this.argInt(0), this.argInt(1), this.argPtr(2), this.argPtr(3));
+      case 287: return this.sysTimerfdSettime(this.argInt(0), 0, 0, this.argPtr(1));
+      case 282: return this.sysSignalfd(this.argInt(0), this.argPtr(1), 0);
+      case 289: return this.sysSignalfd(this.argInt(0), this.argPtr(1), this.argInt(3));
       case 436: return this.sysCloseRange(this.argU32(0), this.argU32(1), this.argInt(2));
       case 4: return this.sysStat(this.str(this.argPtr(0)), this.argPtr(1), true);
       case 5: return this.sysFstat(this.argInt(0), this.argPtr(1));
@@ -1155,19 +1173,24 @@ export class Kernel {
     return this.block();
   }
 
-  sysSigtimedwait(setPtr, infoPtr, tsPtr) {
-    const t = this.task;
-    const set = this.readU64(setPtr);
+  /** Take the lowest pending signal of task `t` in `set` (the task's own first): { sig, info }, or null. */
+  takeSignal(t, set) {
     const ready = (t.pending | t.proc.pending) & set;
-    if (ready) {
-      let sig = 1;
-      while (!(ready & S.bit(sig))) sig++;
-      const owner = t.pending & S.bit(sig) ? t : t.proc;
-      owner.pending &= ~S.bit(sig);
-      const info = owner.siginfo?.get(sig) ?? S.siginfo(sig, S.SI_USER);
-      owner.siginfo?.delete(sig);
-      if (infoPtr > 0) this.copyOut(infoPtr, info);
-      return sig;
+    if (!ready) return null;
+    let sig = 1;
+    while (!(ready & S.bit(sig))) sig++;
+    const owner = t.pending & S.bit(sig) ? t : t.proc;
+    owner.pending &= ~S.bit(sig);
+    const info = owner.siginfo?.get(sig) ?? S.siginfo(sig, S.SI_USER);
+    owner.siginfo?.delete(sig);
+    return { sig, info };
+  }
+
+  sysSigtimedwait(setPtr, infoPtr, tsPtr) {
+    const taken = this.takeSignal(this.task, this.readU64(setPtr));
+    if (taken) {
+      if (infoPtr > 0) this.copyOut(infoPtr, taken.info);
+      return taken.sig;
     }
     const until = tsPtr > 0 ? this.deadline(this.readTimespec(tsPtr)) : undefined;
     if (until !== undefined && this.now() >= until) throw errno(E.EAGAIN);
@@ -1566,6 +1589,7 @@ export class Kernel {
 
   /** What /proc/<pid>/fd/<n> links to for open description `f`. */
   fdTarget(f) {
+    if (f.anon) return `anon_inode:${f.anon}`;
     return f.path ?? (f instanceof PipeEnd ? `pipe:[${f.pipe.ino}]` : f instanceof Device ? `/dev/${f.name}` : '/dev/pts/0');
   }
 
@@ -1758,6 +1782,74 @@ export class Kernel {
     throw errno(E.ENOTTY);
   }
 
+  // ---- event descriptors (events.js) ----
+
+  sysEpollCtl(epfd, op, fd, evPtr) {
+    const ep = this.fd(epfd);
+    if (!(ep instanceof Epoll)) throw errno(E.EINVAL);
+    const d = this.fd(fd);
+    let events = 0, data = 0n;
+    if (op !== 2 /* EPOLL_CTL_DEL */) {
+      const dv = new DataView(this.copyIn(evPtr, 12).buffer);
+      events = dv.getUint32(0, true);
+      data = dv.getBigUint64(4, true);
+    }
+    ep.ctl(op, fd, d, events, data);
+    this.changed();
+    return 0;
+  }
+
+  /** epoll_wait, epoll_pwait and epoll_pwait2: `timeout` in ms, undefined to wait for ever. */
+  sysEpollWait(epfd, evPtr, max, timeout, maskPtr = 0) {
+    const ep = this.fd(epfd);
+    if (!(ep instanceof Epoll) || max <= 0 || max > 1 << 20) throw errno(E.EINVAL);
+    const ready = ep.collect(max, this.events);
+    if (ready.length) {
+      const b = new Uint8Array(12 * ready.length), dv = new DataView(b.buffer);
+      ready.forEach(([events, data], i) => { dv.setUint32(12 * i, events, true); dv.setBigUint64(12 * i + 4, data, true); });
+      this.copyOut(evPtr, b);
+      return ready.length;
+    }
+    if (timeout === 0) return 0;
+    this.tempMask(maskPtr);
+    const until = timeout === undefined ? undefined : this.deadline(timeout);
+    if (until !== undefined && this.now() >= until) return 0;
+    return this.block(earliest(until, ep.wakeAt()));
+  }
+
+  sysEventfd(value, flags) {
+    const EFD_SEMAPHORE = 1;
+    if (flags & ~(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
+    return this.allocFd(new EventFd(value, flags & O_NONBLOCK, (flags & EFD_SEMAPHORE) !== 0), 0, (flags & O_CLOEXEC) !== 0);
+  }
+
+  sysTimerfdCreate(clock, flags) {
+    if (![0, 1, 7, 8, 9].includes(clock)) throw errno(E.EINVAL);
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
+    return this.allocFd(new TimerFd(this, clock, flags & O_NONBLOCK), 0, (flags & O_CLOEXEC) !== 0);
+  }
+
+  /** timerfd_settime, or timerfd_gettime with no new setting. */
+  sysTimerfdSettime(fd, flags, newPtr, oldPtr) {
+    const t = this.fd(fd);
+    if (!(t instanceof TimerFd)) throw errno(E.EINVAL);
+    const old = newPtr > 0 ? t.set(this.readTimespec(newPtr + 16), this.readTimespec(newPtr), (flags & 1) !== 0) : t.get();
+    if (oldPtr > 0) this.copyOut(oldPtr, concat(this.timespec(old[1]), this.timespec(old[0])));
+    return 0;
+  }
+
+  sysSignalfd(fd, maskPtr, flags) {
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
+    const mask = this.readU64(maskPtr) & ~S.UNBLOCKABLE;
+    if (fd !== -1) {
+      const f = this.fd(fd);
+      if (!(f instanceof SignalFd)) throw errno(E.EINVAL);
+      f.mask = mask;
+      return fd;
+    }
+    return this.allocFd(new SignalFd(this, mask, flags & O_NONBLOCK), 0, (flags & O_CLOEXEC) !== 0);
+  }
+
   pollOne(fd, events) {
     const slot = this.fds.get(fd);
     if (!slot) return POLLNVAL;
@@ -1787,7 +1879,8 @@ export class Kernel {
     this.tempMask(maskPtr);
     const until = timeout === undefined ? undefined : this.deadline(timeout);
     if (until !== undefined && this.now() >= until) { this.copyOut(fdsPtr, b); return 0; }
-    return this.block(until);
+    const fds = Array.from({ length: n }, (_, i) => this.fds.get(dv.getInt32(i * 8, true))?.d).filter(Boolean);
+    return this.block(earliest(until, wakeAt(fds)));
   }
 
   /** ppoll and pselect6 run with a temporary signal mask, restored after any handler. */
@@ -1825,7 +1918,9 @@ export class Kernel {
     }
     const until = timeout === undefined ? undefined : this.deadline(timeout);
     if (until !== undefined && this.now() >= until) return finish();
-    return this.block(until);
+    const fds = [];
+    for (let fd = 0; fd < n; fd++) if (sets.some((s) => s && (s[fd >> 3] >> (fd & 7)) & 1)) fds.push(this.fds.get(fd)?.d);
+    return this.block(earliest(until, wakeAt(fds.filter(Boolean))));
   }
 
   sysGetcwd(buf, len) {

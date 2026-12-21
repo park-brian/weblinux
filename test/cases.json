@@ -21,6 +21,7 @@
   {"name": "procs", "argv": ["../build/programs/procs"]},
   {"name": "signals", "argv": ["../build/programs/signals"]},
   {"name": "threads", "argv": ["../build/programs/threads"]},
+  {"name": "events", "argv": ["../build/programs/events"]},
   {"name": "smc", "argv": ["../build/programs/smc"]},
   {"name": "jit", "argv": ["../build/programs/jit"]},
   {"name": "forks: 200 live children keep their own memory", "argv": ["../build/programs/forks", "200", "64"]},
