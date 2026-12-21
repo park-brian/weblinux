@@ -95,6 +95,25 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 5.2 (2026-12-21)
+
+- **Counted twice.** A block start's runs are still counted per address
+  space (a region is instantiated where it reaches the threshold, or at
+  the first run where one was lifted before), and now also on its
+  decoding, which every address space with the same bytes at that address
+  shares. When that count reaches the threshold the region is lifted and
+  compiled but not instantiated: the processes after take it at their
+  first run, from the slot's regions (5.1) or the lifted ones (4.3). An
+  earlier try in 4.4 also instantiated on the shared count, which made
+  shell start slower; lifting alone does not.
+- **Blocks that run once a process** are never lifted this way: the count
+  reaches the threshold only on a first run, which does not lift. Taking
+  over a region costs about as much as interpreting such a block once.
+- **Results**, least CPU time over 8 runs, alternating builds: the
+  100-process spawn loop 0.70 to 0.87 s instead of 1.07 to 1.27 (about 30
+  percent less, 7 to 9 ms a process); shell start unchanged within noise
+  (8 to 13 ms). The spawn's translated share went from 92 to 99 percent.
+
 ### Notes from step 5.1 (2026-12-21)
 
 - **The spawn workload.** A shell loop running `busybox true` 100 times
@@ -731,8 +750,8 @@ Milestone 5, split after milestone 4's fast translator steps:
 | Step | What | Check | Status |
 | --- | --- | --- | --- |
 | 5.1 Warm process slots | The pool keeps a few empty shared memories instead of dropping them, and a released slot keeps its regions: the next address space there running the same program takes each one over at its entry's first run, once its bytes are checked, without instantiating. `exec` asks for a slot that last ran the same file. A spawn workload (a shell loop running `busybox true`) joins the benchmark | Spawn benchmark with a floor, in CI; tests of the pool's choice and of the takeover; region check clean with the pool | done |
-| 5.2 Counts across processes | A block's runs are also counted on its decoding, which every address space with the same bytes shares; at the threshold it is lifted, so later processes take it at their first run. Code that runs a few times in each of many processes is translated once | Spawn and shell start faster; region check clean | next |
-| 5.3 Spawn costs | The next largest shares of the spawn profile, by function: `exec` copying the whole file in, the scans for pages in use at fork and release, the interpreter's first fetch of each instruction in a process | Spawn within 5 times native (the spec's target), or what stands in the way measured | planned |
+| 5.2 Counts across processes | A block's runs are also counted on its decoding, which every address space with the same bytes shares; at the threshold it is lifted, so later processes take it at their first run. Code that runs a few times in each of many processes is translated once | Spawn and shell start faster; region check clean | done (spawn about 30 percent less CPU time) |
+| 5.3 Spawn costs | The next largest shares of the spawn profile, by function: `exec` copying the whole file in, the scans for pages in use at fork and release, the interpreter's first fetch of each instruction in a process | Spawn within 5 times native (the spec's target), or what stands in the way measured | next |
 | 5.4 Image format | `manifest`, `blobs` and `packs` as in the spec, read lazily over HTTP by a filesystem in the kernel; the browser shell starts from it instead of the tar archive. Bundles of the files a program reads at start | Browser shell and bulk cases from an image in CI; first prompt no slower; download size recorded | planned |
 | 5.5 Image builder | `tools/build-image.js` from an OCI layout or archive without Docker, flattening the layers | An Alpine image built in CI runs its BusyBox | planned |
 | 5.6 Translation cache | Lifted regions kept in origin-private storage, keyed by translator version and their bytes, written when idle, so a reload starts warm | A reload's shell start lifts nothing anew, in the browser check | planned |
@@ -782,3 +801,4 @@ Milestone 5, split after milestone 4's fast translator steps:
 | 2026-12-21 | 4.7 | 18 | Scalar SSE floating point lifted with the x86 NaN rules, falling back under a non-default MXCSR; the record now carries MXCSR to translated code |
 | 2026-12-21 | 4.9 | 19 | The benchmark fails CI when a long workload's cold speedup falls below a floor (sha256 and gzip 10x, the shell loop 5x) |
 | 2026-12-21 | 5.1 | 20 | Warm process slots: the pool keeps empty memories, and a slot's regions are taken over by its next process running the same program. A spawn takes 9 ms instead of 47 |
+| 2026-12-21 | 5.2 | 21 | Block runs are also counted over every address space with the same bytes, and lift a block hot only over many processes; a spawn takes about 30 percent less CPU time |
