@@ -15,8 +15,13 @@
 // a CPU profile (step 4.3): translated code, the interpreter, translation
 // (lifting and compiling), the kernel, guest memory, garbage collection, and
 // the rest (host files, the runtime).
+//
+// Native is the translated time over the same command's on the host, best of
+// N too. The Python benchmark (spec, step 8.2) runs translated only: the
+// interpreter alone would take minutes. It is left out without python3.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { Session } from 'node:inspector/promises';
 import { runProgram } from '../src/run.js';
 import { MemoryPool } from '../src/wasm-memory.js';
@@ -39,7 +44,8 @@ const WORKLOADS = [
   { name: 'shell loop, 2,000 iterations', argv: [bb, 'sh', '-c', 'i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; echo $i'], floor: 5 },
   { name: 'shell start', argv: [bb, 'sh', '-c', 'true'], floor: 0 }, // one cold run is mostly lifting and compiling
   { name: 'spawn, 50 processes', argv: [bb, 'sh', '-c', `i=0; while [ $i -lt 50 ]; do ${bb} true; i=$((i+1)); done`], floor: 2 },
-];
+  { name: 'Python fib(30)', argv: ['/usr/bin/python3', '-c', 'def fib(n): return n if n < 2 else fib(n - 1) + fib(n - 2)\nprint(fib(30))'], interpret: false },
+].filter((w) => existsSync(w.argv[0]));
 
 const fs = new HostFS('/', 256 << 20);
 const pool = new MemoryPool();
@@ -53,9 +59,16 @@ function once(w, translate) {
   return { ms, insns: r.instructions, translated: r.translated?.insns ?? 0, out: Buffer.from(r.stdout).toString('latin1') };
 }
 
-function best(w, translate) {
+function native(w) {
+  const t0 = performance.now();
+  const r = spawnSync(w.argv[0], w.argv.slice(1), { input: w.stdin, cwd: '/tmp', env: Object.fromEntries(ENV.map((e) => e.split(/=(.*)/s))) });
+  if (r.status !== 0) throw new Error(`${w.name}: native exit ${r.status ?? r.signal}`);
+  return { ms: performance.now() - t0, out: r.stdout.toString('latin1') };
+}
+
+function best(run) {
   let b = null;
-  for (let i = 0; i < opt.runs; i++) { const r = once(w, translate); if (!b || r.ms < b.ms) b = r; }
+  for (let i = 0; i < opt.runs; i++) { const r = run(); if (!b || r.ms < b.ms) b = r; }
   return b;
 }
 
@@ -91,22 +104,24 @@ async function split(w) {
 
 const rows = [];
 for (const w of WORKLOADS) {
-  const i = best(w, false), t = best(w, true);
-  if (i.out !== t.out) throw new Error(`${w.name}: translated output differs`);
-  rows.push({ name: w.name, floor: w.floor, insns: i.insns, interpMs: i.ms, transMs: t.ms, translatedShare: t.translated / t.insns, split: await split(w) });
+  const t = best(() => once(w, true)), i = w.interpret === false ? null : best(() => once(w, false)), n = best(() => native(w));
+  for (const r of [i, n]) if (r && r.out !== t.out) throw new Error(`${w.name}: translated output differs`);
+  rows.push({ name: w.name, floor: w.floor ?? 0, insns: t.insns, interpMs: i?.ms ?? null, transMs: t.ms, nativeMs: n.ms,
+    translatedShare: t.translated / t.insns, split: await split(w) });
 }
 
 const m = (n) => (n / 1e6).toFixed(1);
 console.log(`Node ${process.version}, best of ${opt.runs}\n`);
-console.log('| Workload | Instructions | Interpreted | Translated | Speedup | Share translated |');
-console.log('|---|---:|---:|---:|---:|---:|');
+console.log('| Workload | Instructions | Interpreted | Translated | Speedup | Share translated | Time | Against native |');
+console.log('|---|---:|---:|---:|---:|---:|---:|---:|');
 for (const r of rows) {
-  console.log(`| ${r.name} | ${m(r.insns)}M | ${m(r.insns / r.interpMs * 1000)}M/s | ${m(r.insns / r.transMs * 1000)}M/s | ` +
-    `${(r.interpMs / r.transMs).toFixed(1)}x | ${(r.translatedShare * 100).toFixed(0)}% |`);
+  const interp = r.interpMs === null ? ['–', '–'] : [`${m(r.insns / r.interpMs * 1000)}M/s`, `${(r.interpMs / r.transMs).toFixed(1)}x`];
+  console.log(`| ${r.name} | ${m(r.insns)}M | ${interp[0]} | ${m(r.insns / r.transMs * 1000)}M/s | ${interp[1]} | ` +
+    `${(r.translatedShare * 100).toFixed(0)}% | ${(r.transMs / 1000).toFixed(2)} s | ${(r.transMs / r.nativeMs).toFixed(0)}x |`);
 }
 console.log(`\nWhere a translated run's time goes:\n\n| Workload | ${PARTS.join(' | ')} |\n|---|${PARTS.map(() => '---:').join('|')}|`);
 for (const r of rows) console.log(`| ${r.name} | ${PARTS.map((p) => `${(r.split[p] * 100).toFixed(0)}%`).join(' | ')} |`);
 if (opt.json) writeFileSync(opt.json, JSON.stringify({ node: process.version, rows }, null, 1));
-const slow = rows.filter((r) => r.interpMs / r.transMs < r.floor);
+const slow = rows.filter((r) => r.interpMs !== null && r.interpMs / r.transMs < r.floor);
 for (const r of slow) console.error(`${r.name}: ${(r.interpMs / r.transMs).toFixed(1)}x, below its floor of ${r.floor}x`);
 if (slow.length) process.exit(1);
