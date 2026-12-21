@@ -101,8 +101,6 @@ jobs:
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/network.json
       - name: A package installed with the image's package manager, against Docker
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/packages.json
-      - name: Translations from the commands the page's image is built with
-        run: node tools/build-translations.js build/${{ matrix.distro }} --commands test/images/${{ matrix.distro }}.commands
       - name: The shell from the image in Chromium; from Alpine's, a package installed through the relay is kept after a reload
         run: |
           npm install --no-save playwright@1.63.0

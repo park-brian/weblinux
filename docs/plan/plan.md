@@ -1475,7 +1475,8 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | --- | --- | --- | --- |
 | 8.1 Cheaper lifting | Each block lifted once: a block's code does not depend on its region, so it is kept by address and taken again where fetching gives the same decoded instructions (the decoder's objects, kept by address and bytes). Modules are encoded as lists of byte arrays put together once, and a region takes its blocks' code without copying it | The same bytes for every region of the Python run; tests, bulk cases and region check clean; the Python run faster | done (9.1 s to 7.6 s) |
 | 8.2 Threshold and Python benchmark | The lift threshold measured again with 8.1, and the spec's Python benchmark (`fib(30)`, against native) in `tools/bench.js` from the host's Python, with its time split | The benchmark in CI's output; the threshold kept or changed by the numbers | done (threshold kept; see the notes) |
-| 8.3 Prebuilt translations for distributions | `build-translations.js` runs `test/images/<image>.commands` (the shell's tools, Python, git, perl and the package manager without a network) in the Alpine and Debian page images, so the page starts them warm (5.7) | CI builds them from each image and the browser check there preloads them; their size recorded | next |
+| 8.3 Prebuilt translations for distributions | `build-translations.js` runs `test/images/<image>.commands` (the shell's tools, Python, git, perl and the package manager without a network) in the Alpine and Debian page images, so the page starts them warm (5.7) | CI builds them from each image and the browser check there preloads them; their size recorded | dropped (see the notes) |
+| 8.4 Smaller translated code | Find what the 85 bytes of WebAssembly an instruction are (per instruction kind, from the Python run's regions: address computation, flag updates, memory checks, the dispatch after each block) and shrink the largest, such as shared helpers in place of repeated sequences | Bytes an instruction and the Python run's time recorded before and after; region check and bulk cases clean | next |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1490,6 +1491,31 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
   100.
 - The spec's target (4 times native plus 0.3 s) is revised there: the
   translated code alone is about 45 times native.
+
+### Notes from step 8.3 (2026-12-21)
+
+Tried and dropped. Built in CI from each image with its own commands (the
+BusyBox set, Python start-up, json and re, `fib(20)`, imports of urllib,
+sqlite3, asyncio and ssl, a git commit, perl, and the package manager
+without a network):
+
+| Image | Regions | Download | Unpacked |
+| --- | ---: | ---: | ---: |
+| BusyBox (default commands, for comparison) | 1,906 | 0.96 MB | 9.2 MB |
+| Alpine | 15,449 | 8.4 MB | 75.6 MB |
+| Debian | 19,188 | 10.3 MB | 89.2 MB |
+
+The page preloads an image's whole file when it opens, so this would add
+8 to 10 MB to every visit's download and about 80 MB to its memory, for
+commands most visits never run; the shell's own start used about a fifth
+of them. Two changes would make it worth doing again, and the first is the
+next step:
+
+- Smaller code: 85 bytes of WebAssembly an instruction (8.1's numbers) is
+  what makes these files, the compile time and the warm slots' memory
+  large.
+- Translations fetched by program (with the file they were lifted from, on
+  its first `exec`) instead of all at once.
 
 ### Review of the milestone 8 plan (2026-12-21)
 
