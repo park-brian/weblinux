@@ -38,6 +38,7 @@ const WORKLOADS = [
   { name: 'gzip -1 of 128 KB', argv: [bb, 'gzip', '-1', '-c'], stdin: readFileSync(bb).subarray(0, 128 << 10), floor: 10 },
   { name: 'shell loop, 2,000 iterations', argv: [bb, 'sh', '-c', 'i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; echo $i'], floor: 5 },
   { name: 'shell start', argv: [bb, 'sh', '-c', 'true'], floor: 0 }, // one cold run is mostly lifting and compiling
+  { name: 'spawn, 50 processes', argv: [bb, 'sh', '-c', `i=0; while [ $i -lt 50 ]; do ${bb} true; i=$((i+1)); done`], floor: 2 },
 ];
 
 const fs = new HostFS('/', 256 << 20);

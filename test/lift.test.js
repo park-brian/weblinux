@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PROT_READ, PROT_WRITE, PROT_EXEC, Fault } from '../src/memory.js';
-import { WasmMemory } from '../src/wasm-memory.js';
+import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
 import { CPU } from '../src/x86/cpu.js';
 import { Translator } from '../src/translate.js';
 import { liftRegion } from '../src/x86/lift.js';
@@ -570,6 +570,31 @@ test('another address space reuses a region lifted from the same bytes, on its f
   // Other bytes at the same address are not the same region.
   assert.equal(run(Uint8Array.of(0x48, 0xff, 0xc8, 0xcc), tr).n, 0); // dec rax
   assert.equal(tr.stats.reused, 1);
+});
+
+test('the next address space in a slot takes over the regions the last one left, if it runs the same program and bytes', () => {
+  // inc rax; int3, at an address no other test uses.
+  const at = CODE + 0x5000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc), dec = Uint8Array.of(0x48, 0xff, 0xc8, 0xcc);
+  const pool = new MemoryPool({ maxMemories: 1 });
+  const tr = new Translator({ threshold: 1 });
+  const run = (exe, bytes) => {
+    const mem = pool.create({ low: true, exe });
+    mem.map(CODE, 0x8000, PROT_READ | PROT_EXEC);
+    mem.writeBytes(at, bytes);
+    const cpu = new CPU(mem);
+    cpu.rip = at;
+    const n = tr.enter(cpu, mem, 10);
+    mem.release();
+    return [n, cpu.r[0]];
+  };
+  const stats = () => [tr.stats.lifted, tr.stats.adopted, tr.stats.reused];
+  assert.deepEqual(run('a', code), [1, 1n]);
+  assert.deepEqual(run('a', code), [1, 1n]);
+  assert.deepEqual(stats(), [1, 1, 0]); // taken over, not instantiated again
+  assert.deepEqual(run('a', dec), [1, 2n ** 64n - 1n]);
+  assert.deepEqual(stats(), [2, 1, 0]); // other bytes: lifted afresh
+  assert.deepEqual(run('b', dec), [1, 2n ** 64n - 1n]);
+  assert.deepEqual(stats(), [2, 1, 1]); // another program: instantiated from the lifted region
 });
 
 test('address spaces share decodings of the same bytes, and count runs each on their own', () => {
