@@ -159,6 +159,8 @@ export class Kernel {
     // Every change to files stays in memory, over whatever filesystem the host gave.
     this.fs = fs instanceof Vfs ? fs : new Vfs(fs, { now: () => this.now() });
     this.fs.root.dir().set('proc', procRoot(this)); // over any /proc of the lower filesystem
+    // shm_open and sem_open (POSIX shared memory and semaphores) make files in /dev/shm.
+    for (const [path, mode] of [['/dev', 0o755], ['/dev/shm', 0o1777]]) if (!this.fs.walk(path, false).node) this.fs.mkdir(path, mode);
     this.cwd = cwd;
     this.rng = seed >>> 0 || 1;
     this.createMemory = createMemory;
