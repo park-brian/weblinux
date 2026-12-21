@@ -88,12 +88,12 @@ const unsupported = () => { throw UNSUPPORTED; };
  * @param {number} entry
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
  * @param {(rip: number) => boolean} [seen] whether a block start has run (only the entry block is lifted without it)
- * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: object[]} | null}
+ * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: {rip: number, insn: object}[]} | null}
  *   the module (importing memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
  *   `m.lo` and `m.hi` (the address range), i32 globals `m.marks` (the byte offset of lo's page in the
  *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget)`),
  *   a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
- *   unhandled instructions blocks stopped before; only `stops` when the entry's first instruction is
+ *   unhandled instructions blocks stopped before ({rip, insn}); only `stops` when the entry's first instruction is
  *   unhandled, and null when nothing can be fetched
  */
 export function liftRegion(entry, fetch, seen = () => false) {
@@ -104,7 +104,7 @@ export function liftRegion(entry, fetch, seen = () => false) {
     const rip = queue.shift();
     if (index.has(rip)) continue;
     const b = liftBlock(rip, fetch, Math.min(MAX_BLOCK, MAX_REGION - total));
-    if (b?.stop) stops.push(b.stop);
+    if (b?.stop) stops.push({ rip: b.stopAt, insn: b.stop });
     if (!b?.count) { if (!blocks.length) return b && { stops }; continue; }
     index.set(rip, blocks.length);
     blocks.push(b);
@@ -201,10 +201,10 @@ function liftBlock(rip, fetch, max) {
     at += insn.len;
     if (endsBlock(insn)) { last = insn; break; }
   }
-  if (!count) return stop && { count, stop };
+  if (!count) return stop && { count, stop, stopAt: at };
   // Falling out of the last instruction: RIP was set by a control transfer, or is the next instruction.
   if (!last) c.i64Const(at).localSet(RIP);
-  return { rip, len: at - rip, count, code: c, key, stop, targets: last ? targets(last, at) : stop ? [] : [at] };
+  return { rip, len: at - rip, count, code: c, key, stop, stopAt: at, targets: last ? targets(last, at) : stop ? [] : [at] };
 }
 
 /** Where a control transfer ending at `next` may go, when that is known when lifting. */
