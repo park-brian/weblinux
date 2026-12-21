@@ -34,7 +34,7 @@ jobs:
           node tools/verify-run.js --translate --check --threshold 2 --memory pool test/cases.json
       - name: Programs from the runner's distribution (Python, git, perl), translated
         run: node tools/verify-run.js --translate --memory pool test/distro.json
-      - name: Names through the kernel's DNS server, from the runner's resolver
+      - name: Names, HTTPS and git through the kernel's DNS server and the runner's network
         run: node tools/verify-run.js --async --translate --memory pool test/network.json
       - name: Go and Java (the runner's toolchains), translated, with the region check
         run: |
@@ -97,3 +97,5 @@ jobs:
           node tools/build-image.js --from build/${{ matrix.distro }}.tar --out build/${{ matrix.distro }}
       - name: The distribution cases from the image, translated, against Docker
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/distro.json
+      - name: Names, HTTPS and git over the network from the image, against Docker
+        run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/network.json

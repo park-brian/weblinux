@@ -21,7 +21,7 @@
 import { procRoot } from './procfs.js';
 import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
 import { DnsServer, RESOLVER, RESOLV_CONF } from './dns.js';
-import { Socket, Ports, NOWHERE, connectPair, encodeAddress, decodeAddress, isLocal, sourceFor, isSocketNode, S_IFSOCK, QUEUE_BYTES, AF_UNIX, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
+import { Socket, Ports, NOWHERE, connectOut, connectPair, encodeAddress, decodeAddress, isLocal, sourceFor, isSocketNode, S_IFSOCK, QUEUE_BYTES, AF_UNIX, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
 import { SharedPages, fileShared } from '../shared.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
@@ -153,8 +153,11 @@ export class Kernel {
    * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
    * @param {(name: string, type: 'A'|'AAAA') => string[]|null|Promise<string[]|null>} [opts.resolve] name resolution for the guest (dns.js);
    *   without it, only /etc/hosts and the lower filesystem's resolver configuration apply
+   * @param {(address: {family: number, ip: string, port: number}, events: {data(b: Uint8Array): void, end(): void, close(): void}) =>
+   *   Promise<{write(b: Uint8Array): void, end(): void, close(): void}>} [opts.connect] TCP connections that leave the guest
+   *   (sockets.js, connectOut): resolves to the connection once it is made, or rejects with an errno; without it they fail with ENETUNREACH
    */
-  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null }) {
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null, connect = null }) {
     this.recordRoundTrip = recordRoundTrip;
     this.translator = translate === true ? new Translator() : translate || null;
     this.wallClock = now;
@@ -189,6 +192,7 @@ export class Kernel {
     this.futexWaiters = new Map();
     this.unixNames = new Map(); // abstract socket name -> listening or bound socket
     this.ports = new Ports();   // internet sockets, by protocol and port
+    this.connectOut = connect;
     if (resolve) {
       this.ports.bind(new DnsServer(this, resolve), RESOLVER);
       if (!this.fs.walk('/etc', false).node) this.fs.mkdir('/etc', 0o755);
@@ -1999,9 +2003,24 @@ export class Kernel {
 
   sysConnect(fd, addr, len) {
     const so = this.socket(fd);
+    if (so.waiting) { // a blocking connect out, run again until it is made or fails
+      if (so.connecting) return this.block();
+      so.waiting = false;
+      if (so.error) { const e = so.error; so.error = 0; throw errno(e); }
+      return 0;
+    }
+    if (so.connecting) throw errno(E.EALREADY);
     const name = this.address(so, addr, len);
-    if (so.family !== AF_UNIX && !isLocal(name)) throw errno(E.ENETUNREACH);
     if (so.peer && so.type !== SOCK_DGRAM) throw errno(E.EISCONN);
+    if (so.family !== AF_UNIX && !isLocal(name)) {
+      if (!this.connectOut || so.type !== SOCK_STREAM) throw errno(E.ENETUNREACH);
+      this.autobind(so, { ...sourceFor(name), port: 0 });
+      so.remote = name;
+      connectOut(this, so, name, this.connectOut);
+      if (so.flags & O_NONBLOCK) throw errno(E.EINPROGRESS);
+      so.waiting = true;
+      return this.block();
+    }
     const target = this.boundSocket(so, name);
     if (target !== NOWHERE && target.type !== so.type) throw errno(E.EPROTOTYPE);
     this.autobind(so, so.family === AF_UNIX ? null : { ...sourceFor(name), port: 0 });
@@ -2165,7 +2184,7 @@ export class Kernel {
         case SO_ACCEPTCONN: out = u32le(so.backlog ? 1 : 0); break;
         case SO_PROTOCOL: out = u32le(so.family === AF_UNIX ? 0 : so.type === SOCK_STREAM ? 6 : 17); break;
         case SO_DOMAIN: out = u32le(so.family); break;
-        case SO_ERROR: break;
+        case SO_ERROR: out = u32le(so.error); so.error = 0; break;
       }
     } else if (so.family === AF_UNIX || ![0 /* IP */, 6 /* TCP */, 17 /* UDP */, 41 /* IPV6 */].includes(level)) {
       throw errno(E.ENOPROTOOPT);

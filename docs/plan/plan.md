@@ -95,6 +95,43 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 7.3 (2026-12-21)
+
+- **One function out.** The kernel takes `connect(address, events)`
+  from its embedder, as it takes `resolve`. It resolves to the
+  connection (`write`, `end`, `close`) or rejects with an errno, and
+  calls `events.data`, `end` and `close` as bytes and the end arrive. A
+  TCP connect to an address that is not the guest's own goes through
+  it: the socket waits in `connecting` (a blocking connect blocks, a
+  non-blocking one says `EINPROGRESS` and becomes writable, with the
+  result in `SO_ERROR`), then has a `Remote` for its peer, which never
+  fills. The socket's own address there is 10.0.2.15, as in QEMU's user
+  networking. Datagrams out of the guest are still unreachable; DNS is
+  answered inside it (7.2).
+- **Pending work.** An open connection counts as pending, so the run
+  loop waits for the network instead of calling a waiting program
+  deadlocked, and a socket's state changes before the count drops, so
+  the loop sees the result when it wakes.
+- **Embedders.** Node's tools connect with TCP (`tools/lib/connect.js`)
+  in their asynchronous runs. The page connects through a WebSocket relay
+  (`src/linux/relay.js`, the browser's and Node's WebSocket), given as
+  `?relay=URL`; without one, connections out fail as before. The
+  development server is the relay with `--relay`: a small WebSocket
+  server (`tools/lib/websocket.js`, no dependencies) that connects where
+  the guest asked, says "open", and carries bytes both ways, closing
+  with 4000 + errno when it cannot connect. 10.0.2.2 is the server's own
+  machine, as in QEMU.
+- **HTTPS.** The relay carries bytes, so TLS is the guest's: its
+  libraries and certificates. The Debian image now installs
+  `ca-certificates` and both images `curl`.
+- **Checks.** `test/relay.test.js`: Python connects out (blocking,
+  asyncio, refused) through the host directly and through the relay. CI
+  runs `test/network.json` (names, HTTPS from Python and curl,
+  `git ls-remote` and a shallow `git clone` of this repository) from
+  the host and from both images, against native and Docker. The browser
+  check fetches a page from its server through the relay with BusyBox
+  `wget`.
+
 ### Notes from step 7.2 (2026-12-21)
 
 - **A DNS server in the kernel.** `src/linux/dns.js`'s `DnsServer` is
@@ -1310,8 +1347,8 @@ Milestone 7, split after milestone 6 (review below):
 | --- | --- | --- | --- |
 | 7.1 Loopback sockets | `AF_INET` and `AF_INET6` stream and datagram sockets inside the kernel, on the socket of 6.4: ports with ephemeral ones, `127.0.0.0/8`, `::1` and the wildcard addresses, an IPv6 wildcard listener taking IPv4 connections unless `IPV6_V6ONLY`, `sockaddr_in` and `sockaddr_in6` in every call, a non-blocking connect that reports `EINPROGRESS`, and the TCP and IP socket options programs set. A connection anywhere else fails with `ENETUNREACH` until 7.3 | A C test (TCP and UDP over IPv4 and IPv6, dual stack, refused connections, names); Python's `http.server` with `urllib`, and an asyncio TCP echo, from the host and both images | done |
 | 7.2 Name resolution | The kernel answers DNS queries sent to the resolver address it puts in the guest's `/etc/resolv.conf` (UDP and TCP), from a `resolve(name, type)` the embedder gives: DNS over HTTPS in the page, the host's resolver in Node | `getent hosts`, Python's `getaddrinfo` and BusyBox `nslookup` against a resolver stub in tests, and against the real one in CI | done |
-| 7.3 Relay | A connection to any other address goes through a `connect(host, port)` the embedder gives, as a byte stream: a WebSocket to the relay in the page (the development server has one, with an allow list), a TCP socket in Node. Connecting blocks in the asynchronous loop | `curl` and `git clone` over HTTPS from the images in CI through the development server's relay; the browser check fetches a page through it | next |
-| 7.4 Persistent overlay | Writes to an image's files go to an overlay in origin-private storage (copy-up on first write, whiteouts for deletions, metadata changes), read back after a reload; a page setting clears it | The browser check writes, renames and deletes files, reloads, and sees the changes; a reset clears them | planned |
+| 7.3 Relay | A connection to any other address goes through a `connect(host, port)` the embedder gives, as a byte stream: a WebSocket to the relay in the page (the development server has one, with an allow list), a TCP socket in Node. Connecting blocks in the asynchronous loop | `curl` and `git clone` over HTTPS from the images in CI through the development server's relay; the browser check fetches a page through it | done |
+| 7.4 Persistent overlay | Writes to an image's files go to an overlay in origin-private storage (copy-up on first write, whiteouts for deletions, metadata changes), read back after a reload; a page setting clears it | The browser check writes, renames and deletes files, reloads, and sees the changes; a reset clears them | next |
 | 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | planned |
 
 ## Open items outside the steps
@@ -1375,3 +1412,4 @@ Milestone 7, split after milestone 6 (review below):
 | 2026-12-21 | 6.9 | 37 | Translated loads and stores check page permissions in every address space, with checks a block has proved skipped: gzip 7 percent slower, and guard pages, read-only pages and unmapped holes fault translated as natively. Milestone 6 is done |
 | 2026-12-21 | 7.1 | 38 | Internet sockets inside the guest: TCP and UDP over IPv4 and IPv6 loopback, with dual stack; Python's http.server, asyncio TCP and UDP run from the host and the images |
 | 2026-12-21 | 7.2 | 39 | A DNS server in the kernel answers the guest from DNS over HTTPS in the page and the host's resolver in Node; `sendmmsg` and `recvmmsg` |
+| 2026-12-21 | 7.3 | 40 | TCP out of the guest through the embedder: the host's network in Node, a WebSocket relay in the development server for the page; HTTPS, curl and git clone from the host and both images in CI |

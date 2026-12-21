@@ -4,7 +4,9 @@
 // abstract namespace; descriptors travel with SCM_RIGHTS. Internet ones
 // (AF_INET, AF_INET6; step 7.1) are the same objects with addresses and
 // ports for names (Ports), for streams (TCP) and datagrams (UDP) between
-// the guest's own loopback addresses.
+// the guest's own loopback addresses; a stream to any other address
+// (step 7.3) has a Remote for its peer, which passes bytes to and from a
+// connection the embedder makes.
 //
 // Data goes into the peer's queue of messages: { data, fds, from }. A
 // stream reads across message boundaries (descriptors come with the first
@@ -13,7 +15,7 @@
 // select and epoll see sockets like any other descriptor.
 
 import * as E from './errno.js';
-import { OpenFile, BLOCK, errno, O_NONBLOCK, POLLIN, POLLOUT, POLLHUP, S_IFMT } from './files.js';
+import { OpenFile, BLOCK, errno, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP, S_IFMT } from './files.js';
 
 export const AF_UNIX = 1, AF_INET = 2, AF_INET6 = 10;
 export const SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_SEQPACKET = 5;
@@ -34,6 +36,9 @@ export class Socket extends OpenFile {
     this.name = null;     // bound address: a path, or '\0' and an abstract name; an internet address
     this.remote = null;   // an internet socket's peer address
     this.v6only = false;  // IPV6_V6ONLY
+    this.connecting = null; // a connection leaving the guest, until it is made or fails
+    this.waiting = false;   // a blocking connect() waits for it
+    this.error = 0;         // SO_ERROR: why such a connection failed
     this.backlog = null;  // listening: sockets connected and not yet accepted
     this.readShut = false;
     this.writeShut = false;
@@ -128,8 +133,18 @@ export class Socket extends OpenFile {
   read(k, len) { return this.recv(len, 0).data; }
   write(k, bytes) { return this.send(bytes, [], 0); }
 
+  /** Bytes from a Remote peer, queued whatever the queue holds: the network does not wait. */
+  arrive(data) {
+    if (this.readShut) return;
+    this.queue.push({ data, fds: [], from: null });
+    this.queued += data.length;
+    this.k.changed();
+  }
+
   poll() {
     if (this.backlog) return this.backlog.length ? POLLIN : 0;
+    if (this.connecting) return 0;
+    if (this.error) return POLLOUT | POLLERR | POLLHUP;
     const dead = this.peer?.dead, eof = dead || this.peerShut || this.readShut;
     let r = 0;
     if (this.queue.length || eof) r |= POLLIN;
@@ -150,6 +165,7 @@ export class Socket extends OpenFile {
 
   release(k) {
     this.dead = true;
+    if (this.peer instanceof Remote) this.peer.close();
     for (const m of this.queue) for (const d of m.fds) if (--d.refs === 0) d.release(k);
     this.queue = [];
     for (const s of this.backlog ?? []) s.release(k);
@@ -158,6 +174,62 @@ export class Socket extends OpenFile {
     else if (this.name && this.node?.socket === this) this.node.socket = null;
     k.changed();
   }
+}
+
+/**
+ * The far end of a stream that leaves the guest (step 7.3): what the
+ * socket sends goes to `link`, the connection the embedder's connect()
+ * made, and what arrives on it goes to the socket. It never fills, so the
+ * socket can always write. While it is open the kernel counts it as
+ * pending work: the host may still deliver to it.
+ */
+export class Remote {
+  constructor(k, so) {
+    this.k = k;
+    this.link = null;
+    this.name = so.remote;
+    this.queued = 0;
+    this.dead = false;
+    k.pending++;
+  }
+  deliver(msg) { this.link?.write(msg.data); return true; }
+  /** The socket's shutdown(SHUT_WR). */
+  set peerShut(v) { if (v) this.link?.end(); }
+  /** The connection ended, or the socket did. */
+  close() {
+    if (this.dead) return;
+    this.dead = true;
+    this.link?.close();
+    this.k.pending--;
+    this.k.changed();
+  }
+}
+
+/**
+ * Connect stream socket `so` to `a`, outside the guest, through
+ * `connect(address, events)` (Kernel's opts.connect). The socket waits in
+ * `connecting` until the connection is made, then has a Remote for its
+ * peer, or fails, with the errno in `error`.
+ */
+export function connectOut(k, so, a, connect) {
+  const state = so.connecting = {};
+  const remote = new Remote(k, so);
+  const events = {
+    data: (b) => so.arrive(b),
+    end: () => { so.peerShut = true; k.changed(); },
+    close: () => remote.close(),
+  };
+  // The socket's state changes before the pending count drops, so the run loop sees the result.
+  const done = () => { if (so.connecting === state) so.connecting = null; k.changed(); };
+  Promise.resolve().then(() => connect(unmapped(a), events)).then((link) => {
+    remote.link = link;
+    done();
+    if (so.dead) remote.close(); else so.peer = remote;
+  }, (e) => {
+    so.error = typeof e === 'number' ? e : E.ECONNREFUSED;
+    done();
+    remote.close();
+  });
 }
 
 /** A connected pair (socketpair, or connect and accept). */
@@ -240,8 +312,13 @@ export function isLocal(a) {
   return isAny(a) || (a.family === AF_INET ? a.ip.startsWith('127.') : a.ip === '0:0:0:0:0:0:0:1');
 }
 
-/** The address a connection to local address `a` comes from: `a`, or loopback for a wildcard. */
+/**
+ * The address a connection to `a` comes from: for a local address, `a`
+ * itself or loopback for a wildcard; for one outside, the guest's own
+ * address there (QEMU's user networking's, which programs may recognise).
+ */
 export function sourceFor(a) {
+  if (!isLocal(a)) return { ...a, ip: a.family === AF_INET ? '10.0.2.15' : 'fec0:0:0:0:0:0:0:15' };
   return isAny(a) ? { ...a, ip: a.family === AF_INET ? '127.0.0.1' : '0:0:0:0:0:0:0:1' } : { ...a };
 }
 

@@ -1,4 +1,8 @@
 [
   {"name": "python getaddrinfo", "argv": ["/usr/bin/python3", "-c", "import socket\nprint(sorted({a[0].name for a in socket.getaddrinfo('github.com', 443, type=socket.SOCK_STREAM)}) != [])\ntry: socket.getaddrinfo('no-such-host.invalid', 80)\nexcept socket.gaierror as e: print('not found', e.errno == socket.EAI_NONAME)"]},
-  {"name": "getent hosts", "argv": ["/bin/sh", "-c", "getent ahostsv4 github.com | grep -c STREAM | sed 's/[1-9][0-9]*/some/'; getent hosts no-such-host.invalid; echo $?"]}
+  {"name": "getent hosts", "argv": ["/bin/sh", "-c", "getent ahostsv4 github.com | grep -c STREAM | sed 's/[1-9][0-9]*/some/'; getent hosts no-such-host.invalid; echo $?"]},
+  {"name": "python https", "argv": ["/usr/bin/python3", "-c", "import urllib.request\nr = urllib.request.urlopen('https://github.com/park-brian/weblinux', timeout=60)\nprint(r.status, b'weblinux' in r.read())"], "maxInstructions": 3000000000},
+  {"name": "curl https", "argv": ["/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}\\n", "https://github.com/park-brian/weblinux"], "maxInstructions": 3000000000},
+  {"name": "git ls-remote", "argv": ["/bin/sh", "-c", "git ls-remote https://github.com/park-brian/weblinux refs/heads/main | wc -l"], "maxInstructions": 3000000000},
+  {"name": "git clone", "argv": ["/bin/sh", "-c", "git clone -q --depth 1 https://github.com/park-brian/weblinux w && test -f w/README.md && echo cloned"], "tmpdir": true, "maxInstructions": 6000000000}
 ]

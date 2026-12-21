@@ -1,7 +1,7 @@
 // The engine worker: loads the image, runs the shell on a terminal and
 // passes bytes to and from the page.
 //
-// Messages in:  {type: 'start', image: URL, translate, rows, cols}, {type: 'input', data: string},
+// Messages in:  {type: 'start', image: URL, translate, relay (a ws: URL, or null), rows, cols}, {type: 'input', data: string},
 //               {type: 'resize', rows, cols}
 // Messages out: {type: 'output', data: Uint8Array}, {type: 'status', text},
 //               {type: 'stats', instructions, translated, ms (spent running guest code),
@@ -12,6 +12,7 @@
 import { startShell } from '../src/shell.js';
 import { ImageFS } from '../src/linux/imagefs.js';
 import { dohResolver } from '../src/linux/dns.js';
+import { relayConnector } from '../src/linux/relay.js';
 import { Translator } from '../src/translate.js';
 import { translatorVersion, openTranslationCache, loadPrebuilt } from './translation-cache.js';
 
@@ -34,8 +35,8 @@ self.onmessage = async ({ data: m }) => {
         atPrompt = () => loadPrebuilt(m.image, version).then((n) => { prebuilt = n; }, warn);
       }
       const translate = m.translate && new Translator({ onLift: cache?.onLift });
-      // Names resolve through DNS over HTTPS (src/linux/dns.js).
-      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), output: (b) => self.postMessage({ type: 'output', data: b }) });
+      // Names resolve through DNS over HTTPS (src/linux/dns.js); connections go out through the relay, if there is one.
+      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), connect: m.relay ? relayConnector(m.relay) : null, output: (b) => self.postMessage({ type: 'output', data: b }) });
     } catch (e) {
       self.postMessage({ type: 'status', text: `cannot load ${m.image}: ${e.message}` });
       return;
