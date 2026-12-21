@@ -92,3 +92,10 @@ test('v128', async () => {
 test('Code chains standalone', () => {
   assert.deepEqual(new Code().i32Const(-1).op(OP.drop).b, [0x41, 0x7f, 0x1a]);
 });
+
+test('function names go in the name section', () => {
+  const m = new Module();
+  m.funcName(m.func(m.type([], []), [], () => {}), 'f');
+  const [names] = WebAssembly.Module.customSections(new WebAssembly.Module(m.bytes()), 'name');
+  assert.deepEqual([...new Uint8Array(names)], [1, 4, 1, 0, 1, 0x66]); // function names: one, index 0, "f"
+});

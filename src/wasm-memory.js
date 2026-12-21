@@ -34,6 +34,7 @@
 
 import { Memory, PAGE_SIZE } from './memory.js';
 import { RUNTIME } from './x86/record.js';
+import { Module, OP } from './wasm/encode.js';
 
 export const BIAS = 0x10000;
 export const RUNTIME_AREA = 2 << 20;
@@ -45,12 +46,40 @@ const PROT_NONE = 0;
 /** Bit of a page's byte in the runtime area's permission table: the page holds decoded instructions. */
 export const CODE_MARK = 0x80;
 
+/**
+ * held(at, end): the first page at or after byte `at` and before `end` (both
+ * page aligned) with a byte that is not zero, else `end`. A scan in
+ * WebAssembly, 64 bytes a step, is about six times faster than one in
+ * JavaScript, and release, fork and swaps scan every mapped page.
+ */
+const HELD = (() => {
+  const m = new Module();
+  m.importMemory('m', 'mem', { min: 0, max: MAX_WASM_PAGES });
+  m.func(m.type(['i32', 'i32'], ['i32']), ['i32'], (c) => {
+    const at = 0, end = 1, pageEnd = 2;
+    const load = (offset) => c.localGet(at).simd('v128_load', offset);
+    c.loop() // pages
+      .localGet(at).localGet(end).op(OP.i32_ge_u).if().localGet(end).return().end()
+      .localGet(at).i32Const(PAGE_SIZE).op(OP.i32_add).localSet(pageEnd)
+      .loop(); // 64 bytes at a time
+    load(0); load(16); c.simd('v128_or'); load(32); load(48); c.simd('v128_or').simd('v128_or').simd('v128_any_true');
+    c.if().localGet(at).i32Const(-PAGE_SIZE).op(OP.i32_and).return().end()
+      .localGet(at).i32Const(64).op(OP.i32_add).localTee(at).localGet(pageEnd).op(OP.i32_lt_u).brIf(0)
+      .end()
+      .br(0)
+      .end()
+      .op(OP.unreachable);
+  });
+  m.export('held', 'func', 0).funcName(0, 'held');
+  return new WebAssembly.Module(new Uint8Array(m.bytes()));
+})();
+
 /** One WebAssembly.Memory and the address spaces in its slots. */
 class Space {
   constructor(slots) {
     this.wasm = new WebAssembly.Memory({ initial: 256, maximum: MAX_WASM_PAGES }); // 16 MB to start
+    this.scan = new WebAssembly.Instance(HELD, { m: { mem: this.wasm } }).exports.held;
     this.u8 = new Uint8Array(this.wasm.buffer);
-    this.i32 = new Int32Array(this.wasm.buffer);
     this.tenants = Array.from({ length: slots }, () => new Set()); // slot -> its address spaces
     this.resident = new Array(slots).fill(null);                   // slot -> the one whose pages are in it
   }
@@ -62,20 +91,15 @@ class Space {
     const want = Math.min(MAX_WASM_PAGES, Math.max(Math.ceil(end / WASM_PAGE), pages * 2));
     this.wasm.grow(want - pages);
     this.u8 = new Uint8Array(this.wasm.buffer);
-    this.i32 = new Int32Array(this.wasm.buffer);
     for (const m of this.resident) if (m) m.lastPageNo = -1;
   }
 
   get empty() { return this.tenants.every((t) => !t.size); }
 
-  /** Whether the page at byte `host` is all zero (or beyond the memory's end). */
-  zeroPage(host) {
-    if (host >= this.u8.length) return true;
-    const w = this.i32;
-    for (let i = host >> 2, end = i + PAGE_SIZE / 4; i < end; i += 8) {
-      if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7]) return false;
-    }
-    return true;
+  /** Call fn(host) for each page in bytes [start, end) that is not all zero (pages past the memory's end are). */
+  eachHeld(start, end, fn) {
+    end = Math.min(end, this.u8.length);
+    for (let host = start; (host = this.scan(host, end) >>> 0) < end; host += PAGE_SIZE) fn(host);
   }
 }
 
@@ -232,13 +256,7 @@ export class WasmMemory extends Memory {
 
   /** Call fn(pageNo, hostOffset) for every mapped page that is not zero, while resident. */
   eachHeld(fn) {
-    const sp = this.space;
-    for (const v of this.vmas) {
-      for (let a = v.start; a < v.end; a += PAGE_SIZE) {
-        const host = a - BIAS;
-        if (!sp.zeroPage(host)) fn(a / PAGE_SIZE, host);
-      }
-    }
+    for (const v of this.vmas) this.space.eachHeld(v.start - BIAS, v.end - BIAS, (host) => fn((host + BIAS) / PAGE_SIZE, host));
   }
 
   /** Grow the memory to cover every accessible mapping, so its pages are always present. */
@@ -375,11 +393,7 @@ export class WasmMemory extends Memory {
   dropPages(first, last) {
     if (!this.resident) return super.dropPages(first, last);
     const sp = this.space;
-    last = Math.min(last, Math.ceil((sp.u8.length + BIAS) / PAGE_SIZE));
-    for (let no = first; no < last; no++) {
-      const host = no * PAGE_SIZE - BIAS;
-      if (!sp.zeroPage(host)) sp.u8.fill(0, host, host + PAGE_SIZE);
-    }
+    sp.eachHeld(first * PAGE_SIZE - BIAS, last * PAGE_SIZE - BIAS, (host) => sp.u8.fill(0, host, host + PAGE_SIZE));
   }
 
   /** The pages of `from` (any back end) copied in. */

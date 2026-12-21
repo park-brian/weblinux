@@ -8,7 +8,7 @@
 // missing one.
 
 import { decode, MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
-import { Fault, PROT_EXEC, PROT_WRITE, PAGE_SIZE } from '../memory.js';
+import { Fault, PROT_EXEC, PROT_READ, PROT_WRITE, PAGE_SIZE } from '../memory.js';
 import { execSSE } from './sse.js';
 import { X87 } from './x87.js';
 
@@ -58,6 +58,21 @@ export function opcodeKey(insn) {
 const GROUP_OPCODES = new Set(['0:128', '0:129', '0:131', '0:192', '0:193', '0:208', '0:209', '0:210', '0:211', '0:246', '0:247', '0:254', '0:255', '0:143', '0:198', '0:199',
   '1:0', '1:1', '1:24', '1:113', '1:114', '1:115', '1:174', '1:186', '1:199',
   ...[0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf].map((o) => `0:${o}`)]);
+
+/**
+ * Decoded instructions by address, shared by every address space: a process
+ * that fetches the same bytes at the same address (every BusyBox applet runs
+ * much of the same code) takes the decoding, and what the translator keeps on
+ * it, from the last one. The bytes are checked on every first fetch.
+ */
+const decoded = new Map();
+
+/** Whether the first n bytes of buf begin with `bytes`. */
+function startsWith(buf, n, bytes) {
+  if (bytes.length > n) return false;
+  for (let i = 0; i < bytes.length; i++) if (buf[i] !== bytes[i]) return false;
+  return true;
+}
 
 export class CPU {
   /**
@@ -112,16 +127,23 @@ export class CPU {
     const buf = this.tmp;
     let n = 0;
     try {
-      for (; n < 15; n++) buf[n] = this.mem.pageData(rip + n, PROT_EXEC)[(rip + n) & (PAGE_SIZE - 1)];
+      for (; n < 15;) {
+        const d = this.mem.pageData(rip + n, PROT_EXEC);
+        for (let i = (rip + n) & (PAGE_SIZE - 1); i < PAGE_SIZE && n < 15; i++) buf[n++] = d[i];
+      }
     } catch (e) {
       if (n === 0) throw new Fault('SIGSEGV', rip, `instruction fetch from 0x${rip.toString(16)}`);
     }
-    insn = decode(buf, 0, n);
-    if (insn.invalid) {
-      if (insn.len >= n && n < 15) throw new Fault('SIGSEGV', rip + n, `instruction at 0x${rip.toString(16)} runs into an unmapped page`);
-      throw new Fault('SIGILL', rip, `invalid instruction at 0x${rip.toString(16)}`);
+    insn = decoded.get(rip);
+    if (!insn || !startsWith(buf, n, insn.bytes)) {
+      insn = decode(buf, 0, n);
+      if (insn.invalid) {
+        if (insn.len >= n && n < 15) throw new Fault('SIGSEGV', rip + n, `instruction at 0x${rip.toString(16)} runs into an unmapped page`);
+        throw new Fault('SIGILL', rip, `invalid instruction at 0x${rip.toString(16)}`);
+      }
+      insn.bytes = buf.slice(0, insn.len);
+      decoded.set(rip, insn);
     }
-    insn.bytes = buf.slice(0, insn.len);
     this.mem.addCode(rip, insn);
     return insn;
   }
@@ -377,7 +399,7 @@ export class CPU {
     const rep = insn.rep;
     // With a 0x67 prefix, rcx, rsi and rdi are used and updated as 32-bit registers.
     const am = insn.adsize ? 0xffffffffn : M64;
-    const adv = (n) => { this.r[n] = insn.adsize ? (this.r[n] + step) & am : (this.r[n] + step) & M64; };
+    const adv = (n) => { this.r[n] = (this.r[n] + step) & am; };
     const src = () => this.addr((insn.seg === 'fs' ? this.fsBase : insn.seg === 'gs' ? this.gsBase : 0n) + (this.r[RSI] & am));
     const dst = () => this.addr(this.r[RDI] & am);
     const once = () => {
@@ -392,8 +414,11 @@ export class CPU {
     if (!rep) { once(); return; }
     // Run the whole repetition here. Each iteration commits before the next
     // can fault, so a fault part-way leaves rcx/rsi/rdi exact and rip at the
-    // instruction, which restarts it, as on hardware.
+    // instruction, which restarts it, as on hardware. Upward movs and stos
+    // go a page at a time.
+    const paged = !(this.flags & DF) && (op <= 0xa5 || op <= 0xab && op >= 0xaa);
     while ((this.r[RCX] & am) !== 0n) {
+      if (paged && this.repPage(insn, size, am)) continue;
       const kind = once();
       this.r[RCX] = (this.r[RCX] - 1n) & am;
       if (kind === 'cmp') {
@@ -402,6 +427,44 @@ export class CPU {
         if (rep === 0xf2 && zf) break;
       }
     }
+  }
+
+  /**
+   * The elements of an upward rep movs or rep stos up to the first page end
+   * of its source or destination, with the same stores in the same order as
+   * one at a time (so an overlapping copy repeats bytes, as on hardware),
+   * and rcx, rsi and rdi updated after them. False, with nothing done, if
+   * the next element straddles a page end.
+   */
+  repPage(insn, size, am) {
+    const movs = insn.opcode <= 0xa5;
+    const d = this.addr(this.r[RDI] & am);
+    const s = movs ? this.addr((insn.seg === 'fs' ? this.fsBase : insn.seg === 'gs' ? this.gsBase : 0n) + (this.r[RSI] & am)) : 0;
+    const room = (a) => Math.floor((PAGE_SIZE - (a & (PAGE_SIZE - 1))) / size);
+    const n = Math.min(Number(this.r[RCX] & am), room(d), movs ? room(s) : Infinity);
+    if (n === 0) return false;
+    const from = movs ? this.mem.pageData(s, PROT_READ) : null;
+    const to = this.mem.storePage(d);
+    let i = s & (PAGE_SIZE - 1), o = d & (PAGE_SIZE - 1);
+    const end = o + n * size;
+    if (!movs) {
+      const v = this.r[RAX];
+      if (size === 1) to.fill(Number(v & 0xffn), o, end);
+      else for (let j = 0; j < size; j++) { const b = Number((v >> BigInt(8 * j)) & 0xffn); for (let k = o + j; k < end; k += size) to[k] = b; }
+    } else if (size === 1) {
+      while (o < end) to[o++] = from[i++];
+    } else {
+      const t = this.tmp;
+      for (; o < end; i += size, o += size) {
+        for (let j = 0; j < size; j++) t[j] = from[i + j];
+        for (let j = 0; j < size; j++) to[o + j] = t[j];
+      }
+    }
+    const step = BigInt(n * size);
+    this.r[RCX] = (this.r[RCX] - BigInt(n)) & am;
+    this.r[RDI] = (this.r[RDI] + step) & am;
+    if (movs) this.r[RSI] = (this.r[RSI] + step) & am;
+    return true;
   }
 
   // ---- SSE helpers ----

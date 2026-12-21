@@ -3,17 +3,18 @@
 //
 //   node tools/bench.js [--busybox PATH] [--runs N] [--json FILE]
 //
-// Each workload runs on the WebAssembly memory back end, once with the
-// interpreter alone and once with translation on, and must give the same
-// output both ways. The best of N runs is reported, and where the time of
-// one more translated run goes, from a CPU profile (step 4.3): translated
-// code, the interpreter, translation (lifting and compiling), the kernel,
-// guest memory, garbage collection, and the rest (host files, the runtime).
+// Each workload runs on the WebAssembly memory back end, from a memory pool
+// as in the shell, once with the interpreter alone and once with
+// translation on, and must give the same output both ways. The best of N
+// runs is reported, and where the time of N more translated runs goes, from
+// a CPU profile (step 4.3): translated code, the interpreter, translation
+// (lifting and compiling), the kernel, guest memory, garbage collection, and
+// the rest (host files, the runtime).
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { Session } from 'node:inspector/promises';
 import { runProgram } from '../src/run.js';
-import { WasmMemory } from '../src/wasm-memory.js';
+import { MemoryPool } from '../src/wasm-memory.js';
 import { HostFS } from './lib/hostfs.js';
 import { ENV } from './lib/cases.js';
 
@@ -35,11 +36,12 @@ const WORKLOADS = [
 ];
 
 const fs = new HostFS('/', 256 << 20);
+const pool = new MemoryPool();
 
 function once(w, translate) {
   const t0 = performance.now();
   const r = runProgram({ path: w.argv[0], argv: w.argv, env: ENV, fs, cwd: '/tmp', stdin: w.stdin ?? new Uint8Array(0),
-    createMemory: () => new WasmMemory(), translate, maxInstructions: 1e10 });
+    createMemory: (o) => pool.create(o), translate, maxInstructions: 1e10 });
   const ms = performance.now() - t0;
   if (r.status !== 0) throw new Error(`${w.name}: exit ${r.status ?? r.signal} ${r.error ?? ''}`);
   return { ms, insns: r.instructions, translated: r.translated?.insns ?? 0, out: Buffer.from(r.stdout).toString('latin1') };
@@ -55,6 +57,7 @@ function best(w, translate) {
 const PARTS = ['translated', 'interpreter', 'translation', 'kernel', 'memory', 'gc', 'other'];
 function part({ functionName: f, url }) {
   if (url === 'node:inspector' || f === '(idle)') return null; // the profiler's own calls
+  if (f === 'held') return 'memory'; // wasm-memory.js's scan for pages in use
   if (f.startsWith('wasm-function') || f === 'js-to-wasm') return 'translated';
   if (f === 'Module' || f === 'Instance' || /\/src\/(translate|x86\/lift|wasm\/)/.test(url)) return 'translation';
   if (/\/src\/x86\//.test(url)) return 'interpreter';
@@ -68,10 +71,10 @@ const session = new Session();
 session.connect();
 await session.post('Profiler.enable');
 await session.post('Profiler.setSamplingInterval', { interval: 100 });
-/** The share of one translated run's time in each part. */
+/** The share of N translated runs' time in each part. */
 async function split(w) {
   await session.post('Profiler.start');
-  once(w, true);
+  for (let i = 0; i < opt.runs; i++) once(w, true);
   const { profile } = await session.post('Profiler.stop');
   const nodes = new Map(profile.nodes.map((n) => [n.id, part(n.callFrame)]));
   const ms = Object.fromEntries(PARTS.map((p) => [p, 0]));

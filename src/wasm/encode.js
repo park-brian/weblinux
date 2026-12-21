@@ -186,6 +186,7 @@ export class Module {
     this.elems = [];
     this.datas = [];
     this.start = null;
+    this.names = []; // [function index, name], for profiles
     this.counts = { func: 0, table: 0, memory: 0, global: 0 };
   }
 
@@ -230,6 +231,9 @@ export class Module {
     this.globals.push([valtype(type), mutable ? 1 : 0, ...c.b, 0x0b]);
     return this.counts.global++;
   }
+
+  /** Name function `index` in the name section, as profilers show it. */
+  funcName(index, s) { this.names.push([index, s]); return this; }
 
   export(field, kind, index) { this.exports.push([...name(field), KIND[kind], ...uleb(index)]); return this; }
 
@@ -281,6 +285,11 @@ export class Module {
       return push(push(push(body, head), f.code.b), [0x0b]);
     });
     section(11, this.datas);
+    if (this.names.length) {
+      const sub = vec(this.names, ([i, s]) => [...uleb(i), ...name(s)]);
+      const body = [...name('name'), 1, ...uleb(sub.length), ...sub];
+      out.push(0, ...uleb(body.length), ...body);
+    }
     return new Uint8Array(out);
   }
 }
