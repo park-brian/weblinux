@@ -15,6 +15,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runProgram, runProgramAsync } from '../src/run.js';
+import { hostResolve } from './lib/resolve.js';
 import { ImageFS } from '../src/linux/imagefs.js';
 import { Kernel } from '../src/linux/kernel.js';
 import { Engine } from '../src/engine.js';
@@ -43,7 +44,7 @@ else batch();
 
 /** A terminal session through the asynchronous run loop, as in the browser. */
 async function interactive() {
-  const k = new Kernel({ fs, cwd });
+  const k = new Kernel({ fs, cwd, resolve: hostResolve });
   const term = k.createTty((b) => process.stdout.write(b));
   term.resize(process.stdout.rows ?? 24, process.stdout.columns ?? 80);
   k.onCrash = (report) => process.stderr.write(`\r\n[wl] ${report.text.replace(/\n/g, '\r\n')}\r\n`);
@@ -61,7 +62,8 @@ let stdin = new Uint8Array(0);
 if (!process.stdin.isTTY) { try { stdin = new Uint8Array(readFileSync(0)); } catch { /* no readable stdin */ } }
 const t0 = performance.now();
 // An image's files are fetched as they are read, which needs the asynchronous loop.
-const r = await (image ? runProgramAsync : runProgram)({ path, argv: args, stdin, trace, env, fs, cwd });
+// Names resolve through the host only in the asynchronous loop, which can wait for an answer.
+const r = await (image ? runProgramAsync : runProgram)({ path, argv: args, stdin, trace, env, fs, cwd, resolve: image ? hostResolve : null });
 const ms = performance.now() - t0;
 process.stdout.write(r.stdout);
 process.stderr.write(r.stderr);

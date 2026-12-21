@@ -11,6 +11,7 @@
 
 import { startShell } from '../src/shell.js';
 import { ImageFS } from '../src/linux/imagefs.js';
+import { dohResolver } from '../src/linux/dns.js';
 import { Translator } from '../src/translate.js';
 import { translatorVersion, openTranslationCache, loadPrebuilt } from './translation-cache.js';
 
@@ -33,7 +34,8 @@ self.onmessage = async ({ data: m }) => {
         atPrompt = () => loadPrebuilt(m.image, version).then((n) => { prebuilt = n; }, warn);
       }
       const translate = m.translate && new Translator({ onLift: cache?.onLift });
-      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, output: (b) => self.postMessage({ type: 'output', data: b }) });
+      // Names resolve through DNS over HTTPS (src/linux/dns.js).
+      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), output: (b) => self.postMessage({ type: 'output', data: b }) });
     } catch (e) {
       self.postMessage({ type: 'status', text: `cannot load ${m.image}: ${e.message}` });
       return;

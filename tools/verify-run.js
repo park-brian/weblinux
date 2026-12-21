@@ -19,6 +19,7 @@
 //                            small WebAssembly memories between processes, to test sharing
 //   --async                  run through the asynchronous run loop (engine.js), with
 //                            standard input arriving after the program starts
+//                            and names resolved by the host (linux/dns.js); network cases need it
 //   --translate              run hot blocks as WebAssembly (step 3.4); implies --memory wasm
 //                            unless pool is given
 //   --check                  with --translate, also run the first 4 entries of every region in the
@@ -43,6 +44,7 @@ import { spawnSync, fork } from 'node:child_process';
 import { join } from 'node:path';
 import { cpus } from 'node:os';
 import { runProgram, runProgramAsync } from '../src/run.js';
+import { hostResolve } from './lib/resolve.js';
 import { Source } from '../src/linux/files.js';
 import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
 import { Translator } from '../src/translate.js';
@@ -199,7 +201,7 @@ function worker() {
         const src = new Source(new Uint8Array(0), { open: true });
         const half = stdin.length >> 1;
         setTimeout(() => { src.push(stdin.subarray(0, half)); setTimeout(() => { src.push(stdin.subarray(half)); src.end(); }, 1); }, 1);
-        r = await runProgramAsync({ ...opts, stdin: src });
+        r = await runProgramAsync({ ...opts, stdin: src, resolve: hostResolve }); // names from the host's resolver
       } else r = runProgram(opts);
       emu = { status: r.status, signal: r.signal, stdout: latin1(r.stdout), stderr: latin1(r.stderr), error: r.error,
         unimplemented: r.unimplemented, unknownSyscalls: r.unknownSyscalls, instructions: r.instructions, translated: r.translated?.insns ?? 0, timedOut: r.timedOut,

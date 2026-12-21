@@ -18,6 +18,7 @@ import { Engine } from './engine.js';
  * @param {number} [opts.maxInstructions] stop with a timeout after this many, over all processes
  * @param {number} [opts.maxOutput] bytes of stdout and stderr together before the run is killed
  * @param {boolean} [opts.trace] record system calls
+ * @param {Function} [opts.resolve] name resolution for the guest (Kernel, dns.js); one that returns promises needs runProgramAsync
  * @param {(opts: {low?: boolean, exe?: string}) => import('./memory.js').Memory} [opts.createMemory] makes an address space (sparse by default); `low` asks for one that can hold a non-PIE executable, `exe` names the program it is for
  * @returns {{status: number|null, signal: string|null, stdout: Uint8Array, stderr: Uint8Array,
  *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean,
@@ -60,10 +61,10 @@ export async function runProgramAsync(opts) {
 
 /** Set up a kernel for the program; the caller spawns it (`spawn`) and passes the process to began(). */
 function start(opts) {
-  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxOutput = 16 << 20, trace = false, now, createMemory, recordRoundTrip, translate } = opts;
+  const { path, argv = [path], env = [], stdin, fs, cwd = '/', maxOutput = 16 << 20, trace = false, now, createMemory, recordRoundTrip, translate, resolve } = opts;
   const out = { 1: [], 2: [] };
   let outBytes = 0;
-  const kernel = new Kernel({ fs, stdin, cwd, trace, now, createMemory, recordRoundTrip, translate, output: (fd, b) => {
+  const kernel = new Kernel({ fs, stdin, cwd, trace, now, createMemory, recordRoundTrip, translate, resolve, output: (fd, b) => {
     outBytes += b.length;
     if (outBytes > maxOutput) throw new Fault('SIGXFSZ', null, `output limit of ${maxOutput} bytes exceeded`);
     out[fd].push(b);

@@ -1,0 +1,4 @@
+[
+  {"name": "python getaddrinfo", "argv": ["/usr/bin/python3", "-c", "import socket\nprint(sorted({a[0].name for a in socket.getaddrinfo('github.com', 443, type=socket.SOCK_STREAM)}) != [])\ntry: socket.getaddrinfo('no-such-host.invalid', 80)\nexcept socket.gaierror as e: print('not found', e.errno == socket.EAI_NONAME)"]},
+  {"name": "getent hosts", "argv": ["/bin/sh", "-c", "getent ahostsv4 github.com | grep -c STREAM | sed 's/[1-9][0-9]*/some/'; getent hosts no-such-host.invalid; echo $?"]}
+]
