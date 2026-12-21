@@ -20,7 +20,7 @@
 
 import { procRoot } from './procfs.js';
 import { Epoll, EventFd, TimerFd, SignalFd, wakeAt } from './events.js';
-import { UnixSocket, connectPair, encodeAddress, decodeAddress, isSocketNode, S_IFSOCK, QUEUE_BYTES, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
+import { Socket, Ports, NOWHERE, connectPair, encodeAddress, decodeAddress, isLocal, sourceFor, isSocketNode, S_IFSOCK, QUEUE_BYTES, AF_UNIX, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET } from './sockets.js';
 import { SharedPages, fileShared } from '../shared.js';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC, PAGE_SIZE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
@@ -185,6 +185,7 @@ export class Kernel {
     this.unknown = new Map(); // syscall number -> count
     this.futexWaiters = new Map();
     this.unixNames = new Map(); // abstract socket name -> listening or bound socket
+    this.ports = new Ports();   // internet sockets, by protocol and port
     this.boot = this.now();
     /** Called on every change that may unblock a task (the engine's wake). */
     this.onChange = null;
@@ -936,7 +937,7 @@ export class Kernel {
       case 38: return this.sysSetitimer(this.argInt(0), this.argPtr(1), this.argPtr(2));
       case 39: return this.proc.pid;
       case 40: return this.sysSendfile(this.argInt(0), this.argInt(1), this.argPtr(2), this.argNum(3));
-      case 41: return this.sysSocket(this.argInt(0), this.argInt(1));
+      case 41: return this.sysSocket(this.argInt(0), this.argInt(1), this.argInt(2));
       case 53: return this.sysSocketpair(this.argInt(0), this.argInt(1), this.argPtr(3));
       case 42: return this.sysConnect(this.argInt(0), this.argPtr(1), this.argInt(2));
       case 43: return this.sysAccept(this.argInt(0), this.argPtr(1), this.argPtr(2), 0);
@@ -948,9 +949,9 @@ export class Kernel {
       case 48: { const how = this.argInt(1); if (how < 0 || how > 2) throw errno(E.EINVAL); this.socket(this.argInt(0)).shutdown(how); return 0; }
       case 49: return this.sysBind(this.argInt(0), this.argPtr(1), this.argInt(2));
       case 50: return this.sysListen(this.argInt(0));
-      case 51: { const so = this.socket(this.argInt(0)); return this.putAddress(so.name, this.argPtr(1), this.argPtr(2)); }
-      case 52: { const so = this.socket(this.argInt(0)); if (!so.peer) throw errno(E.ENOTCONN); return this.putAddress(so.peer.name, this.argPtr(1), this.argPtr(2)); }
-      case 54: this.socket(this.argInt(0)); return 0; // setsockopt: accepted, without effect
+      case 51: { const so = this.socket(this.argInt(0)); return this.putAddress(so, so.name, this.argPtr(1), this.argPtr(2)); }
+      case 52: { const so = this.socket(this.argInt(0)); if (!so.peer) throw errno(E.ENOTCONN); return this.putAddress(so, so.remote ?? so.peer.name, this.argPtr(1), this.argPtr(2)); }
+      case 54: return this.sysSetsockopt(this.argInt(0), this.argInt(1), this.argInt(2), this.argPtr(3), this.argInt(4));
       case 55: return this.sysGetsockopt(this.argInt(0), this.argInt(1), this.argInt(2), this.argPtr(3), this.argPtr(4));
       case 56: return this.clone(this.argNum(0), this.argNum(1), this.argPtr(2), this.argPtr(3), this.argNum(4));
       case 57: return this.clone(S.SIGCHLD, 0, 0, 0, 0);
@@ -1629,7 +1630,7 @@ export class Kernel {
   /** What /proc/<pid>/fd/<n> links to for open description `f`. */
   fdTarget(f) {
     if (f.anon) return `anon_inode:${f.anon}`;
-    if (f instanceof UnixSocket) return `socket:[${f.ino}]`;
+    if (f instanceof Socket) return `socket:[${f.ino}]`;
     return f.path ?? (f instanceof PipeEnd ? `pipe:[${f.pipe.ino}]` : f instanceof Device ? `/dev/${f.name}` : '/dev/pts/0');
   }
 
@@ -1890,28 +1891,33 @@ export class Kernel {
     return this.allocFd(new SignalFd(this, mask, flags & O_NONBLOCK), 0, (flags & O_CLOEXEC) !== 0);
   }
 
-  // ---- local sockets (sockets.js) ----
+  // ---- sockets (sockets.js) ----
 
   socket(fd) {
     const f = this.fd(fd);
-    if (!(f instanceof UnixSocket)) throw errno(E.ENOTSOCK);
+    if (!(f instanceof Socket)) throw errno(E.ENOTSOCK);
     return f;
   }
 
-  /** A new socket from socket(2)'s domain and type (with SOCK_NONBLOCK and SOCK_CLOEXEC). */
-  newSocket(domain, type) {
-    if (domain !== 1 /* AF_UNIX */) throw errno(E.EAFNOSUPPORT);
+  /** A new socket from socket(2)'s domain, type (with SOCK_NONBLOCK and SOCK_CLOEXEC) and protocol. */
+  newSocket(domain, type, protocol = 0) {
     const kind = type & 0xf;
     if (type & ~(0xf | O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
-    if (![SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET].includes(kind)) throw errno(E.ESOCKTNOSUPPORT);
-    return new UnixSocket(this, kind, type & O_NONBLOCK);
+    if (domain === AF_UNIX) {
+      if (![SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET].includes(kind)) throw errno(E.ESOCKTNOSUPPORT);
+    } else if (domain === AF_INET || domain === AF_INET6) {
+      if (kind !== SOCK_STREAM && kind !== SOCK_DGRAM) throw errno(E.ESOCKTNOSUPPORT);
+      if (protocol && protocol !== (kind === SOCK_STREAM ? 6 /* TCP */ : 17 /* UDP */)) throw errno(E.EPROTONOSUPPORT);
+    } else throw errno(E.EAFNOSUPPORT);
+    return new Socket(this, kind, type & O_NONBLOCK, domain);
   }
 
-  sysSocket(domain, type) {
-    return this.allocFd(this.newSocket(domain, type), 0, (type & O_CLOEXEC) !== 0);
+  sysSocket(domain, type, protocol) {
+    return this.allocFd(this.newSocket(domain, type, protocol), 0, (type & O_CLOEXEC) !== 0);
   }
 
   sysSocketpair(domain, type, sv) {
+    if (domain !== AF_UNIX) throw errno(domain === AF_INET || domain === AF_INET6 ? E.EOPNOTSUPP : E.EAFNOSUPPORT);
     const a = this.newSocket(domain, type), b = this.newSocket(domain, type);
     connectPair(a, b);
     const fa = this.allocFd(a, 0, (type & O_CLOEXEC) !== 0), fb = this.allocFd(b, 0, (type & O_CLOEXEC) !== 0);
@@ -1919,12 +1925,22 @@ export class Kernel {
     return 0;
   }
 
-  /** The socket bound to address `name`, or throw ECONNREFUSED. */
-  boundSocket(name) {
+  /** The address at addr for socket so. */
+  address(so, addr, len) {
+    return decodeAddress(so.family, this.copyIn(addr, Math.min(len, 128)));
+  }
+
+  /** The socket bound to address `name`, or throw ECONNREFUSED; for an internet datagram, NOWHERE. */
+  boundSocket(so, name) {
+    if (so.family !== AF_UNIX) {
+      const to = this.ports.find(so.type, name);
+      if (!to && so.type === SOCK_STREAM) throw errno(E.ECONNREFUSED);
+      return to ?? NOWHERE;
+    }
     if (name.startsWith('\0')) {
-      const so = this.unixNames.get(name);
-      if (!so) throw errno(E.ECONNREFUSED);
-      return so;
+      const to = this.unixNames.get(name);
+      if (!to) throw errno(E.ECONNREFUSED);
+      return to;
     }
     const node = this.lookup(this.resolve(name));
     if (!isSocketNode(node)) throw errno(E.ECONNREFUSED);
@@ -1932,10 +1948,21 @@ export class Kernel {
     return node.socket;
   }
 
+  /** Bind an internet socket that has no name yet to a wildcard (or `local`) address and a free port. */
+  autobind(so, local = null) {
+    if (so.family === AF_UNIX || so.name) return;
+    this.ports.bind(so, local ?? decodeAddress(so.family, encodeAddress(so.family, null)));
+  }
+
   sysBind(fd, addr, len) {
     const so = this.socket(fd);
     if (so.name !== null) throw errno(E.EINVAL);
-    const name = decodeAddress(this.copyIn(addr, Math.min(len, 110)));
+    const name = this.address(so, addr, len);
+    if (so.family !== AF_UNIX) {
+      if (!isLocal(name)) throw errno(E.EADDRNOTAVAIL);
+      this.ports.bind(so, name);
+      return 0;
+    }
     if (name.startsWith('\0')) {
       if (this.unixNames.has(name)) throw errno(E.EADDRINUSE);
       this.unixNames.set(name, so);
@@ -1953,23 +1980,31 @@ export class Kernel {
     const so = this.socket(fd);
     if (so.type === SOCK_DGRAM) throw errno(E.EOPNOTSUPP);
     if (so.peer) throw errno(E.EINVAL);
+    this.autobind(so);
     so.backlog ??= [];
     return 0;
   }
 
   sysConnect(fd, addr, len) {
     const so = this.socket(fd);
-    const target = this.boundSocket(decodeAddress(this.copyIn(addr, Math.min(len, 110))));
-    if (target.type !== so.type) throw errno(E.EPROTOTYPE);
+    const name = this.address(so, addr, len);
+    if (so.family !== AF_UNIX && !isLocal(name)) throw errno(E.ENETUNREACH);
+    if (so.peer && so.type !== SOCK_DGRAM) throw errno(E.EISCONN);
+    const target = this.boundSocket(so, name);
+    if (target !== NOWHERE && target.type !== so.type) throw errno(E.EPROTOTYPE);
+    this.autobind(so, so.family === AF_UNIX ? null : { ...sourceFor(name), port: 0 });
+    so.remote = so.family === AF_UNIX ? null : name;
     if (so.type === SOCK_DGRAM) { so.peer = target; return 0; }
-    if (so.peer) throw errno(E.EISCONN);
     if (!target.backlog) throw errno(E.ECONNREFUSED);
-    const server = new UnixSocket(this, so.type, 0); // the end accept returns
-    server.name = target.name;
+    const server = new Socket(this, so.type, 0, target.family); // the end accept returns
+    server.name = so.family === AF_UNIX ? target.name : { ...sourceFor(name), port: target.name.port };
+    server.remote = so.family === AF_UNIX ? null : so.name;
     server.pid = target.pid; // SO_PEERCRED names the listener
     connectPair(so, server);
     target.backlog.push(server);
     this.changed();
+    // Connected at once; a non-blocking internet socket reports it as Linux does, through poll and SO_ERROR.
+    if (so.family !== AF_UNIX && so.flags & O_NONBLOCK) throw errno(E.EINPROGRESS);
     return 0;
   }
 
@@ -1984,30 +2019,39 @@ export class Kernel {
     const conn = so.backlog.shift();
     conn.flags |= flags & O_NONBLOCK;
     const nfd = this.allocFd(conn, 0, (flags & O_CLOEXEC) !== 0);
-    if (addr > 0) this.putAddress(conn.peer.name, addr, lenPtr);
+    if (addr > 0) this.putAddress(conn, conn.remote ?? conn.peer.name, addr, lenPtr);
     return nfd;
   }
 
-  /** Write sockaddr_un for `name` to addr, as much as *lenPtr allows, and its length to *lenPtr. */
-  putAddress(name, addr, lenPtr) {
+  /** Write socket so's sockaddr for `name` to addr, as much as *lenPtr allows, and its length to *lenPtr. */
+  putAddress(so, name, addr, lenPtr) {
     if (addr <= 0) return 0;
-    const b = encodeAddress(name);
+    const b = encodeAddress(so.family, name);
     const room = new DataView(this.copyIn(lenPtr, 4).buffer).getUint32(0, true);
     this.copyOut(addr, b.subarray(0, Math.min(room, b.length)));
     this.copyOut(lenPtr, u32le(b.length));
     return 0;
   }
 
+  /** Where a datagram socket's message goes: the address at addr, if given. */
+  destination(so, addr, len) {
+    if (addr <= 0 || so.type !== SOCK_DGRAM) return null;
+    const name = this.address(so, addr, len);
+    if (so.family !== AF_UNIX && !isLocal(name)) throw errno(E.ENETUNREACH);
+    this.autobind(so);
+    return this.boundSocket(so, name);
+  }
+
   sysSendto(fd, buf, len, flags, addr, alen) {
     const so = this.socket(fd);
-    const to = addr > 0 && so.type === SOCK_DGRAM ? this.boundSocket(decodeAddress(this.copyIn(addr, Math.min(alen, 110)))) : null;
-    return so.send(this.copyIn(buf, len), [], flags, to);
+    return so.send(this.copyIn(buf, len), [], flags, this.destination(so, addr, alen));
   }
 
   sysRecvfrom(fd, buf, len, flags, addr, lenPtr) {
-    const m = this.socket(fd).recv(len, flags);
+    const so = this.socket(fd);
+    const m = so.recv(len, flags);
     this.copyOut(buf, m.data);
-    if (addr > 0) this.putAddress(m.from, addr, lenPtr);
+    if (addr > 0) this.putAddress(so, m.from, addr, lenPtr);
     for (const d of m.fds) if (--d.refs === 0) d.release(this); // no room for descriptors: they are closed
     return flags & 0x20 /* MSG_TRUNC */ && m.size !== undefined ? m.size : m.data.length;
   }
@@ -2029,7 +2073,7 @@ export class Kernel {
         off += (clen + 7) & ~7;
       }
     }
-    const to = name > 0 && so.type === SOCK_DGRAM ? this.boundSocket(decodeAddress(this.copyIn(name, Math.min(namelen, 110)))) : null;
+    const to = this.destination(so, name, namelen);
     return so.send(concat(...vecs.map(([b, l]) => (l ? this.copyIn(b, l) : new Uint8Array(0)))), fds, flags, to);
   }
 
@@ -2049,7 +2093,7 @@ export class Kernel {
     let msgFlags = m.truncated ? 0x20 : 0;
     const name = Number(dv.getBigUint64(0, true));
     if (name > 0) {
-      const a = encodeAddress(m.from);
+      const a = encodeAddress(so.family, m.from);
       this.copyOut(name, a.subarray(0, Math.min(dv.getUint32(8, true), a.length)));
       dv.setUint32(8, a.length, true);
     }
@@ -2078,22 +2122,34 @@ export class Kernel {
 
   sysGetsockopt(fd, level, opt, val, lenPtr) {
     const so = this.socket(fd);
-    if (level !== 1 /* SOL_SOCKET */) throw errno(E.ENOPROTOOPT);
     const SO_TYPE = 3, SO_ERROR = 4, SO_SNDBUF = 7, SO_RCVBUF = 8, SO_PEERCRED = 17, SO_ACCEPTCONN = 30, SO_PROTOCOL = 38, SO_DOMAIN = 39;
-    let out;
-    switch (opt) {
-      case SO_TYPE: out = u32le(so.type); break;
-      case SO_ERROR: out = u32le(0); break;
-      case SO_SNDBUF: case SO_RCVBUF: out = u32le(QUEUE_BYTES); break;
-      case SO_PEERCRED: if (!so.peer) throw errno(E.ENOTCONN); out = concat(u32le(so.peer.pid), u32le(0), u32le(0)); break;
-      case SO_ACCEPTCONN: out = u32le(so.backlog ? 1 : 0); break;
-      case SO_PROTOCOL: out = u32le(0); break;
-      case SO_DOMAIN: out = u32le(1); break;
-      default: out = u32le(0); // other options read as 0
-    }
+    let out = u32le(0); // other options read as 0
+    if (level === 1 /* SOL_SOCKET */) {
+      switch (opt) {
+        case SO_TYPE: out = u32le(so.type); break;
+        case SO_SNDBUF: case SO_RCVBUF: out = u32le(QUEUE_BYTES); break;
+        case SO_PEERCRED: if (!so.peer) throw errno(E.ENOTCONN); out = concat(u32le(so.peer.pid), u32le(0), u32le(0)); break;
+        case SO_ACCEPTCONN: out = u32le(so.backlog ? 1 : 0); break;
+        case SO_PROTOCOL: out = u32le(so.family === AF_UNIX ? 0 : so.type === SOCK_STREAM ? 6 : 17); break;
+        case SO_DOMAIN: out = u32le(so.family); break;
+        case SO_ERROR: break;
+      }
+    } else if (so.family === AF_UNIX || ![0 /* IP */, 6 /* TCP */, 17 /* UDP */, 41 /* IPV6 */].includes(level)) {
+      throw errno(E.ENOPROTOOPT);
+    } else if (level === 41 && opt === 26 /* IPV6_V6ONLY */) out = u32le(so.v6only ? 1 : 0);
     const room = new DataView(this.copyIn(lenPtr, 4).buffer).getUint32(0, true);
     this.copyOut(val, out.subarray(0, Math.min(room, out.length)));
     this.copyOut(lenPtr, u32le(Math.min(room, out.length)));
+    return 0;
+  }
+
+  /** Options are accepted without effect, but IPV6_V6ONLY. */
+  sysSetsockopt(fd, level, opt, val, len) {
+    const so = this.socket(fd);
+    if (level === 41 && opt === 26 && so.family === AF_INET6) {
+      if (so.name) throw errno(E.EINVAL);
+      so.v6only = len >= 4 && new DataView(this.copyIn(val, 4).buffer).getInt32(0, true) !== 0;
+    }
     return 0;
   }
 

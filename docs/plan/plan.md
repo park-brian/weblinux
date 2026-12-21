@@ -95,6 +95,53 @@ numbers are taken by hand by opening the page.
 | 3.9 Translation in the page | The browser shell translates by default (`?translate=0` turns it off); translation stays on the engine worker. A short interactive session must not get slower: the lifter and the block counts are made cheap, and the threshold set from measurements | Browser shell check passes translated and interpreted, in CI; the page shows the share of translated instructions; a scripted shell session takes no longer translated than interpreted | done |
 | 3.10 Load from a CDN | `web/embed.js`: `mount(element, options)` puts a terminal in any page and starts the engine in a worker from wherever the module is served (through a `blob:` module when that is another origin). The image defaults to the Pages site, which allows any origin. The development server sends `Access-Control-Allow-Origin` like Pages and jsDelivr do | `browser-shell --cross-origin` loads the engine and image from a second origin, in CI. The README documents the jsDelivr URL and what cdnjs needs | done |
 
+### Notes from step 7.1 (2026-12-21)
+
+- **One socket, two kinds of name.** `UnixSocket` became `Socket` with
+  a family; queues, backlogs, shutdown and readiness are unchanged. An
+  internet socket's name is `{ family, ip, port }` with the ip as text
+  in one canonical form, and `Ports` (sockets.js) holds the bound ones
+  by protocol and port: ephemeral ports from 32768, `EADDRINUSE` where
+  addresses overlap, and lookup that prefers an exact address to a
+  wildcard and lets an IPv6 wildcard without `IPV6_V6ONLY` take IPv4,
+  which it then sees as `::ffff:a.b.c.d`.
+- **Linux's answers.** A non-blocking connect returns `EINPROGRESS` and
+  is writable at once with `SO_ERROR` 0, as on Linux, so programs that
+  print what connect returned match. A socket bound to a wildcard sends
+  from loopback. A datagram to a port nobody bound is dropped. TCP, IP
+  and UDP options are accepted and read as 0, but `IPV6_V6ONLY`;
+  `FIONREAD` works on sockets. Connecting outside the loopback addresses
+  fails with `ENETUNREACH` until 7.3.
+- **Cases.** `test/programs/inet.c` (TCP over IPv4, IPv6 and dual stack,
+  names on both ends, a port in use, a refused connection, a
+  non-blocking connect, UDP with a sender bound on its first send and a
+  truncated read), and in `test/distro.json` Python's `http.server` with
+  `urllib`, an asyncio TCP echo and UDP. The development container has
+  no IPv6, so the C test's IPv6 half is compared with native only in CI.
+
+### Review of the milestone 7 plan (2026-12-21)
+
+- **What is there.** Local sockets (6.4) already have connections,
+  queues, backlogs, shutdown and readiness; only addressing is
+  `AF_UNIX`'s. Internet sockets that stay inside the guest are the same
+  objects with another kind of name, so 7.1 adds names and ports and
+  nothing else, and the step after it plugs in what leaves the guest.
+- **Order.** Loopback first (7.1): servers and clients inside the guest
+  need nothing from outside, and 7.2 and 7.3 reuse its names. Names
+  (7.2) come before the relay (7.3) because every client resolves
+  before it connects. Both reach the outside through one function the
+  embedder passes to the kernel, so the kernel stays the same in Node
+  and the page and tests can pass stubs. The overlay (7.4) is apart
+  from the network and could go first; it goes after it because package
+  installation (7.5), which needs both, is the milestone's check.
+- **TLS.** HTTPS works through the relay with no work here: the relay
+  carries bytes, and the guest's own TLS libraries and certificates do
+  the rest. Plain `fetch` without a relay (spec, optional) is left out
+  until a page needs to run without one.
+- **Checks.** Each step adds cases that run natively and in the
+  emulator from the host and the images; the network ones in CI use the
+  runner's network, and the page's ones use the development server.
+
 ### Notes from step 6.9 (2026-12-21)
 
 - **Checked everywhere, one variant.** The spec planned an unchecked
@@ -1189,8 +1236,8 @@ largest cost per instruction, did not survive a profile.)
 
 ## Milestones 4 to 7
 
-Milestones 4 and 5 are split into steps below. Milestones 6 and 7 are
-planned at milestone granularity and split when milestone 5 is done.
+Milestones 4 to 7 are split into steps below, each when the one before
+it was done.
 
 | Step | What | Check | Status |
 | --- | --- | --- | --- |
@@ -1230,9 +1277,15 @@ Milestone 6, split after a survey of real programs (notes below):
 | 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | done |
 | 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | done |
 
-| Milestone | Steps, in order |
-| --- | --- |
-| 7 Network and persistence | Loopback sockets and local sockets. DNS over HTTPS. WebSocket relay in the development server. Persistent overlay |
+Milestone 7, split after milestone 6 (review below):
+
+| Step | What | Check | Status |
+| --- | --- | --- | --- |
+| 7.1 Loopback sockets | `AF_INET` and `AF_INET6` stream and datagram sockets inside the kernel, on the socket of 6.4: ports with ephemeral ones, `127.0.0.0/8`, `::1` and the wildcard addresses, an IPv6 wildcard listener taking IPv4 connections unless `IPV6_V6ONLY`, `sockaddr_in` and `sockaddr_in6` in every call, a non-blocking connect that reports `EINPROGRESS`, and the TCP and IP socket options programs set. A connection anywhere else fails with `ENETUNREACH` until 7.3 | A C test (TCP and UDP over IPv4 and IPv6, dual stack, refused connections, names); Python's `http.server` with `urllib`, and an asyncio TCP echo, from the host and both images | done |
+| 7.2 Name resolution | The kernel answers DNS queries sent to the resolver address it puts in the guest's `/etc/resolv.conf` (UDP and TCP), from a `resolve(name, type)` the embedder gives: DNS over HTTPS in the page, the host's resolver in Node | `getent hosts`, Python's `getaddrinfo` and BusyBox `nslookup` against a resolver stub in tests, and against the real one in CI | next |
+| 7.3 Relay | A connection to any other address goes through a `connect(host, port)` the embedder gives, as a byte stream: a WebSocket to the relay in the page (the development server has one, with an allow list), a TCP socket in Node. Connecting blocks in the asynchronous loop | `curl` and `git clone` over HTTPS from the images in CI through the development server's relay; the browser check fetches a page through it | planned |
+| 7.4 Persistent overlay | Writes to an image's files go to an overlay in origin-private storage (copy-up on first write, whiteouts for deletions, metadata changes), read back after a reload; a page setting clears it | The browser check writes, renames and deletes files, reloads, and sees the changes; a reset clears them | planned |
+| 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | planned |
 
 ## Open items outside the steps
 
@@ -1293,3 +1346,4 @@ Milestone 6, split after a survey of real programs (notes below):
 | 2026-12-21 | 6.7 | 35 | SSE3, SSSE3, SSE4.1 and SSE4.2 in the interpreter, checked against 924 vectors from the processor, with the forms Python uses most lifted; CPUID advertises x86-64-v2, and BusyBox from Ubuntu 26.04 runs |
 | 2026-12-21 | 6.8 | 36 | Go and Java run as they were; their cases join CI, translated with the region check. Regions are dropped by page, which halves a Java hello world's time |
 | 2026-12-21 | 6.9 | 37 | Translated loads and stores check page permissions in every address space, with checks a block has proved skipped: gzip 7 percent slower, and guard pages, read-only pages and unmapped holes fault translated as natively. Milestone 6 is done |
+| 2026-12-21 | 7.1 | 38 | Internet sockets inside the guest: TCP and UDP over IPv4 and IPv6 loopback, with dual stack; Python's http.server, asyncio TCP and UDP run from the host and the images |
