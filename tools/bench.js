@@ -22,11 +22,11 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { Session } from 'node:inspector/promises';
 import { runProgram } from '../src/run.js';
 import { MemoryPool } from '../src/wasm-memory.js';
 import { HostFS } from './lib/hostfs.js';
 import { ENV } from './lib/cases.js';
+import { PARTS, profile } from './lib/profile.js';
 
 const args = process.argv.slice(2);
 const opt = { busybox: '/usr/bin/busybox', runs: 3, json: null };
@@ -72,34 +72,9 @@ function best(run) {
   return b;
 }
 
-// Where a sample's time goes, by the function it was taken in.
-const PARTS = ['translated', 'interpreter', 'translation', 'kernel', 'memory', 'gc', 'other'];
-function part({ functionName: f, url }) {
-  if (url === 'node:inspector' || f === '(idle)') return null; // the profiler's own calls
-  if (f === 'held') return 'memory'; // wasm-memory.js's scan for pages in use
-  if (f.startsWith('wasm-function') || f === 'js-to-wasm') return 'translated';
-  if (f === 'Module' || f === 'Instance' || /\/src\/(translate|x86\/lift|wasm\/)/.test(url)) return 'translation';
-  if (/\/src\/x86\//.test(url)) return 'interpreter';
-  if (/\/src\/linux\//.test(url)) return 'kernel';
-  if (/\/src\/(wasm-)?memory\.js/.test(url)) return 'memory';
-  if (f === '(garbage collector)') return 'gc';
-  return 'other';
-}
-
-const session = new Session();
-session.connect();
-await session.post('Profiler.enable');
-await session.post('Profiler.setSamplingInterval', { interval: 100 });
 /** The share of N translated runs' time in each part. */
 async function split(w) {
-  await session.post('Profiler.start');
-  for (let i = 0; i < opt.runs; i++) once(w, true);
-  const { profile } = await session.post('Profiler.stop');
-  const nodes = new Map(profile.nodes.map((n) => [n.id, part(n.callFrame)]));
-  const ms = Object.fromEntries(PARTS.map((p) => [p, 0]));
-  profile.samples.forEach((id, i) => { const p = nodes.get(id); if (p) ms[p] += profile.timeDeltas[i] ?? 0; });
-  const total = Object.values(ms).reduce((a, b) => a + b, 0);
-  return Object.fromEntries(PARTS.map((p) => [p, ms[p] / total]));
+  return (await profile(() => { for (let i = 0; i < opt.runs; i++) once(w, true); })).split;
 }
 
 const rows = [];
