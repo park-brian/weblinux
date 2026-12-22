@@ -126,10 +126,14 @@ jobs:
           npx playwright install --with-deps chromium
           node tools/browser-shell.js --image build/${{ matrix.distro }} ${{ matrix.distro == 'alpine' && '--install php84' || '' }}
 
-  # The page's Go image: its standard library is compiled ahead, so a first
-  # `go run` in Chromium compiles only the program (test/images/go.Dockerfile).
-  go:
+  # The page's images for one language: a first program run in Chromium. Go's
+  # has its standard library compiled ahead (test/images/go.Dockerfile).
+  languages:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go, node]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -138,12 +142,12 @@ jobs:
       - name: Build the image with Docker, one for the page from it, and its translations
         run: |
           mkdir -p build
-          docker build -q -t weblinux-go -f test/images/go.Dockerfile test/images
-          docker save weblinux-go -o build/go.tar
-          node tools/build-image.js --from build/go.tar --out build/go
-          node tools/build-translations.js build/go --commands test/images/go.commands
-      - name: The shell from the image in Chromium, and go run
+          docker build -q -t weblinux-${{ matrix.language }} -f test/images/${{ matrix.language }}.Dockerfile test/images
+          docker save weblinux-${{ matrix.language }} -o build/${{ matrix.language }}.tar
+          node tools/build-image.js --from build/${{ matrix.language }}.tar --out build/${{ matrix.language }}
+          node tools/build-translations.js build/${{ matrix.language }} --commands test/images/${{ matrix.language }}.commands
+      - name: The shell from the image in Chromium, and a program run
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
-          node tools/browser-shell.js --image build/go
+          node tools/browser-shell.js --image build/${{ matrix.language }}

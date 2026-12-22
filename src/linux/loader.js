@@ -101,8 +101,11 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
   const pushStr = (s) => pushBytes(enc.encode(s + '\0'));
 
   const execfn = pushStr(path);
-  const envPtrs = env.map(pushStr);
-  const argPtrs = argv.map(pushStr);
+  // In order and without gaps, the arguments below the environment, as on
+  // Linux: a program that renames itself, as npm does, writes over them.
+  const pushAll = (list) => list.toReversed().map(pushStr).reverse();
+  const envPtrs = pushAll(env);
+  const argPtrs = pushAll(argv);
   const platform = pushStr('x86_64');
   const random = pushBytes(Uint8Array.from({ length: 16 }, () => kernel.random32() & 0xff));
 

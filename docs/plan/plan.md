@@ -1516,6 +1516,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.10 Go builds in the page | A process with threads gives its memory back (each thread counted as another user of it, so it never was); a decoded instruction half the size, with one shape for all; memories kept for the program that ran in each; reserved addresses not scanned; unused code removed | `go run` finishes in Chromium; a test that every memory comes back; the check modes and runtimes clean; gcc no slower | done (10 min 22 s for a first `go run`, then 8 s; see the notes) |
 | 8.11 The kernel in parts | `kernel.js` was 2,600 lines. The system calls move, unchanged, to `calls/` by kind (processes, files, events, sockets, memory, information), each a class whose methods are Kernel's; Linux's numbers and byte layouts to `abi.js`. The processes, scheduler, signals and dispatch stay | All checks clean and the benchmarks no slower; no undefined or unused name by `eslint` | done |
 | 8.12 A Go image | `test/images/go.Dockerfile`: Go 1.25 on Alpine with the standard library compiled in its own tree, and translations of a first `go run`. The page offers it beside Alpine and Debian | CI runs `go run` from it in Chromium and sees its translations arrive | done (a first `go run` from over 10 minutes to 22 s; see the notes) |
+| 8.13 A Node image | `test/images/node.Dockerfile`: Node 22 and npm on Alpine, with translations of `node`, `fetch` and npm commands; and what it showed broken: npm crashed, and `fetch` failed | CI fetches from a server in Node in Chromium; a test of how a new process's strings are laid out | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1748,6 +1749,30 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
   reads. Translations add 3.5 MB. After an edit, the next run took 12 s
   without the translations.
 
+### Notes from step 8.13 (2026-12-22)
+
+| In Chromium, the Node image | Time |
+| --- | --- |
+| `node -e`, first and second | 5.2 s, 1.7 s |
+| `npm --version` | 10.2 s |
+| `npm init -y` | 27.7 s |
+| `npm ls` in an empty package | 21 s |
+
+- npm crashed: it renames its process, which writes over the arguments,
+  and libuv takes them to lie in order from the first. They were in
+  reverse. They now lie as on Linux, with the environment above them.
+- `fetch` failed: Node parses HTTP in WebAssembly, and V8 reserves more
+  addresses around each memory than a guest's 4 GB. The image sets
+  `NODE_OPTIONS=--disable-wasm-trap-handler`; Node installed another way
+  needs the same.
+- An npm command runs over a billion instructions, most of them seldom run
+  code. Node's compile cache, filled while the image is built, took a
+  quarter off once linked to the directory name Node looks for in a guest,
+  which differs (probably by the processor's features). Left out until the
+  image's own commands can leave files in it.
+- The browser check could reload before its files were written, if a write
+  was under way when it began. It now waits until none follows.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1841,3 +1866,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.10 | 57 | `go run` finishes in the page: processes with threads give their memory back, and each run of a program starts with the translated code of the last. Decoded instructions half the size, `gcc` a seventh faster |
 | 2026-12-22 | 8.11 | 58 | `kernel.js` split: system calls by kind in `src/linux/calls/`, moved unchanged |
 | 2026-12-22 | 8.12 | 59 | A Go image for the page, its standard library compiled: a first `go run` in 22 s, not 10 minutes |
+| 2026-12-22 | 8.13 | 60 | A Node image for the page; npm no longer crashes when it renames its process, and `fetch` works |
