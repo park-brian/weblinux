@@ -1680,4 +1680,4 @@ largest):
 | 2026-12-21 | 8.2 | 46 | The Python benchmark in `tools/bench.js` and CI, and every workload's time against native: `fib(30)` 59 times native cold; the lift threshold stays at 100; the spec's Python target revised |
 | 2026-12-21 | 8.4 | 48 | Memory checks out of line in one function per module: 85 to 66 bytes of WebAssembly an instruction, run time unchanged |
 | 2026-12-22 | 8.5 | 49 | An image's translations fetched per program as it first runs; Alpine and Debian ship Python's, git's and the package manager's, and a visit that runs only the shell fetches 1.6 to 2.7 MB of them |
-| 2026-12-22 | 6.10 | PRNUM | Node, Bun, PHP, Ruby, Rust, gcc, g++, rustc and `go build` match native; compiled modules are limited, which kept large compilers from crashing the engine |
+| 2026-12-22 | 6.10 | 51 | Node, Bun, PHP, Ruby, Rust, gcc, g++, rustc and `go build` match native; compiled modules are limited, which kept large compilers from crashing the engine |
