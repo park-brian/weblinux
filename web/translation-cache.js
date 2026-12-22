@@ -3,7 +3,8 @@
 // next visit preloads them before the shell starts, so its processes take
 // them at their first run instead of interpreting and lifting. An image can
 // also come with translations, made by running commands in it when it was
-// built (step 5.7, tools/build-translations.js), in the same records.
+// built (step 5.7, tools/build-translations.js), in the same records, a file
+// of them for each program and library, fetched when it is first run.
 //
 // The file is named by the translator's version: a hash of the source of
 // every module a region's code depends on (TRANSLATOR_FILES), so a change to
@@ -46,15 +47,35 @@ function preloadAll(data) {
 }
 
 /**
- * Preload the translations an image was built with (tools/build-translations.js),
- * if it has them for this translator version; returns how many.
+ * The translations an image was built with (tools/build-translations.js)
+ * for this translator version, or null if it has none: `load(path)`
+ * preloads those of a program or library, by its real path, the first time
+ * it is asked, and resolves to how many; `loaded` counts them all.
+ * translations/<version>/index.json maps each path to its file of records.
  * @param {string|URL} image the image's URL, ending in a slash
  * @param {string} version translatorVersion()
  */
-export async function loadPrebuilt(image, version) {
-  const res = await fetch(new URL(`translations/${version}.gz`, image));
-  if (!res.ok) return 0;
-  return preloadAll(new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()));
+export async function openPrebuilt(image, version) {
+  const base = new URL(`translations/${version}/`, image);
+  const res = await fetch(new URL('index.json', base));
+  if (!res.ok) return null;
+  const index = await res.json(), asked = new Map();
+  let loaded = 0;
+  const fetchRecords = async (file) => {
+    const res = await fetch(new URL(file, base));
+    if (!res.ok) throw new Error(`${file}: ${res.status}`);
+    const n = preloadAll(new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()));
+    loaded += n;
+    return n;
+  };
+  return {
+    get loaded() { return loaded; },
+    load(path) {
+      if (!Object.hasOwn(index, path)) return Promise.resolve(0);
+      if (!asked.has(path)) asked.set(path, fetchRecords(index[path]));
+      return asked.get(path);
+    },
+  };
 }
 
 /**

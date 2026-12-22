@@ -178,8 +178,9 @@ export class Translator {
    *   compiling and instantiating a block costs about as much as interpreting it a few hundred
    *   times, so a short-lived block is better left to the interpreter (tools/bench.js, browser-shell.js)
    * @param {number} [opts.check] entries of each region also run in the interpreter and compared (the region check)
-   * @param {(e: {rip: number, bytes: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[]}) => void} [opts.onLift]
-   *   called with each region compiled for the first time, and the module's bytes, to keep for preload()
+   * @param {(e: {rip: number, bytes: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[], file: string}) => void} [opts.onLift]
+   *   called with each region compiled for the first time, and the module's bytes, to keep for preload();
+   *   `file` names the mapping its entry is in (the program's or a library's path, or '')
    */
   constructor({ threshold = 100, check = 0, onLift = null } = {}) {
     this.threshold = threshold;
@@ -278,7 +279,7 @@ export class Translator {
       modules.set(e.key, new WebAssembly.Module(region.bytes));
       this.stats.compiled++;
       keep(e);
-      this.onLift?.({ rip, bytes: region.bytes, blocks, code: e.code, stops: e.stops });
+      this.onLift?.({ rip, bytes: region.bytes, blocks, code: e.code, stops: e.stops, file: regions.mem.vmaAt(rip)?.name ?? '' });
     }
     this.stats.lifted++;
     return e;

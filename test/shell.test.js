@@ -12,7 +12,8 @@ const image = new URL('../build/image/', import.meta.url).pathname;
 test('the image boots to a prompt on a terminal and runs a pipeline', { skip: !existsSync(join(image, 'manifest.json')) && 'run node tools/build-image.js first' }, async () => {
   const screen = new Screen(24, 80, { reply: (s) => shell.input(new TextEncoder().encode(s)) });
   const fs = await ImageFS.open(async (path) => new Uint8Array(readFileSync(join(image, path))));
-  const shell = await startShell({ fs, output: (b) => screen.write(b) });
+  const executables = new Set();
+  const shell = await startShell({ fs, output: (b) => screen.write(b), onExecutable: (path) => executables.add(path) });
   const until = async (re) => {
     for (let i = 0; i < 200 && !re.test(screen.text().join('\n')); i++) await new Promise((r) => setTimeout(r, 20));
     assert.match(screen.text().join('\n'), re);
@@ -24,4 +25,6 @@ test('the image boots to a prompt on a terminal and runs a pipeline', { skip: !e
   shell.input(new TextEncoder().encode('stty size; exit\r'));
   assert.deepEqual(await shell.done, { done: true });
   assert.match(screen.text().join('\n'), /^30 100$/m);
+  // Each program run, by its real path, for the page to fetch its translations (web/translation-cache.js).
+  assert.deepEqual([...executables], ['/bin/busybox']);
 });

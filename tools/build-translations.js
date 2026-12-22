@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Add translations to an image (step 5.7): start its shell as the browser
 // page does, type commands into it, and write every region the translator
-// lifts to IMAGE/translations/<translator version>.gz, which the page
-// preloads (web/translation-cache.js), so those commands' hot code runs
-// translated at its first run in a visitor's first visit.
+// lifts to IMAGE/translations/<translator version>/, a file for each
+// program or library the region's code is in, and an index of them by real
+// path, which the page fetches as it first runs each (web/translation-cache.js),
+// so those commands' hot code runs translated at its first run in a
+// visitor's first visit.
 //
 //   node tools/build-translations.js IMAGE [--commands FILE]
 //
@@ -42,8 +44,9 @@ const commands = (opt('--commands') ? readFileSync(opt('--commands'), 'utf8') : 
 
 const src = new URL('../src/', import.meta.url);
 const version = await translatorVersion(async (f) => readFileSync(new URL(f, src), 'utf8'));
-const records = [];
-const translate = new Translator({ onLift: (e) => records.push(encode(e)) });
+const byFile = new Map(); // real path -> records
+const lifted = [];
+const translate = new Translator({ onLift: (e) => lifted.push(e) });
 const fs = await ImageFS.open(async (p) => new Uint8Array(readFileSync(join(image, p))));
 let output = '';
 const shell = await startShell({ fs, translate, output: (b) => { output += new TextDecoder().decode(b); } });
@@ -51,9 +54,23 @@ shell.input(new TextEncoder().encode(commands.join('\n') + '\nexit\n'));
 await shell.done;
 if (!/^hello$/im.test(output)) { console.error(`the shell did not run the commands:\n${output}`); process.exit(1); }
 
-const dir = join(image, 'translations');
-rmSync(dir, { recursive: true, force: true });
-mkdirSync(dir);
-const data = gzipSync(Buffer.concat(records));
-writeFileSync(join(dir, `${version}.gz`), data);
-console.log(`${dir}/${version}.gz: ${records.length} regions from ${commands.length} commands, ${(data.length / 1e6).toFixed(2)} MB (${(Buffer.concat(records).length / 1e6).toFixed(1)} MB unpacked)`);
+// Code outside any file (generated at run time) is left out.
+for (const e of lifted) {
+  if (!e.file) continue;
+  const path = shell.kernel.realpath(e.file);
+  if (!byFile.has(path)) byFile.set(path, []);
+  byFile.get(path).push(encode(e));
+}
+const root = join(image, 'translations'), dir = join(root, version);
+rmSync(root, { recursive: true, force: true });
+mkdirSync(dir, { recursive: true });
+const index = {};
+let packed = 0;
+[...byFile].sort((a, b) => b[1].length - a[1].length).forEach(([path, records], i) => {
+  const data = gzipSync(Buffer.concat(records));
+  writeFileSync(join(dir, index[path] = `${i}.gz`), data);
+  packed += data.length;
+  if (i < 8) console.log(`  ${path}: ${records.length} regions, ${(data.length / 1e6).toFixed(2)} MB`);
+});
+writeFileSync(join(dir, 'index.json'), JSON.stringify(index));
+console.log(`${dir}: ${lifted.length} regions from ${commands.length} commands, in ${byFile.size} files, ${(packed / 1e6).toFixed(2)} MB`);

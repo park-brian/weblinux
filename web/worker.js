@@ -17,7 +17,7 @@ import { dohResolver } from '../src/linux/dns.js';
 import { relayConnector } from '../src/linux/relay.js';
 import { Overlay } from '../src/linux/overlay.js';
 import { Translator } from '../src/translate.js';
-import { translatorVersion, openTranslationCache, loadPrebuilt } from './translation-cache.js';
+import { translatorVersion, openTranslationCache, openPrebuilt } from './translation-cache.js';
 import { openOverlayStore } from './overlay-store.js';
 
 let shell = null;
@@ -26,7 +26,7 @@ const enc = new TextEncoder();
 self.onmessage = async ({ data: m }) => {
   if (m.type === 'start') {
     self.postMessage({ type: 'status', text: `loading ${m.image}` });
-    let cache = null, prebuilt = 0, atPrompt = null, overlay = null;
+    let cache = null, prebuilt = null, atPrompt = null, overlay = null;
     try {
       const fs = await ImageFS.fromURL(m.image);
       // Translations from earlier visits, and the image's own; the shell runs
@@ -35,16 +35,21 @@ self.onmessage = async ({ data: m }) => {
       const version = m.translate && await translatorVersion().catch(warn);
       if (version) {
         cache = await openTranslationCache(version).catch(warn);
-        // The image's once the shell is at its prompt: fetched and decoded during its start, they delay it by about a third.
-        atPrompt = () => loadPrebuilt(m.image, version).then((n) => { prebuilt = n; }, warn);
+        prebuilt = await openPrebuilt(m.image, version).catch(warn);
       }
+      // The image's translations for each program and library as it is first
+      // run, from the shell's prompt on: fetched and decoded during the
+      // shell's start, they would delay it.
+      let waiting = new Set(); // until then
+      const onExecutable = (path) => (waiting ? waiting.add(path) : prebuilt.load(path).catch(warn));
+      if (prebuilt) atPrompt = () => { const paths = waiting; waiting = null; paths.forEach(onExecutable); };
       const translate = m.translate && new Translator({ onLift: cache?.onLift });
       // The files changed in earlier visits (src/linux/overlay.js).
       const store = await openOverlayStore(m.image).catch(warn);
       overlay = store && new Overlay(store);
       if (m.reset) await overlay?.clear();
       // Names resolve through DNS over HTTPS (src/linux/dns.js); connections go out through the relay, if there is one.
-      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), connect: m.relay ? relayConnector(m.relay) : null, overlay, output: (b) => self.postMessage({ type: 'output', data: b }) });
+      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), connect: m.relay ? relayConnector(m.relay) : null, overlay, onExecutable: prebuilt && onExecutable, output: (b) => self.postMessage({ type: 'output', data: b }) });
     } catch (e) {
       self.postMessage({ type: 'status', text: `cannot load ${m.image}: ${e.message}` });
       return;
@@ -60,7 +65,7 @@ self.onmessage = async ({ data: m }) => {
     }, 2000);
     const tr = shell.kernel.translator;
     const stats = setInterval(() => self.postMessage({ type: 'stats', instructions: shell.kernel.insns, translated: tr?.stats.insns ?? 0,
-      ms: shell.engine.busyMs, lifted: tr?.stats.compiled ?? 0, cached: cache?.loaded ?? 0, saved: cache?.saved() ?? 0, prebuilt,
+      ms: shell.engine.busyMs, lifted: tr?.stats.compiled ?? 0, cached: cache?.loaded ?? 0, saved: cache?.saved() ?? 0, prebuilt: prebuilt?.loaded ?? 0,
       kept: overlay?.saved ?? 0, stored }), 500);
     shell.done.then((result) => self.postMessage({ type: 'exit', result }),
       (e) => self.postMessage({ type: 'status', text: `engine error: ${e?.stack ?? e}` })).finally(() => { clearInterval(stats); clearInterval(keep); });

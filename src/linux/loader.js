@@ -45,7 +45,7 @@ export function mapElf(mem, bytes, base, name = '') {
  * @param {import('../memory.js').Memory} p.mem
  * @param {import('../x86/cpu.js').CPU} p.cpu
  * @param {import('./kernel.js').Kernel} p.kernel for the filesystem and random bytes
- * @param {object} [p.proc] receives `brk`, the end of the executable
+ * @param {object} [p.proc] receives `brk`, the end of the executable, and `interp`, the interpreter's path if there is one
  * @param {Uint8Array} p.bytes executable
  * @param {string} p.path path of the executable, for AT_EXECFN and /proc/self/exe
  * @param {string[]} p.argv
@@ -70,7 +70,7 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
     if (L.bottomUp) next = interp.end;
   }
 
-  if (proc) proc.brk = exe.end;
+  if (proc) { proc.brk = exe.end; proc.interp = exe.elf.interp; }
 
   // Program headers: from PT_PHDR if present, else inside the first segment.
   const phdrSeg = exe.elf.segments.find((s) => s.type === PT_PHDR);
