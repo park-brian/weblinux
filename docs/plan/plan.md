@@ -1478,6 +1478,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.3 Prebuilt translations for distributions | `build-translations.js` runs `test/images/<image>.commands` (the shell's tools, Python, git, perl and the package manager without a network) in the Alpine and Debian page images, so the page starts them warm (5.7) | CI builds them from each image and the browser check there preloads them; their size recorded | dropped (see the notes) |
 | 8.4 Smaller translated code | Find what the 85 bytes of WebAssembly an instruction are (per instruction kind, from the Python run's regions: address computation, flag updates, memory checks, the dispatch after each block) and shrink the largest, such as shared helpers in place of repeated sequences | Bytes an instruction and the Python run's time recorded before and after; region check and bulk cases clean | done (85 to 66 bytes; see the notes) |
 | 8.5 Translations by program | An image's translations split by the file each region's code is in, with an index by real path (`translations/<version>/index.json`); the kernel reports each file mapped to be run (`onExecutable`: programs, interpreters, libraries) and the page fetches that file's translations then, from the prompt on. Then 8.3's commands for Alpine and Debian | The browser check runs Python in each distribution image and sees its translations arrive; the download for a visit that runs only the shell recorded | done (see the notes) |
+| 8.6 apt-get update | `tools/profile-run.js`: one program's run, from the host or an image, split as the benchmark splits it, with the hottest functions and the instructions the interpreter runs most, by form and by file and offset. Then what it showed for `apt-get update` in CI: the packed shifts, `pmuludq`, the half-register moves, and addresses with an address-size prefix, translated | The install case in CI (`apt-get update` and `install jq` from the Debian image) faster; lifting tests with planted bugs | done (6 min 50 s to 1 min 34 s; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1567,6 +1568,31 @@ largest):
   run of a short program still interprets; a later one, or a long one,
   runs them.
 
+### Notes from step 8.6 (2026-12-22)
+
+`apt-get update -q; apt-get install jq` from the Debian image in CI,
+13.6 billion instructions, profiled by `tools/profile-run.js`:
+
+| | Before | Packed shifts, `pmuludq`, half moves | Address-size prefix |
+| --- | ---: | ---: | ---: |
+| Time (profiled) | 428 s | 143 s | 114 s |
+| Entries into translated code from JavaScript | 161.6M | 64.6M | 1.9M |
+| Share of time in the interpreter | 61% | 38% | 15% (most of it the profiler's own counting) |
+
+- 98.5 percent of its instructions ran translated from the start, yet the
+  interpreter took 61 percent of the time: translated code left for it
+  about every 83 instructions, for one instruction, and each round trip
+  copies the registers out and back (`writeRegisters`, `readRegisters`:
+  22 percent). The count of instructions translated hides this; the count
+  of entries shows it.
+- The instructions: packed shifts by an immediate or a register (`psrld`,
+  `pslld` and the rest, in glibc and libgcrypt), `pmuludq` (apt's hash
+  table), `movhps`/`movlps`, and a `lea` with an address-size prefix once
+  every 35 instructions of libgcrypt's SHA-256 (gpgv), found with the new
+  list by file and offset. Rebuilding apt's cache from the host's lists
+  (`apt-cache gencaches`) reproduces the first ones without a network.
+- CI's install case went from 6 min 50 s to 1 min 34 s.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1592,7 +1618,7 @@ largest):
 - The terminal has no input method support (IME composition, phone keyboards) and draws wide characters (CJK, emoji) in one cell.
 - The deployed page ships Ubuntu's BusyBox binary (GPL-2.0). The page links to its source package; an image built from source here would remove the dependency on the distribution's build.
 - A hosted relay for the deployed page. Without `?relay=` its guest cannot connect out (names still resolve); with 7.6 a visitor can run `node tools/serve.js --relay` and point the page at it. A relay anyone can use is an open proxy; hosting one, with an allow list such as package mirrors and GitHub, is a decision about running a service, not code.
-- `apt-get update` from Debian's full index takes about 14 billion guest instructions (7 minutes in CI, 32M/s translated), nearly all parsing and hashing the package lists. Alpine's `apk add` takes seconds. A workload worth profiling for the translator.
+- `apt-get update` from Debian's full index takes about 14 billion guest instructions: 1.5 minutes in CI after 8.6 (7 before), at 120M/s.
 - Lockstep is slow after a million instructions on kernels without soft-dirty tracking; a cheaper way to find pages a system call wrote (per call, from its arguments) would fix it.
 
 ## Progress log
@@ -1652,3 +1678,4 @@ largest):
 | 2026-12-21 | 8.2 | 46 | The Python benchmark in `tools/bench.js` and CI, and every workload's time against native: `fib(30)` 59 times native cold; the lift threshold stays at 100; the spec's Python target revised |
 | 2026-12-21 | 8.4 | 48 | Memory checks out of line in one function per module: 85 to 66 bytes of WebAssembly an instruction, run time unchanged |
 | 2026-12-22 | 8.5 | 49 | An image's translations fetched per program as it first runs; Alpine and Debian ship Python's, git's and the package manager's, and a visit that runs only the shell fetches 1.6 to 2.7 MB of them |
+| 2026-12-22 | 8.6 | 50 | `tools/profile-run.js`; packed shifts, `pmuludq`, half-register moves and 32-bit addresses translated: `apt-get update` and an install in CI 6 min 50 s to 1 min 34 s |

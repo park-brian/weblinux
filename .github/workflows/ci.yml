@@ -101,9 +101,6 @@ jobs:
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/network.json
       - name: A package installed with the image's package manager, against Docker
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/packages.json
-      - name: Profile apt-get update (temporary, step 8.6)
-        if: matrix.distro == 'debian'
-        run: node tools/profile-run.js --image build/debian --top 30 --interpreted -- /bin/sh -c 'apt-get update -q; apt-get install -y -q --no-install-recommends jq > /dev/null; jq --version'
       - name: Translations from the commands the page's image is built with
         run: node tools/build-translations.js build/${{ matrix.distro }} --commands test/images/${{ matrix.distro }}.commands
       - name: The shell from the image in Chromium; Python's translations fetched at its first run; from Alpine's, a package installed through the relay is kept after a reload

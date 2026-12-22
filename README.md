@@ -45,6 +45,7 @@ node tools/verify-run.js --translate --check --threshold 2 test/cases.json  # wi
 node tools/verify-run.js --translate --memory pool test/distro.json  # Python, git and perl from the host's distribution
 node tools/lockstep.js -x build/programs/arith    # first instruction whose result differs from the CPU
 node tools/bench.js                               # instructions per second, interpreted and translated
+node tools/profile-run.js --interpreted -- CMD...  # where one program's run goes
 ```
 
 The shell in a browser tab:
