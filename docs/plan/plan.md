@@ -1511,7 +1511,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.5 Translations by program | An image's translations split by the file each region's code is in, with an index by real path (`translations/<version>/index.json`); the kernel reports each file mapped to be run (`onExecutable`: programs, interpreters, libraries) and the page fetches that file's translations then, from the prompt on. Then 8.3's commands for Alpine and Debian | The browser check runs Python in each distribution image and sees its translations arrive; the download for a visit that runs only the shell recorded | done (see the notes) |
 | 8.6 apt-get update | `tools/profile-run.js`: one program's run, from the host or an image, split as the benchmark splits it, with the hottest functions and the instructions the interpreter runs most, by form and by file and offset. Then what it showed for `apt-get update` in CI: the packed shifts, `pmuludq`, the half-register moves, and addresses with an address-size prefix, translated | The install case in CI (`apt-get update` and `install jq` from the Debian image) faster; lifting tests with planted bugs | done (6 min 50 s to 1 min 34 s; see the notes) |
 | 8.7 Entry at any block | A region is entered at any of its blocks, not only the one it was lifted from: the block's number is a parameter of the region's function and is kept in the lookup cache beside the table slot. A block that a region here already has is neither counted nor lifted again | gcc, rustc and Python before and after; region check, bulk cases and runtimes clean | done (a third of the time off rustc; see the notes) |
-| 8.8 String compares | `pcmpistri` and its kin translated: glibc's `strcspn`, `strspn` and `strstr` run them, and each now leaves translated code | The shell loop faster; lifting tests with random operands | next |
+| 8.8 String compares | `pcmpistri` of bytes translated, but for ranges: glibc's `strcspn`, `strspn`, `strcmp` and `strstr` run it, and each left translated code for the interpreter. The work is one WebAssembly function that every region imports. `xchg r8, rax` too | The shell loop faster; every control byte against the interpreter, with planted bugs | done (the shell loop twice as fast; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1654,6 +1654,17 @@ already had, which then got a region of their own.
   and 18 in translated code. A block's first runs and the entries from
   JavaScript (427,000) are the next things to make cheaper.
 
+### Notes from step 8.8 (2026-12-22)
+
+- The shell loop entered translated code 732,000 times in 20,000
+  iterations, 36 each: `pcmpistri` ended 33 of them and `xchg r8, rax` 3.
+  Without them it enters 12,500 times, and takes 3.0 s where it took 6.7 s.
+- `gcc` and `rustc` run no instruction often that is not translated: what
+  the interpreter runs there (15.8 and 49.5 million instructions) is the
+  first runs of each block. The next step for them is a faster
+  interpreter, or fewer runs before a block is translated once lifting is
+  cheaper.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1742,3 +1753,4 @@ already had, which then got a region of their own.
 | 2026-12-22 | 6.10 | 51 | Node, Bun, PHP, Ruby, Rust, gcc, g++, rustc and `go build` match native; compiled modules are limited, which kept large compilers from crashing the engine |
 | 2026-12-22 | 8.6 | 50 | `tools/profile-run.js`; packed shifts, `pmuludq`, half-register moves and 32-bit addresses translated: `apt-get update` and an install in CI 6 min 50 s to 1 min 34 s |
 | 2026-12-22 | 8.7 | 53 | Regions are entered at any of their blocks, so code is translated once instead of about three times: `rustc` 134 s to 91 s, `gcc` 21.3 s to 17.5 s, Python `fib(29)` 11.2 s to 8.6 s |
+| 2026-12-22 | 8.8 | 54 | `pcmpistri` and `xchg r8, rax` translated: the shell loop 6.7 s to 3.0 s |

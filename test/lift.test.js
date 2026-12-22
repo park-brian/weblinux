@@ -184,6 +184,7 @@ const CASES = [
   ['48 87 33', 'xchg qword ptr [rbx], rsi'],
   ['97', 'xchg eax, edi'],
   ['49 91', 'xchg r9, rax'],
+  ['41 90', 'xchg r8d, eax'],
   ['0f c8', 'bswap eax'],
   ['48 0f c9', 'bswap rcx'],
   ['49 0f ca', 'bswap r10'],
@@ -306,6 +307,7 @@ const CASES = [
   ['66 0f 3a 0f d3 10', 'palignr xmm2, xmm3, 16'],
   ['66 0f 3a 0f e5 15', 'palignr xmm4, xmm5, 21'],
   ['66 0f 3a 0f 33 28', 'palignr xmm6, xmmword ptr [rbx], 40'],
+  ['66 0f 3a 63 03 1a', 'pcmpistri xmm0, xmmword ptr [rbx], 0x1a'],
   ['66 0f 38 00 c1', 'pshufb xmm0, xmm1'],
   ['66 0f 38 00 13', 'pshufb xmm2, xmmword ptr [rbx]'],
   ['66 0f 38 38 c1', 'pminsb xmm0, xmm1'],
@@ -615,6 +617,22 @@ test('every condition and flag reader after a flag writer matches the interprete
         assert.equal(n, states.length - 1, `${where}: runs as far as the interpreter`);
         assert.deepEqual(state(cpu, mem), states[n], where);
       }
+    }
+  }
+});
+
+test('pcmpistri of bytes matches the interpreter for every control byte', () => {
+  const mem = setup(), at = CODE + 0x7000;
+  for (let imm = 0; imm < 128; imm += 2) {
+    mem.writeBytes(at, Uint8Array.of(0x66, 0x0f, 0x3a, 0x63, 0xca, imm, 0xcc)); // pcmpistri xmm1, xmm2, imm
+    const tr = new Translator({ threshold: 1, check: 40 }); // which compares, and throws where they differ
+    for (let trial = 0; trial < 40; trial++) {
+      const cpu = new CPU(mem);
+      cpu.rip = at; cpu.r[1] = rand64(); cpu.flags = 0x202 | (Number(rand64() & 0xfffn) & 0x8d5);
+      // Few different bytes, and zeros in some, so that strings match and end.
+      const letters = trial % 4 + 1, zeros = trial & 4 ? 6n : 40n;
+      for (let i = 16; i < 48; i++) cpu.xmm[i] = rand64() % zeros ? 0x7f + Number(rand64() % BigInt(letters)) : 0;
+      assert.equal(tr.enter(cpu, mem, 10), (imm & 0xc) === 4 ? 0 : 1); // ranges are left to the interpreter
     }
   }
 });
