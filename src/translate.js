@@ -45,35 +45,43 @@ import { Fault, PAGE_SIZE, PROT_EXEC, PROT_WRITE } from './memory.js';
  * Where each region's function is, by key, shared by every address space and
  * translator: { bundle, index }. A bundle is the regions of one module: their
  * function bodies until one is first run, then the module, null if it does
- * not compile. A region lifted here is a bundle of its own; preloaded ones
- * share theirs (step 8.14), because control passing between modules costs
+ * not compile. A region lifted here is a bundle of its own at first; preloaded
+ * ones share theirs (step 8.14), because control passing between modules costs
  * many times what it does inside one when they are thousands: each has its
  * own instance, and code on pages of its own.
  */
 const modules = new Map();
-/** The most preloaded regions in one bundle: V8 compiles each function when it first runs, but decodes them all at once. */
-const BUNDLE = 512;
+/**
+ * The regions in one bundle: V8 compiles each function when it first runs,
+ * but decodes them all at once. As many regions lifted here are compiled
+ * again as one (gather), since each module takes two memory mappings in V8,
+ * and Linux gives a process 65,530: at about 32,000 modules V8 aborts, with
+ * the tab, and npm run a few times, or rustc, makes as many regions.
+ */
+const BUNDLE = 1024;
+let alone = []; // regions with a module each: { key, body, bundle }
 /** Lifted regions by the rip of each of their blocks, shared likewise: [{ rip, key, blocks, code (each block's bytes), stops (rips) }]. */
 const lifted = new Map();
 const LIFTED_PER_RIP = 4;
 
-/**
- * Compiled modules kept before all are dropped and hot code is translated
- * again. Each takes two memory mappings in V8, and Linux gives a process
- * 65,530: at about 32,000 modules V8 aborts, with the tab. BusyBox's shell
- * makes some hundreds, Python some thousands; rustc alone would pass it.
- */
-const MAX_MODULES = 16384;
-let compiledModules = 0;
+/** Regions kept before all are dropped and hot code is translated again: each holds some kilobytes of machine code. */
+const MAX_REGIONS = 65536;
+let compiledRegions = 0;
 const CHAIN = regionModule([]); // for its chain()
 const everyRegions = new Set(); // a WeakRef to each Regions, for flush()
 
-function compile(bodies) {
-  compiledModules++;
-  return regionModule(bodies);
+/** Compile the regions with a module each as one bundle, and run them from it wherever they run. Not while translated code runs. */
+function gather() {
+  const bundle = { bodies: null, module: regionModule(alone.map((e) => e.body)) }, from = new Set(alone.map((e) => e.bundle));
+  alone.forEach(({ key }, index) => modules.set(key, { bundle, index }));
+  alone = [];
+  for (const ref of everyRegions) {
+    const regions = ref.deref();
+    if (regions) regions.move(from, bundle); else everyRegions.delete(ref);
+  }
 }
 
-/** Drop every compiled module and what refers to one. Preloaded regions not compiled yet stay. Not while translated code runs. */
+/** Drop every compiled region. Preloaded ones not compiled yet stay. Not while translated code runs. */
 function flush() {
   for (const [key, m] of modules) if (m.bundle.module !== undefined) modules.delete(key);
   for (const [rip, list] of lifted) {
@@ -84,7 +92,8 @@ function flush() {
     const regions = ref.deref();
     if (regions) regions.clear(); else everyRegions.delete(ref);
   }
-  compiledModules = 0;
+  alone = [];
+  compiledRegions = 0;
 }
 
 /** Where region `key`'s function is, its bundle compiled, or null if there is none. */
@@ -93,7 +102,8 @@ function compiled(key) {
   if (!m) return null;
   const { bundle } = m;
   if (bundle.module === undefined) {
-    try { bundle.module = compile(bundle.bodies); } catch { bundle.module = null; }
+    try { bundle.module = regionModule(bundle.bodies); } catch { bundle.module = null; }
+    compiledRegions += bundle.bodies.length;
     bundle.bodies = null;
   }
   return bundle.module && m;
@@ -193,6 +203,17 @@ class Regions {
     return fns;
   }
 
+  /** Run the regions here whose functions are from the bundles `from` from `bundle`, which has them all. */
+  move(from, bundle) {
+    for (const r of new Set([...this.run.values(), ...this.kept.values()])) {
+      const m = modules.get(r.entry.key);
+      if (!r.fn || m?.bundle !== bundle) continue;
+      r.fn = this.functions(bundle)[m.index];
+      this.table.set(r.slot, r.fn);
+    }
+    for (const b of from) this.instances.delete(b);
+  }
+
   /** Region r, which has a table slot, runs here: every block of it that no other region here has. */
   own(r) {
     r.owner = this;
@@ -234,6 +255,7 @@ class Regions {
   /** Drop region r if a block of it overlaps [start, end). */
   dropIf(r, start, end) {
     if (!r.blocks.some((b) => b.rip < end && b.rip + b.len > start)) return false;
+    this.table.set(r.slot, null);
     // Its instructions may still point at it, and outlive this address space.
     r.owner = null;
     r.fn = null;
@@ -259,10 +281,10 @@ export class Translator {
    * @param {(e: {rip: number, body: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[], file: string}) => void} [opts.onLift]
    *   called with each region compiled for the first time, and its function's body, to keep for preload();
    *   `file` names the mapping its entry is in (the program's or a library's path, or '')
-   * @param {number} [opts.maxModules] compiled modules kept, by every translator, before all are dropped
+   * @param {number} [opts.maxRegions] regions kept, by every translator, before all are dropped
    */
-  constructor({ threshold = 100, check = 0, onLift = null, maxModules = MAX_MODULES } = {}) {
-    this.maxModules = maxModules;
+  constructor({ threshold = 100, check = 0, onLift = null, maxRegions = MAX_REGIONS } = {}) {
+    this.maxRegions = maxRegions;
     this.threshold = threshold;
     this.check = check;
     this.onLift = onLift;
@@ -369,7 +391,10 @@ export class Translator {
     const { blocks } = region;
     const e = { rip, key: region.key, blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
     if (!compiled(e.key)) {
-      modules.set(e.key, { bundle: { bodies: null, module: compile([region.body]) }, index: 0 });
+      const bundle = { bodies: null, module: regionModule([region.body]) };
+      modules.set(e.key, { bundle, index: 0 });
+      compiledRegions++;
+      alone.push({ key: e.key, body: region.body, bundle });
       this.stats.compiled++;
       keep(e);
       this.onLift?.({ rip, body: region.body, blocks, code: e.code, stops: e.stops, file: regions.mem.vmaAt(rip)?.name ?? '' });
@@ -395,7 +420,7 @@ export class Translator {
    * so an exit before an instruction it must run makes progress.
    */
   enter(cpu, mem, budget) {
-    if (compiledModules >= this.maxModules) { flush(); this.stats.flushed++; }
+    if (compiledRegions >= this.maxRegions) { flush(); this.stats.flushed++; } else if (alone.length >= BUNDLE) gather();
     let regions = mem.regions;
     if (regions?.space !== mem.space) this.adoptAll(cpu, regions = mem.regions = new Regions(mem)); // new, or moved by expand()
     let to = this.region(cpu, regions, cpu.rip);
