@@ -110,7 +110,7 @@ const unsupported = () => { throw UNSUPPORTED; };
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
  * @param {(rip: number) => boolean} [seen] whether a block start has run (only the entry block is lifted without it)
  * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: {rip: number, insn: object}[]} | null}
- *   the module (importing function `m.x87` (x87Helper in translate.js), memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
+ *   the module (importing functions `m.x87` (x87Helper in translate.js), `m.chain` (CHAIN) and `m.pcmpistri`, memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
  *   `m.lo` and `m.hi` (the address range), i32 globals `m.marks` (the byte offset of lo's page in the
  *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget, block)`),
  *   a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
@@ -329,6 +329,7 @@ REGION.importMemory('m', 'mem', { min: 1, max: 65535 });
 // instance would hold its own copy of it (V8's dispatch table), resized as
 // the table grows: memory that grows with regions times table size.
 const CHAIN_FN = REGION.importFunc('m', 'chain', REGION.type(['i32', 'i32', 'i32', 'i32'], ['i32']));
+const PCMPISTRI_FN = REGION.importFunc('m', 'pcmpistri', REGION.type(['v128', 'v128', 'i32'], ['i32']));
 REGION.importGlobal('m', 'lo', 'i64');
 REGION.importGlobal('m', 'hi', 'i64');
 REGION.importGlobal('m', 'marks', 'i32');
@@ -342,6 +343,52 @@ export const CHAIN = (() => {
   m.export('chain', 'func', m.func(run, [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).i32Const(MAX_BLOCKS - 1).op(OP.i32_and)
     .localGet(3).i32Const(MAX_BLOCKS).op(OP.i32_div_u).i32Const(1).op(OP.i32_sub).returnCallIndirect(run)));
   return new WebAssembly.Module(new Uint8Array(m.bytes()));
+})();
+/**
+ * pcmpistri(a, b, imm) for bytes, as pcmpstr in sse4.js (step 8.8): the
+ * flags it leaves, and the index it finds << 16. One instance serves every
+ * region. It has no memory, and not every aggregation: `ranges` is the
+ * interpreter's.
+ */
+export const pcmpistri = (() => {
+  const m = new Module();
+  const [A, B, IMM, VA, VB, RES, EQ, I] = [0, 1, 2, 3, 4, 5, 6, 7];
+  m.export('pcmpistri', 'func', m.func(m.type(['v128', 'v128', 'i32'], ['i32']), ['i32', 'i32', 'i32', 'i32', 'i32'], (c) => {
+    // VA and VB: a bit for each byte before the first zero.
+    for (const [v, bits] of [[A, VA], [B, VB]]) {
+      c.localGet(v).simd('v128_const', ZERO).simd('i8x16_eq').simd('i8x16_bitmask').localTee(bits)
+        .i32Const(0).localGet(bits).op(OP.i32_sub).op(OP.i32_and).i32Const(1).op(OP.i32_sub).i32Const(0xffff).op(OP.i32_and).localSet(bits);
+    }
+    const agg = (n) => c.localGet(IMM).i32Const(0xc).op(OP.i32_and).i32Const(n).op(OP.i32_eq);
+    agg(8);
+    c.if(); // equal each: equal bytes, or both past the end
+    c.localGet(A).localGet(B).simd('i8x16_eq').simd('i8x16_bitmask').localGet(VA).op(OP.i32_and).localGet(VB).op(OP.i32_and)
+      .localGet(VA).localGet(VB).op(OP.i32_or).i32Const(0xffff).op(OP.i32_xor).op(OP.i32_or).localSet(RES);
+    c.else(); // for each byte I of a, where it is in b: anywhere (equal any), or I after where a starts (equal ordered)
+    agg(0xc);
+    c.i32Const(0xffff).op(OP.i32_mul).localSet(RES);
+    c.block().loop();
+    c.localGet(VA).localGet(I).op(OP.i32_shr_u).op(OP.i32_eqz).brIf(1);
+    c.localGet(B).localGet(A).localGet(I).simd('i8x16_splat').simd('i8x16_swizzle').simd('i8x16_eq').simd('i8x16_bitmask').localGet(VB).op(OP.i32_and).localSet(EQ);
+    agg(0xc);
+    c.if();
+    c.localGet(EQ).i32Const(0xffff0000 | 0).op(OP.i32_or).localGet(I).op(OP.i32_shr_u).localGet(RES).op(OP.i32_and).localSet(RES); // past b's 16 bytes counts as found
+    c.else().localGet(RES).localGet(EQ).op(OP.i32_or).localSet(RES).end();
+    c.localGet(I).i32Const(1).op(OP.i32_add).localSet(I).br(0);
+    c.end().end().end();
+    // Polarity: all negated, or only where b has bytes.
+    c.localGet(RES).localGet(VB).i32Const(0xffff).localGet(IMM).i32Const(0x20).op(OP.i32_and).op(OP.select)
+      .i32Const(0).localGet(IMM).i32Const(0x10).op(OP.i32_and).op(OP.select).op(OP.i32_xor).localSet(RES);
+    // CF: found; ZF, SF: b, a ends here; OF: at the first byte.
+    c.localGet(RES).i32Const(0).op(OP.i32_ne);
+    for (const [bits, flag] of [[VB, ZF], [VA, SF]]) c.localGet(bits).i32Const(0xffff).op(OP.i32_ne).i32Const(flag).op(OP.i32_mul).op(OP.i32_or);
+    c.localGet(RES).i32Const(1).op(OP.i32_and).i32Const(OF).op(OP.i32_mul).op(OP.i32_or);
+    // The last or the first, or 16.
+    c.i32Const(31).localGet(RES).op(OP.i32_clz).op(OP.i32_sub).i32Const(16).localGet(RES).op(OP.select)
+      .localGet(RES).i32Const(0x10000).op(OP.i32_or).op(OP.i32_ctz)
+      .localGet(IMM).i32Const(0x40).op(OP.i32_and).op(OP.select).i32Const(16).op(OP.i32_shl).op(OP.i32_or);
+  }));
+  return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(m.bytes()))).exports.pcmpistri;
 })();
 /**
  * check(addr, span, size, need) for Lifter.check: 0 if [addr, addr + size)
@@ -853,8 +900,9 @@ class Lifter {
         this.setReg(insn.reg, size, insn, () => c.localGet(T));
         return;
       }
-      case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: { // xchg r, rax
+      case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: { // xchg r, rax
         const n = (op & 7) | (insn.rexB << 3);
+        if (n === RAX) return; // nop, pause
         this.getReg(n, sz, insn); c.localSet(T);
         this.setReg(n, sz, insn, () => this.getReg(RAX, sz, insn));
         this.setReg(RAX, sz, insn, () => c.localGet(T));
@@ -879,9 +927,6 @@ class Lifter {
         this.setReg(insn.reg, sz, insn, () => this.offset(insn));
         return;
       }
-      case 0x90:
-        if (insn.rexB) unsupported(); // xchg r8, rax
-        return;
       case 0x9b: return; // fwait: x87 exceptions never trap
       case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
         return this.x87(insn);
@@ -1416,14 +1461,22 @@ class Lifter {
 
   /**
    * The SSSE3 and SSE4 forms (maps 0F 38 and 0F 3A, step 6.7) that real
-   * programs run often and WebAssembly has: palignr and pshufb (glibc's
-   * memcpy and string functions), and lanewise min, max, abs, compares,
+   * programs run often and WebAssembly has: palignr, pshufb and pcmpistri
+   * (glibc's memcpy and string functions), and lanewise min, max, abs, compares,
    * multiply and widening moves. False for the rest, which the interpreter runs.
    */
   sse4(insn) {
     const c = this.c, op = insn.opcode, reg = insn.reg;
     if (insn.mandatory !== 0x66 || (insn.map !== MAP_0F38 && insn.map !== MAP_0F3A)) return false;
     if (insn.map === MAP_0F3A) {
+      if (op === 0x63 && !(insn.imm & 1n) && (insn.imm & 0xcn) !== 4n) { // pcmpistri of bytes, but not in ranges
+        if (insn.mod !== 3) this.ea16(insn, false);
+        this.xget(reg); this.xsrc(insn);
+        c.i32Const(Number(insn.imm & 0xffn)).call(PCMPISTRI_FN).localTee(OVF);
+        c.i32Const(0xffff).op(OP.i32_and).localGet(this.F).i32Const(~(CF | OF | AF | SZP)).op(OP.i32_and).op(OP.i32_or).localSet(this.F);
+        c.localGet(OVF).i32Const(16).op(OP.i32_shr_u).op(OP.i64_extend_i32_u).localSet(G(RCX));
+        return true;
+      }
       if (op !== 0x0f) return false;
       // palignr: bytes n.. of the source, then the destination, then zeros.
       const n = Number(insn.imm & 0xffn);

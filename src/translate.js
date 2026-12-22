@@ -34,7 +34,7 @@
 // memory back end can run translated code; with the sparse one the
 // interpreter runs everything.
 
-import { liftRegion, lookupEntry, lookupTarget, regionKey, CHAIN } from './x86/lift.js';
+import { liftRegion, lookupEntry, lookupTarget, regionKey, pcmpistri, CHAIN } from './x86/lift.js';
 import { EXIT, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 import { Fault, PAGE_SIZE, PROT_EXEC, PROT_WRITE } from './memory.js';
 
@@ -133,7 +133,8 @@ class Regions {
     this.slots = warm?.slots ?? 0;
     this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
-    this.imports = { m: { x87: x87Helper, mem: mem.space.wasm, chain: new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports.chain, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
+    const { chain } = new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports;
+    this.imports = { m: { x87: x87Helper, chain, pcmpistri, mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.run = new Map(); // block rip -> the region that runs it: { fn, entry, blocks, checked (runs from each block), slot, owner }
     this.pages = new Map(); // page -> regions with a block on it (some since dropped), for drop()
     this.lo = Infinity;     // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
