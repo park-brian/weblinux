@@ -485,11 +485,10 @@ class Lifter {
     c.end();
   }
 
-  /** Push the memory operand's offset (without a segment base), as lea computes it. */
+  /** Push the memory operand's offset (without a segment base), as lea computes it: 32 bits wide with an address-size prefix. */
   offset(insn) {
     const c = this.c;
-    if (insn.adsize) unsupported();
-    if (insn.ripRel) { c.i64Const(BigInt(this.next) + BigInt(insn.disp)); return; }
+    if (insn.ripRel) { c.i64Const((BigInt(this.next) + BigInt(insn.disp)) & (insn.adsize ? M32 : M64)); return; }
     c.i64Const(insn.disp);
     if (insn.base >= 0) c.localGet(G(insn.base)).op(OP.i64_add);
     if (insn.index >= 0) {
@@ -497,6 +496,7 @@ class Lifter {
       if (insn.scale) c.i64Const(insn.scale).op(OP.i64_shl);
       c.op(OP.i64_add);
     }
+    if (insn.adsize) c.i64Const(M32).op(OP.i64_and);
   }
 
   /** Compute the memory operand's address into ADDR and check it for `size` bytes. */
@@ -505,7 +505,7 @@ class Lifter {
     this.offset(insn);
     if (insn.seg === 'fs' || insn.seg === 'gs') c.localGet(REC).mem('i64_load', insn.seg === 'fs' ? R.FS_BASE : R.GS_BASE).op(OP.i64_add);
     c.localSet(ADDR);
-    if (insn.seg) { this.check(size, write); return; }
+    if (insn.seg || insn.adsize) { this.check(size, write); return; } // proofs below assume no wrapping at 32 bits
     const regs = insn.ripRel ? [] : [insn.base, insn.index].filter((n) => n >= 0).map(G);
     const key = insn.ripRel ? '' : `${insn.base},${insn.index},${insn.scale}`;
     const d = insn.ripRel ? this.next + Number(insn.disp) : Number(insn.disp), e = d + size;
