@@ -122,6 +122,12 @@ test('wasm: guest addresses are biased into one WebAssembly memory, which grows'
   assert.throws(() => m.map(2 ** 32, 4096, PROT_READ), /outside/);
 });
 
+test('a memory grows by little more than its mappings need', () => {
+  const m = new WasmMemory();
+  for (let at = 1; at <= 12; at++) m.map(at * 0x4000000, 4096, PROT_READ); // 64 MB further each time
+  assert.ok(m.wasm.buffer.byteLength <= 13 * 0x4000000, `${m.wasm.buffer.byteLength >> 20} MB`);
+});
+
 test('pool: small address spaces share memories in slots at their own addresses', () => {
   const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
   const a = pool.create(), b = pool.create(), low = pool.create({ low: true });
