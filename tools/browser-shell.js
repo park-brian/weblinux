@@ -131,6 +131,10 @@ const speed = await page.evaluate(() => document.getElementById('speed')?.textCo
 // them and lifts few itself; an image with translations
 // (tools/build-translations.js) gives them to the first visit, each
 // program's as it first runs.
+const PRINT_42 = {
+  python3: "python3 -c 'print(6 * 7)'",
+  go: `printf 'package main\\nimport "fmt"\\nfunc main() { fmt.Println(6 * 7) }\\n' > /tmp/a.go; go run /tmp/a.go`,
+};
 let cache = '';
 if (!crossOrigin) {
   const stats = () => page.evaluate(() => window.stats);
@@ -138,13 +142,14 @@ if (!crossOrigin) {
   if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
   const translated = !args.includes('--interpret');
   const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
-  // An image's translations for a program come with its first run: Python's, where it has Python.
-  if (prebuilt && translated && /^\/\S*python3$/m.test(await run('command -v python3'))) {
+  // An image's translations for a program come with its first run: Python's or Go's, in an image with either.
+  for (const [program, command] of prebuilt && translated ? Object.entries(PRINT_42) : []) {
+    if (!new RegExp(`^/\\S*/${program}$`, 'm').test(await run(`command -v ${program}`))) continue;
     const had = (await stats()).prebuilt, end = Date.now() + 15000;
-    if (!/^42$/m.test(await run(`python3 -c 'print(6 * 7)'`, 60000))) await fail('python3');
+    if (!/^42$/m.test(await run(command, 180000))) await fail(program);
     let n;
-    while ((n = (await stats()).prebuilt) <= had) { if (Date.now() > end) await fail(`no translations for python3 (${had} before)`); await page.waitForTimeout(100); }
-    cache = `; python3's first run fetched ${n - had} translations`;
+    while ((n = (await stats()).prebuilt) <= had) { if (Date.now() > end) await fail(`no translations for ${program} (${had} before)`); await page.waitForTimeout(100); }
+    cache += `; ${program}'s first run fetched ${n - had} translations`;
   }
   const was = (await stats()).stored;
   await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/profile');
