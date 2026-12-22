@@ -37,6 +37,7 @@ const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, DF = 0x400, OF = 0x80
 const SZP = SF | ZF | PF;
 const RAX = 0, RCX = 1, RDX = 2, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
 
+const LOW_DWORDS = [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
 /** Packed shifts by lane width and the reg field of 0F 71 to 73 (2 logical right, 4 arithmetic right, 6 left). */
 const SHIFTS = {
   2: { 2: 'i16x8_shr_u', 4: 'i16x8_shr_s', 6: 'i16x8_shl' },
@@ -1521,6 +1522,31 @@ class Lifter {
           return true;
         }
         return false;
+      case 0x12: case 0x13: case 0x16: case 0x17: { // movlps/movlpd, movhps/movhpd, movhlps, movlhps
+        if (pfx !== 0 && pfx !== 0x66) return false;
+        const lane = op >= 0x16 ? 1 : 0;
+        if (op & 1) { // store a half
+          if (insn.mod === 3) return false;
+          this.ea(insn, 8, true);
+          this.store(8, () => { this.xget(reg); c.simd('i64x2_extract_lane', lane); });
+          return true;
+        }
+        if (insn.mod === 3) { // movhlps: the low half from the source's high one; movlhps: the high half from its low one
+          if (pfx) return false;
+          this.xset(reg, () => { this.xget(reg); this.xget(insn.rm); c.simd('i64x2_extract_lane', 1 - lane).simd('i64x2_replace_lane', lane); });
+          return true;
+        }
+        this.ea(insn, 8);
+        this.xset(reg, () => { this.xget(reg); this.load(8); c.simd('i64x2_replace_lane', lane); });
+        return true;
+      }
+      case 0xf4: { // pmuludq: the low dwords of each qword, multiplied unsigned
+        if (pfx !== 0x66) return false;
+        if (insn.mod !== 3) this.ea16(insn, true);
+        const low = () => c.simd('v128_const', LOW_DWORDS).simd('v128_and');
+        this.xset(reg, () => { this.xget(reg); low(); this.xsrc(insn); low(); c.simd('i64x2_mul'); });
+        return true;
+      }
       case 0xd6: { // movq xmm/m64, xmm
         if (pfx !== 0x66) return false;
         const low = () => { this.xget(reg); c.simd('i64x2_extract_lane', 0); };
