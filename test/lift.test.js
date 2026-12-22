@@ -853,7 +853,7 @@ test('address spaces share decodings of the same bytes, and count runs each on t
   assert.notEqual(space(Uint8Array.of(0x48, 0xff, 0xc8, 0xcc)).cpu.fetch(at), a.cpu.fetch(at)); // dec rax
 });
 
-test('past maxModules every region is dropped, in every address space, and hot code is translated again', () => {
+test('past maxRegions every region is dropped, in every address space, and hot code is translated again', () => {
   // inc rax; int3, at addresses no other test uses.
   const at = CODE + 0x5800, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
   const space = () => { const mem = setup(); mem.writeBytes(at, code); mem.writeBytes(at + 64, code); return { mem, cpu: new CPU(mem) }; };
@@ -861,14 +861,32 @@ test('past maxModules every region is dropped, in every address space, and hot c
   const enter = ({ cpu, mem }, rip = at) => { cpu.rip = rip; return tr.enter(cpu, mem, 10); };
   const a = space(), b = space();
   assert.deepEqual([enter(a), enter(a), enter(b)], [0, 1, 1]);
-  tr.maxModules = 1;
+  tr.maxRegions = 1;
   enter(a, at + 64);
-  tr.maxModules = Infinity;
+  tr.maxRegions = Infinity;
   assert.equal(tr.stats.flushed, 1);
   assert.deepEqual([a, b].map((s) => s.mem.regions.run.size), [0, 0]);
   assert.deepEqual([enter(b), enter(b), enter(a)], [0, 1, 1]);
   assert.equal(b.cpu.r[0], 2n);
   assert.deepEqual([tr.stats.compiled, tr.stats.reused], [2, 2]);
+});
+
+test('a thousand regions lifted one by one come to share a module, wherever they run', () => {
+  // inc rax; jmp to the next, 1,100 times, then int3, at an address no other test uses.
+  const at = 0x2000000, n = 1100, tr = new Translator({ threshold: 1 });
+  const space = () => {
+    const mem = setup();
+    mem.map(at, n * 16 + 16, PROT_READ | PROT_EXEC);
+    for (let i = 0; i < n; i++) mem.writeBytes(at + 16 * i, Uint8Array.of(0x48, 0xff, 0xc0, 0xeb, 0x0b));
+    mem.writeBytes(at + 16 * n, Uint8Array.of(0xcc));
+    return new CPU(mem);
+  };
+  const run = (cpu) => { cpu.rip = at; cpu.r[0] = 0n; while (cpu.rip !== at + 16 * n) assert.ok(tr.enter(cpu, cpu.mem, 100)); return cpu.r[0]; };
+  const a = space(), b = space();
+  tr.enter(Object.assign(b, { rip: at }), b.mem, 1); // b has the first, from a module of its own
+  assert.deepEqual([run(a), run(a), run(b), run(b)], [1100n, 1100n, 1100n, 1100n]);
+  assert.equal(tr.stats.compiled, n);
+  assert.ok(a.mem.regions.instances.size < 200 && b.mem.regions.instances.size < 200, 'most share a module');
 });
 
 test('regions are dropped when their code is unmapped or written', () => {

@@ -1518,6 +1518,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.12 A Go image | `test/images/go.Dockerfile`: Go 1.25 on Alpine with the standard library compiled in its own tree, and translations of a first `go run`. The page offers it beside Alpine and Debian | CI runs `go run` from it in Chromium and sees its translations arrive | done (a first `go run` from over 10 minutes to 22 s; see the notes) |
 | 8.13 A Node image | `test/images/node.Dockerfile`: Node 22 and npm on Alpine, with translations of `node`, `fetch` and npm commands; and what it showed broken: npm crashed, and `fetch` failed | CI fetches from a server in Node in Chromium; a test of how a new process's strings are laid out | done (see the notes) |
 | 8.14 Faster npm | What an npm command's time goes to once translated: instructions left to the interpreter (`cmpxchg`, `xadd`, `ret imm16`, `cld`, `shufps`), blocks found by comparing, and a module for every region. Saved translations share modules | npm commands a third faster in Chromium; every case the same, with the region check | done (see the notes) |
+| 8.15 Regions past 16,000 | Regions translated in the page move into shared modules, a thousand at a time, so a visit no longer drops every translation at 16,384 modules, V8's limit being near | A test of a thousand regions lifted one by one; `npm ls` over and over in Chromium without saved translations | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1802,6 +1803,22 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - Records hold a function's body, not a module, so an image's translations
   are 5% smaller too.
 
+### Notes from step 8.15 (2026-12-22)
+
+- Without saved translations, `npm init` and two `npm ls` in one visit make
+  about 16,000 regions. Every one was then dropped, and the third `npm ls`
+  took over 80 s, or crashed with `SIGSEGV`, or never came back.
+- 1,024 regions with a module each are now compiled again as one module and
+  run from it wherever they run. `npm ls` again and again: 22 s falling to
+  13 s, past 20,000 regions. Only at 65,536 regions is everything dropped.
+- Of six visits to Chromium that dropped 16,000 modules at once, two crashed
+  the command and four had not finished it after 80 to 110 s. Dropping 5,000
+  at a time (18 times) was only slow, as was 16,000 in Node, and 18,000 with
+  none dropped was fine. That points at V8 freeing so many modules together,
+  but is not proved. Nothing frees more than about a thousand now.
+- The Node compile cache of npm's own modules gives only 6% in Chromium, so it
+  stays out of the image.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1897,3 +1914,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.12 | 59 | A Go image for the page, its standard library compiled: a first `go run` in 22 s, not 10 minutes |
 | 2026-12-22 | 8.13 | 60 | A Node image for the page; npm no longer crashes when it renames its process, and `fetch` works |
 | 2026-12-22 | 8.14 | 61 | npm a third faster in the page: saved translations share modules, blocks branch straight to each other, and the instructions that kept leaving translated code are lifted |
+| 2026-12-22 | 8.15 | 62 | A long visit keeps its translations: past 16,000 regions they were all dropped, and npm slowed four times over, crashed or froze |
