@@ -63,8 +63,8 @@ node tools/browser-shell.js --url https://park-brian.github.io/weblinux/web/   #
 node tools/browser-run.js test/cases.json   # the bulk cases in Chromium, against native runs
 ```
 
-The page lists the images in `build/` (the deployed one has BusyBox, Alpine
-and Debian) under the terminal. Files you change are kept in the browser for
+The page lists the images in `build/` (the deployed one has BusyBox, Alpine,
+Debian and Go) under the terminal. Files you change are kept in the browser for
 each image (`?reset=1` forgets them). To let the guest reach the network, for
 `apk add`, `apt-get install`, `curl` or `git clone`, run the relay and pass it
 to the page, the local one or the deployed one:

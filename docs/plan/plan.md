@@ -1515,6 +1515,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.9 Compilers in the page | Node, npm, Java, PHP, Go, gcc and rustc run in Chromium from Alpine, Debian and Ubuntu images. Guest memories kept near what is used: slots of 64 MB, not 256, and growth by at most 64 MB more than needed | Each in Chromium before and after; the benchmarks no slower; CI installs PHP with `apk` in the page and runs it | done (rustc from no result in 10 minutes to 62 s; see the notes) |
 | 8.10 Go builds in the page | A process with threads gives its memory back (each thread counted as another user of it, so it never was); a decoded instruction half the size, with one shape for all; memories kept for the program that ran in each; reserved addresses not scanned; unused code removed | `go run` finishes in Chromium; a test that every memory comes back; the check modes and runtimes clean; gcc no slower | done (10 min 22 s for a first `go run`, then 8 s; see the notes) |
 | 8.11 The kernel in parts | `kernel.js` was 2,600 lines. The system calls move, unchanged, to `calls/` by kind (processes, files, events, sockets, memory, information), each a class whose methods are Kernel's; Linux's numbers and byte layouts to `abi.js`. The processes, scheduler, signals and dispatch stay | All checks clean and the benchmarks no slower; no undefined or unused name by `eslint` | done |
+| 8.12 A Go image | `test/images/go.Dockerfile`: Go 1.25 on Alpine with the standard library compiled in its own tree, and translations of a first `go run`. The page offers it beside Alpine and Debian | CI runs `go run` from it in Chromium and sees its translations arrive | done (a first `go run` from over 10 minutes to 22 s; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1729,7 +1730,23 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | Regions instantiated in it | 117,863 | 5,904 |
 | `gcc -O1` of `float.c`, runs taking turns | 17.9 to 19.0 s | 15.9 to 16.1 s |
 
-- A Go image for the page would ship with the standard library built.
+
+### Notes from step 8.12 (2026-12-22)
+
+| First `go run` in Chromium | Time |
+| --- | --- |
+| Go's own image, with `println` (8.10) | 10 min 22 s |
+| Standard library compiled, with `fmt` | 28 s |
+| And translations from the image, a program that also uses `strings` | 22 s |
+
+- The library is in the Go tree (`GODEBUG=installgoroot=all go install
+  std`), not the build cache: Go deletes cache entries unused for five
+  days, so a page deployed longer ago would lose them at the first build.
+  The setting must also be in the environment of each build, or Go ignores
+  the compiled packages; the image and `/etc/profile.d/go.sh` have it.
+- The image is 274 MB in 836 files, of which a visit fetches those it
+  reads. Translations add 3.5 MB. After an edit, the next run took 12 s
+  without the translations.
 
 ### Review of the milestone 8 plan (2026-12-21)
 
@@ -1823,3 +1840,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.9 | 55 | Compilers and runtimes run in the page; guest memories stay near what they use, which ends Chromium's constant garbage collection: `gcc` 59 s to 14 s, `rustc` from no result to 62 s |
 | 2026-12-22 | 8.10 | 57 | `go run` finishes in the page: processes with threads give their memory back, and each run of a program starts with the translated code of the last. Decoded instructions half the size, `gcc` a seventh faster |
 | 2026-12-22 | 8.11 | 58 | `kernel.js` split: system calls by kind in `src/linux/calls/`, moved unchanged |
+| 2026-12-22 | 8.12 | 59 | A Go image for the page, its standard library compiled: a first `go run` in 22 s, not 10 minutes |
