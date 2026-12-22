@@ -1477,7 +1477,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.2 Threshold and Python benchmark | The lift threshold measured again with 8.1, and the spec's Python benchmark (`fib(30)`, against native) in `tools/bench.js` from the host's Python, with its time split | The benchmark in CI's output; the threshold kept or changed by the numbers | done (threshold kept; see the notes) |
 | 8.3 Prebuilt translations for distributions | `build-translations.js` runs `test/images/<image>.commands` (the shell's tools, Python, git, perl and the package manager without a network) in the Alpine and Debian page images, so the page starts them warm (5.7) | CI builds them from each image and the browser check there preloads them; their size recorded | dropped (see the notes) |
 | 8.4 Smaller translated code | Find what the 85 bytes of WebAssembly an instruction are (per instruction kind, from the Python run's regions: address computation, flag updates, memory checks, the dispatch after each block) and shrink the largest, such as shared helpers in place of repeated sequences | Bytes an instruction and the Python run's time recorded before and after; region check and bulk cases clean | done (85 to 66 bytes; see the notes) |
-| 8.5 Translations by program | An image's translations split by the file each region's code is in, with an index by real path (`translations/<version>/index.json`); the kernel reports each file mapped to be run (`onExecutable`: programs, interpreters, libraries) and the page fetches that file's translations then, from the prompt on. Then 8.3's commands for Alpine and Debian | The browser check runs Python in each distribution image and sees its translations arrive; the download for a visit that runs only the shell recorded | next |
+| 8.5 Translations by program | An image's translations split by the file each region's code is in, with an index by real path (`translations/<version>/index.json`); the kernel reports each file mapped to be run (`onExecutable`: programs, interpreters, libraries) and the page fetches that file's translations then, from the prompt on. Then 8.3's commands for Alpine and Debian | The browser check runs Python in each distribution image and sees its translations arrive; the download for a visit that runs only the shell recorded | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1546,6 +1546,26 @@ next step:
   3 percent more, but it runs all 16 compares where the chain stops at the
   first match. Neither changed the run time measurably, so neither was
   kept. Code is now mostly the blocks' own (39 bytes an instruction).
+
+### Notes from step 8.5 (2026-12-22)
+
+From CI, the translations each image's commands made, by file (the
+largest):
+
+| Image | All | Python | A visit that runs only the shell |
+| --- | ---: | ---: | ---: |
+| Alpine | 7.4 MB in 13 files | `libpython3.12.so`: 5.2 MB | `busybox` and musl's loader: 1.6 MB |
+| Debian | 8.9 MB in 35 files | `python3.11`: 4.5 MB | `bash`, glibc, its loader and the tools the shell's start runs: about 2.7 MB |
+
+- The browser check now runs `python3` in each image, and its first run
+  fetches Python's translations (10,682 regions in Alpine, 10,241 in
+  Debian); with 8.3's single file, the shell's start alone took them all.
+- Alpine's first prompt came after 421 ms, against 734 ms with 8.3's file;
+  the page fetches nothing for a program before the prompt, and the shell's
+  own files right after it.
+- A file's translations come after its first run has started, so the first
+  run of a short program still interprets; a later one, or a long one,
+  runs them.
 
 ### Review of the milestone 8 plan (2026-12-21)
 
@@ -1631,3 +1651,4 @@ next step:
 | 2026-12-21 | 8.1 | 45 | Each block lifted once, modules encoded in one copy: Python `fib(28)` 9.1 s to 7.6 s, with the same module bytes |
 | 2026-12-21 | 8.2 | 46 | The Python benchmark in `tools/bench.js` and CI, and every workload's time against native: `fib(30)` 59 times native cold; the lift threshold stays at 100; the spec's Python target revised |
 | 2026-12-21 | 8.4 | 48 | Memory checks out of line in one function per module: 85 to 66 bytes of WebAssembly an instruction, run time unchanged |
+| 2026-12-22 | 8.5 | 49 | An image's translations fetched per program as it first runs; Alpine and Debian ship Python's, git's and the package manager's, and a visit that runs only the shell fetches 1.6 to 2.7 MB of them |
