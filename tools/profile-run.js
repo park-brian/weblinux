@@ -9,7 +9,8 @@
 // --interpreted also counts the instructions the interpreter runs, by form
 // (map, mandatory prefix, opcode and reg field), and lists the most run:
 // with translation on, those translated code leaves to the interpreter, and
-// every block's first runs.
+// every block's first runs. Then the instructions it ran most, by the file
+// they are in and their offset there.
 // --out writes the CPU profile, which Chromium's devtools open. The program
 // runs in /tmp with the bulk run's environment and empty standard input;
 // its output is printed after the profile, cut to its last 2,000 bytes.
@@ -39,13 +40,18 @@ const fs = image ? await ImageFS.open(async (p) => new Uint8Array(readFileSync(j
 const pool = new MemoryPool();
 const translate = !opts.includes('--interpret') && new Translator();
 const forms = new Map(); // form -> [count, an instance's bytes]
+const places = new Map(); // file:offset -> count
 if (opts.includes('--interpreted')) {
   const step = CPU.prototype.step;
   CPU.prototype.step = function () {
+    const rip = this.rip;
     const insn = step.call(this);
     const form = (insn.map << 20) | (insn.mandatory << 12) | (insn.opcode << 4) | (insn.reg & 7);
     const f = forms.get(form);
     if (f) f[0]++; else forms.set(form, [1, insn.bytes]);
+    const vma = this.mem.vmaAt(rip);
+    const place = vma?.name ? `${vma.name}+0x${((vma.offset ?? 0) + rip - vma.start).toString(16)}` : `0x${rip.toString(16)}`;
+    places.set(place, (places.get(place) ?? 0) + 1);
     return insn;
   };
 }
@@ -68,6 +74,8 @@ if (forms.size) {
   for (const [n, bytes] of [...forms.values()].sort((a, b) => b[0] - a[0]).slice(0, 30)) {
     console.log(`${pct(n / all)}  ${String(n).padStart(11)}  ${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join(' ')}`);
   }
+  console.log('\nThe most interpreted instructions, by file and offset:');
+  for (const [place, n] of [...places].sort((a, b) => b[1] - a[1]).slice(0, 15)) console.log(`${pct(n / all)}  ${String(n).padStart(11)}  ${place}`);
 }
 if (opt('--out')) writeFileSync(opt('--out'), JSON.stringify(cpu));
 const out = new TextDecoder().decode(r.stdout) + new TextDecoder().decode(r.stderr);
