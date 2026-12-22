@@ -1474,8 +1474,8 @@ What stood in the way, found by running about 40 commands against native:
   instructions a second. A small C file takes about half a minute, Rust 2.5
   minutes and C++ 5 (measured with other work on the machine). javac and
   tsc take 6 to 7 with a simpler JIT (`-J-XX:TieredStopAtLevel=1`, `node
-  --jitless`), and did not finish in 10 with their own: code generated
-  and thrown away in the guest is translated anew each time.
+  --jitless`). With its own, javac takes 13 and tsc did not finish in 10:
+  code generated and thrown away in the guest is translated anew each time.
 - Node's `fetch`, and `import` of `node:http`, need
   `NODE_OPTIONS=--disable-wasm-trap-handler`: V8 otherwise reserves about
   10 GB for each WebAssembly memory, and a guest has 4 GB. Node fails the
@@ -1512,6 +1512,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.6 apt-get update | `tools/profile-run.js`: one program's run, from the host or an image, split as the benchmark splits it, with the hottest functions and the instructions the interpreter runs most, by form and by file and offset. Then what it showed for `apt-get update` in CI: the packed shifts, `pmuludq`, the half-register moves, and addresses with an address-size prefix, translated | The install case in CI (`apt-get update` and `install jq` from the Debian image) faster; lifting tests with planted bugs | done (6 min 50 s to 1 min 34 s; see the notes) |
 | 8.7 Entry at any block | A region is entered at any of its blocks, not only the one it was lifted from: the block's number is a parameter of the region's function and is kept in the lookup cache beside the table slot. A block that a region here already has is neither counted nor lifted again | gcc, rustc and Python before and after; region check, bulk cases and runtimes clean | done (a third of the time off rustc; see the notes) |
 | 8.8 String compares | `pcmpistri` of bytes translated, but for ranges: glibc's `strcspn`, `strspn`, `strcmp` and `strstr` run it, and each left translated code for the interpreter. The work is one WebAssembly function that every region imports. `xchg r8, rax` too | The shell loop faster; every control byte against the interpreter, with planted bugs | done (the shell loop twice as fast; see the notes) |
+| 8.9 Compilers in the page | Node, npm, Java, PHP, Go, gcc and rustc run in Chromium from Alpine, Debian and Ubuntu images. Guest memories kept near what is used: slots of 64 MB, not 256, and growth by at most 64 MB more than needed | Each in Chromium before and after; the benchmarks no slower; CI installs PHP with `apk` in the page and runs it | done (rustc from no result in 10 minutes to 62 s; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1665,6 +1666,35 @@ already had, which then got a region of their own.
   interpreter, or fewer runs before a block is translated once lifting is
   cheaper.
 
+### Notes from step 8.9 (2026-12-22)
+
+In the page, `rustc` had run a third of its instructions after 10 minutes.
+The worker's profile showed 62 percent garbage collection, against 7 in
+Node, with Chromium giving `external memory pressure` as the reason. It
+counts a WebAssembly memory at its whole size, and the page's added up to
+11 GB, nearly all untouched: slots of 256 MB put a second or third process
+high in its memory, and each growth doubled it. With both changed the sum
+is 2.8 GB, and `rustc` causes 12 full collections in its first 40 seconds
+where it caused 312.
+
+| In Chromium | Before | After |
+| --- | --- | --- |
+| `rustc` of `threads.rs` | over 600 s | 62 s |
+| `gcc -O1` of `float.c` | 59 s (another run beside it) | 14 s, then 8 s |
+| `node -e` | 12.8 s | 6.6 s |
+| `npm --version` | 37.6 s | 21 s |
+
+- Before, `java` ran a class in 40 s or less and `php -r` in 4 to 7 s. `go
+  version` and `gofmt` took 2 s; `go run` was stopped at 23 minutes with
+  10.7 billion instructions run, as Go's image has no compiled standard
+  library and builds it first.
+- In Node nothing changed: 50 processes start in as long as before.
+- The images were Docker's own for Node (Debian), Java, PHP and Go
+  (Alpine), and Ubuntu's gcc with rustup's rustc.
+- Next: the decoded instructions, kept for good, reach 1.3 GB of heap in a
+  `rustc` run in Node. Each holds its bytes in a typed array and some 40
+  fields, and could be a fraction of that.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1754,3 +1784,4 @@ already had, which then got a region of their own.
 | 2026-12-22 | 8.6 | 50 | `tools/profile-run.js`; packed shifts, `pmuludq`, half-register moves and 32-bit addresses translated: `apt-get update` and an install in CI 6 min 50 s to 1 min 34 s |
 | 2026-12-22 | 8.7 | 53 | Regions are entered at any of their blocks, so code is translated once instead of about three times: `rustc` 134 s to 91 s, `gcc` 21.3 s to 17.5 s, Python `fib(29)` 11.2 s to 8.6 s |
 | 2026-12-22 | 8.8 | 54 | `pcmpistri` and `xchg r8, rax` translated: the shell loop 6.7 s to 3.0 s |
+| 2026-12-22 | 8.9 | 55 | Compilers and runtimes run in the page; guest memories stay near what they use, which ends Chromium's constant garbage collection: `gcc` 59 s to 14 s, `rustc` from no result to 62 s |

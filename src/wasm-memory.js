@@ -19,7 +19,10 @@
 // for them is the price of not knowing which pages translated code wrote.
 //
 // Browsers allow only about 124 such memories per page (experiment 7), so a
-// MemoryPool lets small processes share them. A shared memory is cut into
+// MemoryPool lets small processes share them. Their sizes count too, used or
+// not: with some gigabytes of memories, Chromium collects garbage nearly all
+// the time (step 8.9), so slots are small and a memory grows a little at a
+// time. A shared memory is cut into
 // slots of `sliceSize` bytes; a process that outgrows its slot moves, at the
 // same addresses, to a memory of its own (a memory with one slot).
 //
@@ -40,6 +43,7 @@ export const BIAS = 0x10000;
 const WASM_PAGE = 65536;
 const MAX_WASM_PAGES = 65535; // 4 GB minus the 64 KB bias
 const FULL = MAX_WASM_PAGES * WASM_PAGE;
+const GROW = 1024; // a memory doubles as it grows, up to this many pages (64 MB) at a time
 
 const PROT_NONE = 0;
 // Bits of a page's byte in the runtime area's permission table, where an
@@ -93,7 +97,7 @@ class Space {
   ensure(end) {
     if (end <= this.u8.length) return;
     const pages = this.u8.length / WASM_PAGE;
-    const want = Math.min(MAX_WASM_PAGES, Math.max(Math.ceil(end / WASM_PAGE), pages * 2));
+    const want = Math.min(MAX_WASM_PAGES, Math.max(Math.ceil(end / WASM_PAGE), pages + Math.min(pages, GROW)));
     this.wasm.grow(want - pages);
     this.u8 = new Uint8Array(this.wasm.buffer);
     for (const m of this.resident) if (m) m.lastPageNo = -1;
@@ -115,7 +119,7 @@ export class MemoryPool {
    * @param {number} [opts.sliceSize] bytes of guest address space in each slot of a shared memory
    * @param {number} [opts.keep] empty memories kept for reuse rather than dropped, of one slot and shared each
    */
-  constructor({ maxMemories = 100, sliceSize = 256 << 20, keep = 8 } = {}) {
+  constructor({ maxMemories = 100, sliceSize = 64 << 20, keep = 8 } = {}) {
     if (!(maxMemories >= 1)) throw new RangeError('a pool needs at least one memory');
     this.maxMemories = maxMemories;
     this.sliceSize = sliceSize;
