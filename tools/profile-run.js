@@ -4,8 +4,12 @@
 // its time split as tools/bench.js splits it and the functions with the
 // most time of their own (step 8.6).
 //
-//   node tools/profile-run.js [--image DIR] [--top N] [--out FILE] [--interpret] -- PROGRAM [ARGS...]
+//   node tools/profile-run.js [--image DIR] [--top N] [--out FILE] [--interpret] [--interpreted] -- PROGRAM [ARGS...]
 //
+// --interpreted also counts the instructions the interpreter runs, by form
+// (map, mandatory prefix, opcode and reg field), and lists the most run:
+// with translation on, those translated code leaves to the interpreter, and
+// every block's first runs.
 // --out writes the CPU profile, which Chromium's devtools open. The program
 // runs in /tmp with the bulk run's environment and empty standard input;
 // its output is printed after the profile, cut to its last 2,000 bytes.
@@ -16,6 +20,7 @@ import { runProgramAsync } from '../src/run.js';
 import { MemoryPool } from '../src/wasm-memory.js';
 import { Translator } from '../src/translate.js';
 import { ImageFS } from '../src/linux/imagefs.js';
+import { CPU } from '../src/x86/cpu.js';
 import { HostFS } from './lib/hostfs.js';
 import { ENV } from './lib/cases.js';
 import { hostResolve } from './lib/resolve.js';
@@ -33,6 +38,17 @@ const image = opt('--image');
 const fs = image ? await ImageFS.open(async (p) => new Uint8Array(readFileSync(join(image, p)))) : new HostFS('/', 256 << 20);
 const pool = new MemoryPool();
 const translate = !opts.includes('--interpret') && new Translator();
+const forms = new Map(); // form -> [count, an instance's bytes]
+if (opts.includes('--interpreted')) {
+  const step = CPU.prototype.step;
+  CPU.prototype.step = function () {
+    const insn = step.call(this);
+    const form = (insn.map << 20) | (insn.mandatory << 12) | (insn.opcode << 4) | (insn.reg & 7);
+    const f = forms.get(form);
+    if (f) f[0]++; else forms.set(form, [1, insn.bytes]);
+    return insn;
+  };
+}
 const t0 = performance.now();
 const { result: r, split, top, profile: cpu } = await profile(() => runProgramAsync({
   path: argv[0], argv, env: ENV, fs, cwd: '/tmp', stdin: new Uint8Array(0), createMemory: (o) => pool.create(o),
@@ -46,6 +62,13 @@ console.log(`${argv.join(' ')}: exit ${r.status ?? r.signal}, ${(r.instructions 
 if (r.translated) console.log(`translator: ${JSON.stringify(r.translated)}`);
 console.log(`\n${PARTS.map((p) => `${p} ${pct(split[p]).trim()}`).join(', ')}\n\nThe most time of their own:`);
 for (const t of top) console.log(`${pct(t.share)}  ${t.name}`);
+if (forms.size) {
+  const all = [...forms.values()].reduce((n, [k]) => n + k, 0);
+  console.log(`\nInterpreted, ${(all / 1e6).toFixed(1)}M in all, the most run forms (an instance's bytes):`);
+  for (const [n, bytes] of [...forms.values()].sort((a, b) => b[0] - a[0]).slice(0, 30)) {
+    console.log(`${pct(n / all)}  ${String(n).padStart(11)}  ${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join(' ')}`);
+  }
+}
 if (opt('--out')) writeFileSync(opt('--out'), JSON.stringify(cpu));
 const out = new TextDecoder().decode(r.stdout) + new TextDecoder().decode(r.stderr);
 console.log(`\n--- output ---\n${out.slice(-2000)}`);
