@@ -1517,6 +1517,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.11 The kernel in parts | `kernel.js` was 2,600 lines. The system calls move, unchanged, to `calls/` by kind (processes, files, events, sockets, memory, information), each a class whose methods are Kernel's; Linux's numbers and byte layouts to `abi.js`. The processes, scheduler, signals and dispatch stay | All checks clean and the benchmarks no slower; no undefined or unused name by `eslint` | done |
 | 8.12 A Go image | `test/images/go.Dockerfile`: Go 1.25 on Alpine with the standard library compiled in its own tree, and translations of a first `go run`. The page offers it beside Alpine and Debian | CI runs `go run` from it in Chromium and sees its translations arrive | done (a first `go run` from over 10 minutes to 22 s; see the notes) |
 | 8.13 A Node image | `test/images/node.Dockerfile`: Node 22 and npm on Alpine, with translations of `node`, `fetch` and npm commands; and what it showed broken: npm crashed, and `fetch` failed | CI fetches from a server in Node in Chromium; a test of how a new process's strings are laid out | done (see the notes) |
+| 8.14 Faster npm | What an npm command's time goes to once translated: instructions left to the interpreter (`cmpxchg`, `xadd`, `ret imm16`, `cld`, `shufps`), blocks found by comparing, and a module for every region. Saved translations share modules | npm commands a third faster in Chromium; every case the same, with the region check | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1773,6 +1774,34 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - The browser check could reload before its files were written, if a write
   was under way when it began. It now waits until none follows.
 
+### Notes from step 8.14 (2026-12-22)
+
+| In Chromium, the Node image | Before | After |
+| --- | --- | --- |
+| `node -e`, first and second | 5.0 s, 1.6 s | 3.6 s, 1.2 s |
+| `npm --version` | 9.3 s | 6.2 s |
+| `npm init -y` | 26 s | 18 s |
+| `npm ls` in an empty package | 21 s | 14.5 s |
+
+- `npm ls` left translated code 1.8 million times, three quarters of them
+  at five instructions the lifter did not know, `lock cmpxchg` first. With
+  those lifted, 0.46 million.
+- A region found each next block by comparing its number with every
+  block's, 6 comparisons on average for blocks of 5 instructions. Blocks now
+  follow each other by address and branch forward directly, a block that
+  repeats is a loop of its own, and only other backward branches go through
+  a jump table. A region stores back only the registers it changes.
+- The most came from what no profile names. Going from one region to the
+  next takes 23 ns among a few regions, but 550 ns among a thousand, each a
+  module with its own instance and pages of code. In one module it is 125 ns.
+  Preloaded regions are now compiled 512 to a module. `npm ls` in Node: 31 s
+  with a module each, 19 s shared.
+- Regions lifted in the page keep a module each. Compiling them again,
+  together, once there were 64, 256 or 1,024 gained nothing: V8 starts over
+  with its fast compiler.
+- Records hold a function's body, not a module, so an image's translations
+  are 5% smaller too.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1867,3 +1896,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.11 | 58 | `kernel.js` split: system calls by kind in `src/linux/calls/`, moved unchanged |
 | 2026-12-22 | 8.12 | 59 | A Go image for the page, its standard library compiled: a first `go run` in 22 s, not 10 minutes |
 | 2026-12-22 | 8.13 | 60 | A Node image for the page; npm no longer crashes when it renames its process, and `fetch` works |
+| 2026-12-22 | 8.14 | 61 | npm a third faster in the page: saved translations share modules, blocks branch straight to each other, and the instructions that kept leaving translated code are lifted |

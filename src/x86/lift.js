@@ -24,7 +24,7 @@
 // holds decoded instructions (step 6.9). A block skips the checks of an
 // access that earlier ones in it proved (Lifter.proven).
 
-import { Module, Code, OP } from '../wasm/encode.js';
+import { Module, Code, OP, funcBody } from '../wasm/encode.js';
 import { MAP_1BYTE, MAP_0F, MAP_0F38, MAP_0F3A } from './decode.js';
 import { R, EXIT } from './record.js';
 import { BIAS, READABLE, WRITABLE } from '../wasm-memory.js';
@@ -54,7 +54,7 @@ export const MAX_BLOCK = 256, MAX_BLOCKS = 16, MAX_REGION = 512;
 const REC = 0, DONE = 1, BUDGET = 2, BLK = 3;
 // Locals.
 let used = 0;                     // registers the region being lifted uses, a bit each
-const G = (n) => { used |= 1 << n; return 4 + n; }; // rax..r15, i64
+const G0 = 4, G = (n) => { used |= 1 << n; return G0 + n; }; // rax..r15, i64
 const F = 20;                     // flags, i32
 const A = 21, B = 22, RES = 23, ADDR = 24, T = 25, RIP = 26; // i64
 const RET = 27;                   // i32, this region's (instructions << 2) | status
@@ -68,7 +68,8 @@ const H = 32;                     // i32, the next region's lookup cache entry
 const FK = 33;                    // i32, FLAGS_ADD/SUB/LOGIC | size << 2
 const FA = 34, FB = 35, FR = 36;  // i64
 const S = 37;                     // i32, what check() found
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i64', 'i64', 'i64', 'i32'];
+const TAKEN = 38;                 // i32, whether the conditional branch ending a block is taken: 1 or 0
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i64', 'i64', 'i64', 'i32', 'i32'];
 const FLAGS_ADD = 1, FLAGS_SUB = 2, FLAGS_LOGIC = 3;
 /** What the lifter knows about F at a point in a block: up to date, pending from an instruction it lifted, or whatever FK says (a block's start). */
 const SETTLED = 0, FROM_FK = -1;
@@ -109,11 +110,8 @@ const unsupported = () => { throw UNSUPPORTED; };
  * @param {number} entry
  * @param {(rip: number) => object|null} fetch decoded instruction at an address, or null if it cannot be fetched
  * @param {(rip: number) => boolean} [seen] whether a block start has run (only the entry block is lifted without it)
- * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: {rip: number, insn: object}[]} | null}
- *   the module (importing functions `m.x87` (x87Helper in translate.js), `m.chain` (CHAIN) and `m.pcmpistri`, memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
- *   `m.lo` and `m.hi` (the address range), i32 globals `m.marks` (the byte offset of lo's page in the
- *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget, block)`),
- *   a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
+ * @returns {{body?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: {rip: number, insn: object}[]} | null}
+ *   the function's body, for regionModule(), a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
  *   unhandled instructions blocks stopped before ({rip, insn}); only `stops` when the entry's first instruction is
  *   unhandled, and null when nothing can be fetched
  */
@@ -132,9 +130,12 @@ export function liftRegion(entry, fetch, seen = () => false) {
     total += b.count;
     for (const t of b.returnsTo === undefined ? b.targets : [...b.targets, b.returnsTo]) if (!index.has(t) && seen(t)) queue.push(t);
   }
-  // A return or an indirect jump or call may go to any of the region's
-  // blocks, most often the one after a call in it: the dispatch compares.
-  const next = blocks.map((b) => (b.indirect ? [...index.keys()] : b.targets.filter((t) => index.has(t))));
+  // The entry first, then by address, so most branches go forward.
+  blocks.push(...blocks.splice(1).sort((a, b) => a.rip - b.rip));
+  blocks.forEach((b, i) => index.set(b.rip, i));
+  // A return may go to any block after a call in the region.
+  const afterCalls = blocks.map((b) => b.returnsTo).filter((t) => index.has(t));
+  const next = blocks.map((b) => (b.returns ? afterCalls : b.targets.filter((t) => index.has(t))));
 
   const c = new Code();
   // Entry: the registers the region uses and the flags from the record, and the span of valid addresses.
@@ -145,28 +146,50 @@ export function liftRegion(entry, fetch, seen = () => false) {
   // SPAN = min(hi, BIAS + memory bytes) - lo
   c.globalGet(1).memorySize().op(OP.i64_extend_i32_u).i64Const(16).op(OP.i64_shl).i64Const(BIAS).op(OP.i64_add).localTee(T)
     .globalGet(1).localGet(T).op(OP.i64_lt_u).op(OP.select).globalGet(0).op(OP.i64_sub).localSet(SPAN);
-  // Blocks run in a loop that dispatches on BLK, each inside an if (so at the
-  // same depth whatever their number: lifted alone, liftBlock). After a block,
-  // DONE counts its instructions, and the next block runs if it is one of the
-  // region's and the budget allows; otherwise the region exits.
+  // The code of block i follows the end of a WebAssembly block i, inside those
+  // of the blocks after it: a branch out of one of these runs a later block,
+  // and one to the loop around them all runs any, by BLK. After a block, DONE
+  // counts its instructions, and one it goes on to in the region runs if the
+  // budget allows; otherwise the region exits.
+  const n = blocks.length;
   c.block().loop(); // $exit, $top
+  for (let i = 0; i < n; i++) c.block();
+  c.localGet(BLK).brTable(blocks.keys(), 0);
   blocks.forEach((b, i) => {
-    c.localGet(BLK).i32Const(i).op(OP.i32_eq).if();
-    c.splice(b.bytes);
+    c.end();
+    const [to, fallThrough] = b.targets;
+    // A block that goes on to itself is a loop of its own.
+    const loop = next[i].includes(b.rip) ? 1 : 0;
+    if (loop) c.loop();
+    // Run the region's block at t next, from `depth` levels inside this one's code.
+    const go = (t, depth) => {
+      const j = index.get(t);
+      if (j === i) c.br(depth);
+      else if (j > i) c.br(depth + loop + j - i - 1);
+      else c.i32Const(j).localSet(BLK).br(depth + loop + n - i - 1);
+    };
+    c.splice(b.code.at(n - i + loop));
     c.localGet(DONE).i32Const(b.count).op(OP.i32_add).localSet(DONE);
     if (next[i].length) {
       c.localGet(DONE).localGet(BUDGET).op(OP.i32_lt_u).if();
       for (const t of next[i]) {
-        c.localGet(RIP).i64Const(t).op(OP.i64_eq).if().i32Const(index.get(t)).localSet(BLK).br(3).end();
+        if (b.targets.length === 1) { go(t, 1); break; }
+        if (b.returns) c.localGet(RIP).i64Const(t).op(OP.i64_eq);
+        else c.localGet(TAKEN).i32Const(t === to ? 1 : 0).op(OP.i32_eq);
+        c.if(); go(t, 2); c.end();
       }
       c.end();
     }
-    c.i32Const(EXIT.NEXT).localSet(RET).br(2);
-    c.end();
+    if (b.targets.length) c.i64Const(to);
+    if (b.targets.length === 2) c.i64Const(fallThrough).localGet(TAKEN).op(OP.select);
+    if (b.targets.length) c.localSet(RIP);
+    c.i32Const(EXIT.NEXT).localSet(RET).br(n - i + loop);
+    if (loop) c.end();
   });
   c.end().end();
-  // Exit: everything back to the record, the flags computed if they are pending.
-  for (const n of regs) c.localGet(REC).localGet(G(n)).mem('i64_store', R.GPR + 8 * n);
+  // Exit: what the blocks set back to the record, the flags computed if they are pending.
+  const written = blocks.reduce((m, b) => m | b.code.written, 0);
+  for (const n of regs) if (written & (1 << n)) c.localGet(REC).localGet(G(n)).mem('i64_store', R.GPR + 8 * n);
   settle(c);
   c.localGet(REC).localGet(F).mem('i32_store', R.FLAGS);
   c.localGet(REC).localGet(RIP).mem('i64_store', R.RIP);
@@ -187,9 +210,8 @@ export function liftRegion(entry, fetch, seen = () => false) {
   c.end().end();
   c.localGet(DONE).i32Const(2).op(OP.i32_shl).localGet(RET).i32Const(3).op(OP.i32_and).op(OP.i32_or);
 
-  REGION.funcs[0].code = c;
   const key = blocks.map((b) => b.key).join(' ');
-  return { bytes: REGION.bytes(), key, blocks: blocks.map(({ rip, len, count }, i) => ({ rip, len, count, next: next[i] })), stops };
+  return { body: funcBody(LOCALS, c), key, blocks: blocks.map(({ rip, len, count }, i) => ({ rip, len, count, next: next[i] })), stops };
 }
 
 /**
@@ -210,7 +232,6 @@ function cachedBlock(rip, fetch, max) {
   const outer = used;
   used = 0;
   const b = liftBlock(rip, (a) => { const insn = fetch(a); insns.push(insn); at.push(a); return insn; }, max);
-  if (b?.code) b.bytes = Uint8Array.from(b.code.b); // liftBlock's code has no spliced parts
   const e = { max, insns, at, b, used };
   used |= outer;
   if (!list && blockCache.size >= BLOCK_CACHE) blockCache.clear();
@@ -219,22 +240,21 @@ function cachedBlock(rip, fetch, max) {
 }
 
 /**
- * Lift the block at `rip` (at most `max` instructions) as code that runs
- * two levels inside the function's exit block: it sets RIP to where control
- * goes on, or exits early with RET set. Also gives its instruction count,
- * length, the direct targets of its last instruction, its cache key, and the
- * unhandled instruction it stopped before, if any.
+ * Lift the block at `rip` (at most `max` instructions) as code that exits
+ * early with RIP and RET set, or runs to its end: then control goes on to its
+ * one target, to the first or the second of two as TAKEN says, or where it has
+ * none known when lifting, to RIP. Also gives its instruction count, length,
+ * cache key, and the unhandled instruction it stopped before, if any.
  */
 function liftBlock(rip, fetch, max) {
   const lifter = new Lifter();
   const c = lifter.c;
-  lifter.depth = 2; // the dispatch's if, and the loop
   let at = rip, count = 0, stop = null, last = null;
   let key = rip.toString(16) + ':'; // then the block's bytes, one character each
   while (count < max) {
     const insn = fetch(at);
     if (!insn) break;
-    const mark = c.b.length;
+    const mark = c.mark();
     lifter.k = count;
     lifter.rip = at;
     lifter.next = at + insn.len;
@@ -244,7 +264,7 @@ function liftBlock(rip, fetch, max) {
       lifter.insn(insn);
       // An instruction that reads or merges into F needs it up to date: lift it again after computing it.
       if (lifter.touched && pending !== SETTLED) {
-        c.b.length = mark;
+        c.reset(mark);
         lifter.proven = proven;
         settle(c);
         lifter.pending = SETTLED;
@@ -252,7 +272,7 @@ function liftBlock(rip, fetch, max) {
       }
     } catch (e) {
       if (e !== UNSUPPORTED) throw e;
-      c.b.length = mark;
+      c.reset(mark);
       lifter.pending = pending;
       lifter.proven = proven;
       stop = insn;
@@ -264,10 +284,9 @@ function liftBlock(rip, fetch, max) {
     if (endsBlock(insn)) { last = insn; break; }
   }
   if (!count) return stop && { count, stop, stopAt: at };
-  // Falling out of the last instruction: RIP was set by a control transfer, or is the next instruction.
-  if (!last) c.i64Const(at).localSet(RIP);
+  if (stop) c.i64Const(at).localSet(RIP);
   return { rip, len: at - rip, count, code: c, key, stop, stopAt: at, targets: last ? targets(last, at) : stop ? [] : [at],
-    indirect: !!last && indirect(last), returnsTo: last && isCall(last) ? at : undefined };
+    returns: !!last && isReturn(last), returnsTo: last && isCall(last) ? at : undefined };
 }
 
 /** The cache key liftRegion gives a region, from its blocks and each block's bytes. */
@@ -301,8 +320,7 @@ function x87Operand(insn) {
   return [n === ENV ? env : n === SAVE ? env + 80 : n, e < 0];
 }
 
-/** Whether a control transfer goes where a register or memory says: ret, or jmp or call through r/m. */
-const indirect = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xc2 || insn.opcode === 0xc3 || (insn.opcode === 0xff && ((insn.reg & 7) === 2 || (insn.reg & 7) === 4)));
+const isReturn = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xc2 || insn.opcode === 0xc3);
 /** Whether an instruction is a call, which a return comes back after. */
 const isCall = (insn) => insn.map === MAP_1BYTE && (insn.opcode === 0xe8 || (insn.opcode === 0xff && (insn.reg & 7) === 2));
 
@@ -318,32 +336,6 @@ function targets(insn, next) {
   return [];
 }
 
-// Every region module is the same but for its function's body, so one
-// Module is built once and given each block's body in turn.
-const REGION = new Module();
-const RUN_TYPE = REGION.type(['i32', 'i32', 'i32', 'i32'], ['i32']);
-const X87_FN = REGION.importFunc('m', 'x87', REGION.type(['f64', 'f64', 'i32'], ['i32']));
-REGION.importMemory('m', 'mem', { min: 1, max: 65535 });
-// The next region is tail-called through chain(rec, done, budget, target), one
-// function per table of regions (CHAIN). Were the table imported here, every
-// instance would hold its own copy of it (V8's dispatch table), resized as
-// the table grows: memory that grows with regions times table size.
-const CHAIN_FN = REGION.importFunc('m', 'chain', REGION.type(['i32', 'i32', 'i32', 'i32'], ['i32']));
-const PCMPISTRI_FN = REGION.importFunc('m', 'pcmpistri', REGION.type(['v128', 'v128', 'i32'], ['i32']));
-REGION.importGlobal('m', 'lo', 'i64');
-REGION.importGlobal('m', 'hi', 'i64');
-REGION.importGlobal('m', 'marks', 'i32');
-REGION.importGlobal('m', 'lookup', 'i32');
-REGION.export('run', 'func', REGION.func(RUN_TYPE, LOCALS, new Code()));
-/** The module of chain(): instantiated with a table, it tail-calls the region a lookupTarget names, at its block. */
-export const CHAIN = (() => {
-  const m = new Module();
-  m.importTable('m', 'tab', { elem: 'funcref', min: 1 });
-  const run = m.type(['i32', 'i32', 'i32', 'i32'], ['i32']);
-  m.export('chain', 'func', m.func(run, [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).i32Const(MAX_BLOCKS - 1).op(OP.i32_and)
-    .localGet(3).i32Const(MAX_BLOCKS).op(OP.i32_div_u).i32Const(1).op(OP.i32_sub).returnCallIndirect(run)));
-  return new WebAssembly.Module(new Uint8Array(m.bytes()));
-})();
 /**
  * pcmpistri(a, b, imm) for bytes, as pcmpstr in sse4.js (step 8.8): the
  * flags it leaves, and the index it finds << 16. One instance serves every
@@ -390,24 +382,73 @@ export const pcmpistri = (() => {
   }));
   return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(m.bytes()))).exports.pcmpistri;
 })();
+// Every module of regions starts with these functions, so a region's body is
+// the same bytes in any.
+const X87_FN = 0, PCMPISTRI_FN = 1, CHAIN_FN = 2, CHECK_FN = 3, FLAGS_FN = 4;
+const RUN = [['i32', 'i32', 'i32', 'i32'], ['i32']];
+
 /**
- * check(addr, span, size, need) for Lifter.check: 0 if [addr, addr + size)
- * is in range and its pages allow the access `need` (READABLE or WRITABLE),
- * else the exit status, FAULT or FALLBACK.
+ * A module without its regions yet. A region tail-calls the next one through
+ * chain(rec, done, budget, target), which calls the region a lookupTarget
+ * names, at its block, from the table of regions. A module of many regions
+ * (`shared`) has the table and chain itself. One with a single region imports
+ * chain from such a module: every instance with the table holds its own copy
+ * of it (V8's dispatch table), resized as the table grows, so with thousands
+ * of them memory would grow with regions times table size.
  */
-const CHECK_FN = REGION.func(REGION.type(['i64', 'i64', 'i64', 'i32'], ['i32']), [], (c) => {
-  const [ADDR, SPAN, SIZE, NEED] = [0, 1, 2, 3];
-  c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).localGet(SIZE).op(OP.i64_sub).op(OP.i64_gt_u)
-    .if().i32Const(EXIT.FAULT).return().end();
-  const bits = (end) => {
-    c.localGet(ADDR);
-    if (end) c.localGet(SIZE).op(OP.i64_add).i64Const(1).op(OP.i64_sub);
-    c.globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u');
-  };
-  bits(false); bits(true);
-  c.op(OP.i32_and).localGet(NEED).op(OP.i32_and).op(OP.i32_eqz).i32Const(EXIT.FALLBACK).op(OP.i32_mul);
-});
-const FLAGS_FN = REGION.func(REGION.type(['i32', 'i64', 'i64', 'i64', 'i32'], ['i32']), ['i64', 'i32'], flagsBody());
+function emptyModule(shared) {
+  const m = new Module(), run = m.type(...RUN);
+  m.importFunc('m', 'x87', m.type(['f64', 'f64', 'i32'], ['i32']));
+  m.importFunc('m', 'pcmpistri', m.type(['v128', 'v128', 'i32'], ['i32']));
+  m.importMemory('m', 'mem', { min: 1, max: 65535 });
+  m.importGlobal('m', 'lo', 'i64');
+  m.importGlobal('m', 'hi', 'i64');
+  m.importGlobal('m', 'marks', 'i32');
+  m.importGlobal('m', 'lookup', 'i32');
+  if (shared) {
+    m.importTable('m', 'tab', { elem: 'funcref', min: 1 });
+    m.func(run, [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).i32Const(MAX_BLOCKS - 1).op(OP.i32_and)
+      .localGet(3).i32Const(MAX_BLOCKS).op(OP.i32_div_u).i32Const(1).op(OP.i32_sub).returnCallIndirect(run));
+  } else m.importFunc('m', 'chain', run);
+  // check(addr, span, size, need) for Lifter.check: 0 if [addr, addr + size)
+  // is in range and its pages allow the access `need` (READABLE or WRITABLE),
+  // else the exit status, FAULT or FALLBACK.
+  m.func(m.type(['i64', 'i64', 'i64', 'i32'], ['i32']), [], (c) => {
+    const [ADDR, SPAN, SIZE, NEED] = [0, 1, 2, 3];
+    c.localGet(ADDR).globalGet(0).op(OP.i64_sub).localGet(SPAN).localGet(SIZE).op(OP.i64_sub).op(OP.i64_gt_u)
+      .if().i32Const(EXIT.FAULT).return().end();
+    const bits = (end) => {
+      c.localGet(ADDR);
+      if (end) c.localGet(SIZE).op(OP.i64_add).i64Const(1).op(OP.i64_sub);
+      c.globalGet(0).op(OP.i64_sub).i64Const(12).op(OP.i64_shr_u).op(OP.i32_wrap_i64).globalGet(2).op(OP.i32_add).mem('i32_load8_u');
+    };
+    bits(false); bits(true);
+    c.op(OP.i32_and).localGet(NEED).op(OP.i32_and).op(OP.i32_eqz).i32Const(EXIT.FALLBACK).op(OP.i32_mul);
+  });
+  m.func(m.type(['i32', 'i64', 'i64', 'i64', 'i32'], ['i32']), ['i64', 'i32'], flagsBody());
+  return m;
+}
+// Built once, and given each module's regions in turn.
+const SHARED = emptyModule(true), ALONE = emptyModule(false);
+
+/**
+ * The module of the regions with these bodies (liftRegion), the i-th
+ * exported as `i`: run(rec, done, budget, block). It imports functions
+ * `m.x87` (x87Helper in translate.js) and `m.pcmpistri`, memory `m.mem`, i64
+ * globals `m.lo` and `m.hi` (the address range), and i32 globals `m.marks`
+ * (the byte offset of lo's page in the permission table) and `m.lookup` (the
+ * lookup cache's byte offset); with one region `m.chain`, else table `m.tab`,
+ * and then it exports `chain`.
+ */
+export function regionModule(bodies) {
+  const shared = bodies.length !== 1, m = shared ? SHARED : ALONE;
+  m.funcs.length = FLAGS_FN + 1 - (shared ? CHAIN_FN : CHECK_FN); // those not imported
+  m.counts.func = FLAGS_FN + 1;
+  m.exports = [];
+  if (shared) m.export('chain', 'func', CHAIN_FN);
+  bodies.forEach((b, i) => m.export(`${i}`, 'func', m.define(m.type(...RUN), b)));
+  return new WebAssembly.Module(m.bytes());
+}
 
 /** F computed from pending flags: settle the lazy flags (FK = 0 after). */
 function settle(c) {
@@ -446,12 +487,35 @@ function flagsBody() {
   return c;
 }
 
-/** Code that tells its lifter when it sets a local, so the lifter forgets what it knew of a register. */
+/**
+ * One block's code. It tells its lifter when it sets a local, so the lifter
+ * forgets what it knew of a register, and keeps which registers it sets and
+ * where its branches to the region's exit are, for a region to point there
+ * from however deep it puts the block.
+ */
 class BlockCode extends Code {
-  constructor(lifter) { super(); this.lifter = lifter; }
-  localSet(i) { this.lifter.forget(i); return super.localSet(i); }
-  localTee(i) { this.lifter.forget(i); return super.localTee(i); }
+  constructor(lifter) { super(); this.lifter = lifter; this.written = 0; this.toExit = []; }
+  localSet(i) { this.sets(i); return super.localSet(i); }
+  localTee(i) { this.sets(i); return super.localTee(i); }
+  sets(i) { this.lifter.forget(i); if (i >= G0 && i < G0 + 16) this.written |= 1 << (i - G0); }
+
+  /** Branch to the exit, from `depth` blocks open in this code. */
+  exit(depth) { this.br(depth); this.toExit.push(this.b.length - 1); return this; }
+
+  /** Where the code ends now, for reset() to drop what comes after. */
+  mark() { return [this.b.length, this.toExit.length]; }
+  reset([length, exits]) { this.b.length = length; this.toExit.length = exits; }
+
+  /** The code's bytes, for a place `depth` blocks inside the region's exit (each branch's depth stays one byte). */
+  at(depth) {
+    const bytes = Uint8Array.from(this.b);
+    for (const i of this.toExit) bytes[i] += depth;
+    return bytes;
+  }
 }
+
+/** The bytes i8x16_shuffle takes to pick these lanes of `w` bytes, counted through both its operands. */
+const shuffle = (w, lanes) => lanes.flatMap((k) => Array.from({ length: w }, (_, j) => k * w + j));
 
 /** Emits one instruction at a time into a Code, inside the function's exit block. */
 class Lifter {
@@ -465,7 +529,7 @@ class Lifter {
     // hi - lo <= 4096. The pages of lo and hi - 1 then allow the access, and
     // so does every byte between, which is on one of them.
     this.proven = new Map();
-    this.depth = 0;  // blocks open inside $exit
+    this.depth = 0;  // blocks open in this block's code
     this.k = 0;      // instructions completed before this one
     this.rip = 0;
     this.next = 0;
@@ -510,7 +574,7 @@ class Lifter {
 
   /** Leave the region: set RIP and RET, and branch to the exit. */
   exit(rip, done, status) {
-    this.c.i64Const(rip).localSet(RIP).i32Const((done << 2) | status).localSet(RET).br(this.depth);
+    this.c.i64Const(rip).localSet(RIP).i32Const((done << 2) | status).localSet(RET).exit(this.depth);
   }
 
   /** Exit before this instruction, with `status`, if the i32 on the stack is true. */
@@ -530,7 +594,7 @@ class Lifter {
     // In CHECK_FN, out of line: inline, a check was most of a load's code.
     const c = this.c;
     c.localGet(ADDR).localGet(SPAN).i64Const(size).i32Const(write ? WRITABLE : READABLE).call(CHECK_FN).localTee(S).if();
-    c.i64Const(this.rip).localSet(RIP).localGet(S).i32Const(this.k << 2).op(OP.i32_or).localSet(RET).br(this.depth + 1);
+    c.i64Const(this.rip).localSet(RIP).localGet(S).i32Const(this.k << 2).op(OP.i32_or).localSet(RET).exit(this.depth + 1);
     c.end();
   }
 
@@ -567,7 +631,7 @@ class Lifter {
     const covers = (iv) => iv && iv[0] <= d && e <= iv[1];
     if (covers(p.write) || (!write && covers(p.read))) return;
     this.check(size, write);
-    if (this.depth !== 2) return; // inside an if: not run every time
+    if (this.depth) return; // inside an if: not run every time
     const grow = (iv) => (iv && Math.max(iv[1], e) - Math.min(iv[0], d) <= PAGE ? [Math.min(iv[0], d), Math.max(iv[1], e)] : [d, e]);
     // A store's check proves reads too: a writable page is readable.
     this.proven.set(key, { regs, read: grow(p.read), write: write ? grow(p.write) : p.write });
@@ -789,18 +853,17 @@ class Lifter {
     this.exitIf(EXIT.FALLBACK);
   }
 
-  /** A relative jump target, known when lifting. */
+  /** Check a relative jump's target (targets()), known when lifting. */
   rel(insn) {
     const t = BigInt(this.next) + insn.imm;
     if (t < 0n || t >= USER_LIMIT) unsupported();
-    return t;
   }
 
-  /** A conditional branch: RIP is the target or the next instruction. */
+  /** A conditional branch: whether it is taken, for the region to follow. */
   jcc(insn, cc) {
-    this.c.i64Const(this.rel(insn)).i64Const(this.next);
+    this.rel(insn);
     this.cond(cc);
-    this.c.op(OP.select).localSet(RIP);
+    this.c.localSet(TAKEN);
   }
 
   // ---- instructions ----
@@ -964,11 +1027,11 @@ class Lifter {
         return this.shiftCl(insn, op & 1 ? sz : 1);
       case 0xc0: case 0xc1: case 0xd0: case 0xd1:
         return this.shift(insn, op & 1 ? sz : 1, op <= 0xc1 ? Number(insn.imm & 0xffn) : 1);
-      case 0xc3: // ret
+      case 0xc2: case 0xc3: // ret, ret imm16
         c.localGet(G(RSP)).localSet(ADDR);
         this.check(8);
         this.jumpTo(() => this.load(8));
-        c.localGet(G(RSP)).i64Const(8).op(OP.i64_add).localSet(G(RSP));
+        c.localGet(G(RSP)).i64Const(op === 0xc2 ? 8n + (insn.imm & 0xffffn) : 8).op(OP.i64_add).localSet(G(RSP));
         return;
       case 0xc6: case 0xc7: {
         if ((insn.reg & 7) !== 0) unsupported();
@@ -986,13 +1049,17 @@ class Lifter {
         c.localGet(T).localSet(G(RBP));
         return;
       case 0xe8: { // call
-        const t = this.rel(insn);
+        this.rel(insn);
         this.push(() => c.i64Const(this.next));
-        c.i64Const(t).localSet(RIP);
         return;
       }
       case 0xe9: case 0xeb:
-        c.i64Const(this.rel(insn)).localSet(RIP);
+        this.rel(insn);
+        return;
+      case 0xfc: case 0xfd: // cld, std: DF is in F whatever flags are pending
+        c.localGet(F).i32Const(~DF).op(OP.i32_and);
+        if (op === 0xfd) c.i32Const(DF).op(OP.i32_or);
+        c.localSet(F);
         return;
       case 0xf6: case 0xf7: {
         const size = op === 0xf6 ? 1 : sz;
@@ -1246,6 +1313,27 @@ class Lifter {
         const s = this.rm(insn, from);
         s.prepare();
         this.setReg(insn.reg, sz, insn, () => { s.read(); if (op >= 0xbe) this.sext(from); });
+        return;
+      }
+      case 0xb0: case 0xb1: { // cmpxchg: rm = rax == rm ? reg : rm, and rax = rm where they differ
+        const size = op & 1 ? sz : 1;
+        const d = this.rm(insn, size, true);
+        d.prepare(); this.getReg(RAX, size, insn); c.localSet(A); d.read(); c.localSet(B);
+        this.alu(7, size);
+        c.localGet(RES).op(OP.i64_eqz).if();
+        d.write(() => this.getReg(insn.reg, size, insn));
+        c.else();
+        this.setReg(RAX, size, insn, () => c.localGet(B));
+        c.end();
+        return;
+      }
+      case 0xc0: case 0xc1: { // xadd
+        const size = op & 1 ? sz : 1;
+        const d = this.rm(insn, size, true);
+        d.prepare(); d.read(); c.localSet(A); this.getReg(insn.reg, size, insn); c.localSet(B);
+        this.alu(0, size);
+        this.setReg(insn.reg, size, insn, () => c.localGet(A));
+        d.write(() => c.localGet(RES));
         return;
       }
     }
@@ -1632,22 +1720,28 @@ class Lifter {
       case 0x70: { // pshufd (66), pshufhw (F3), pshuflw (F2)
         if (pfx === 0) return false;
         const imm = Number(insn.imm & 0xffn);
-        const lanes = [];
-        if (pfx === 0x66) for (let i = 0; i < 4; i++) { const k = (imm >> (2 * i)) & 3; lanes.push(4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3); }
-        else {
-          const base = pfx === 0xf3 ? 4 : 0;
-          const words = [0, 1, 2, 3, 4, 5, 6, 7];
-          for (let i = 0; i < 4; i++) words[base + i] = base + ((imm >> (2 * i)) & 3);
-          for (const w of words) lanes.push(2 * w, 2 * w + 1);
-        }
+        const pick = [0, 1, 2, 3].map((i) => (imm >> (2 * i)) & 3);
+        const lanes = pfx === 0x66 ? shuffle(4, pick)
+          : shuffle(2, pfx === 0xf3 ? [0, 1, 2, 3, ...pick.map((k) => 4 + k)] : [...pick, 4, 5, 6, 7]);
         if (insn.mod !== 3) this.ea16(insn, true);
         this.xset(reg, () => { this.xsrc(insn); this.xsrc(insn); c.simd('i8x16_shuffle', lanes); });
         return true;
       }
+      case 0xc6: { // shufps, shufpd: the low half from the destination, the high from the source
+        if (pfx !== 0 && pfx !== 0x66) return false;
+        const imm = Number(insn.imm & 0xffn);
+        const lanes = pfx ? shuffle(8, [imm & 1, 2 + ((imm >> 1) & 1)])
+          : shuffle(4, [imm & 3, (imm >> 2) & 3, 4 + ((imm >> 4) & 3), 4 + (imm >> 6)]);
+        if (insn.mod !== 3) this.ea16(insn, true);
+        this.xset(reg, () => { this.xget(reg); this.xsrc(insn); c.simd('i8x16_shuffle', lanes); });
+        return true;
+      }
+      case 0x14: case 0x15: // unpckl/h ps/pd
       case 0x60: case 0x61: case 0x62: case 0x6c: case 0x68: case 0x69: case 0x6a: case 0x6d: { // punpckl/h
-        if (pfx !== 0x66) return false;
-        const w = { 0x60: 1, 0x61: 2, 0x62: 4, 0x6c: 8, 0x68: 1, 0x69: 2, 0x6a: 4, 0x6d: 8 }[op];
-        const base = op >= 0x68 && op !== 0x6c ? 8 : 0;
+        const ps = op < 0x60;
+        if (pfx !== 0x66 && !(ps && pfx === 0)) return false;
+        const w = ps ? (pfx ? 8 : 4) : { 0x60: 1, 0x61: 2, 0x62: 4, 0x6c: 8, 0x68: 1, 0x69: 2, 0x6a: 4, 0x6d: 8 }[op];
+        const base = op === 0x15 || (op >= 0x68 && op !== 0x6c) ? 8 : 0;
         const lanes = [];
         for (let i = 0; lanes.length < 16; i += w) {
           for (let j = 0; j < w; j++) lanes.push(base + i + j);      // destination

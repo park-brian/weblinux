@@ -418,6 +418,28 @@ const CASES = [
   ['eb 2e', 'jmp .+0x30'],
   ['e8 4b 00 00 00', 'call .+0x50'],
   ['c3', 'ret'],
+  ['c2 18 00', 'ret 0x18'],
+  ['c2 00 80', 'ret 0x8000'],
+  ['fc', 'cld'],
+  ['fd', 'std'],
+  ['f0 48 0f b1 0b', 'lock cmpxchg qword ptr [rbx], rcx'],
+  ['0f b1 13', 'cmpxchg dword ptr [rbx], edx'],
+  ['0f b1 d1', 'cmpxchg ecx, edx'],
+  ['66 0f b1 c1', 'cmpxchg cx, ax'],
+  ['0f b0 e5', 'cmpxchg ch, ah'],
+  ['f0 48 0f c1 03', 'lock xadd qword ptr [rbx], rax'],
+  ['0f c1 d1', 'xadd ecx, edx'],
+  ['0f c1 c9', 'xadd ecx, ecx'],
+  ['66 0f c1 0b', 'xadd word ptr [rbx], cx'],
+  ['0f c0 e0', 'xadd al, ah'],
+  ['0f c6 c1 1b', 'shufps xmm0, xmm1, 0x1b'],
+  ['0f c6 13 d8', 'shufps xmm2, xmmword ptr [rbx], 0xd8'],
+  ['66 0f c6 d9 01', 'shufpd xmm3, xmm1, 1'],
+  ['66 0f c6 d9 02', 'shufpd xmm3, xmm1, 2'],
+  ['0f 14 c1', 'unpcklps xmm0, xmm1'],
+  ['0f 15 03', 'unpckhps xmm0, xmmword ptr [rbx]'],
+  ['66 0f 14 c1', 'unpcklpd xmm0, xmm1'],
+  ['66 0f 15 e5', 'unpckhpd xmm4, xmm5'],
   ['ff e0', 'jmp rax'],
   ['ff d0', 'call rax'],
   ['ff 23', 'jmp qword ptr [rbx]'],
@@ -556,6 +578,9 @@ test('every lifted instruction matches the interpreter from random states', () =
         x.tags[p] = (trial + p) % 5 !== 0;
       }
       x.cw = trial % 10 === 9 ? (0x37f & ~0xf00) | (Number(rand64() & 0xfn) << 8) : 0x37f;
+      // cmpxchg: in half the trials its operand, [rbx] or rcx, holds what rax does. ret: to a user address in most.
+      if (/cmpxchg/.test(text) && trial % 2) { cpu.r[1] = cpu.r[0]; mem.write(RBX, 8, cpu.r[0]); }
+      if (/^ret/.test(text) && trial % 4) mem.write(RSP, 8, rand64() & 0x7fffffffn);
       const before = state(cpu, mem);
       const regs = cpu.r.slice(), mxcsr = cpu.mxcsr;
       let fault = null;
@@ -697,7 +722,7 @@ test('a return goes on to the block after the call in the same region', () => {
   assert.equal(cpu.r[0], 1000n);
   assert.deepEqual([tr.stats.lifted, tr.stats.entries, tr.stats.insns], [1, 1, 999 * 5]);
   assert.equal(cpu.rip, CODE + 10);
-  assert.deepEqual(mem.regions.run.get(CODE).blocks.map((b) => [b.rip - CODE, b.next.map((t) => t - CODE)]), [[0, [13]], [13, [0, 13, 5]], [5, [0]]]);
+  assert.deepEqual(mem.regions.run.get(CODE).blocks.map((b) => [b.rip - CODE, b.next.map((t) => t - CODE)]), [[0, [13]], [5, [0]], [13, [5]]]);
 });
 
 test('control enters a region at any of its blocks, from the interpreter, another region or another address space', () => {

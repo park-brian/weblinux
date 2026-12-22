@@ -141,6 +141,7 @@ export class Code {
   end() { this.b.push(0x0b); return this; }
   br(depth) { this.b.push(0x0c); uleb(depth, this.b); return this; }
   brIf(depth) { this.b.push(0x0d); uleb(depth, this.b); return this; }
+  brTable(depths, otherwise) { const d = [...depths]; this.b.push(0x0e); uleb(d.length, this.b); for (const n of [...d, otherwise]) uleb(n, this.b); return this; }
   return() { this.b.push(0x0f); return this; }
   call(f) { this.b.push(0x10); uleb(f, this.b); return this; }
   returnCall(f) { this.b.push(0x12); uleb(f, this.b); return this; }
@@ -173,12 +174,31 @@ export class Code {
   }
 }
 
+const size = (parts) => parts.reduce((n, p) => n + p.length, 0);
+/** The byte arrays `parts` as one Uint8Array. */
+export function concat(parts) {
+  const out = new Uint8Array(size(parts));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
+/** The body of a function of this Code: its locals' types, run-length encoded, then its instructions and the final `end`. */
+export function funcBody(locals, code) {
+  const groups = [];
+  for (const t of locals.map(valtype)) {
+    const last = groups[groups.length - 1];
+    if (last && last[1] === t) last[0]++; else groups.push([1, t]);
+  }
+  return concat([vec(groups, ([n, t]) => uleb(n).concat(t)), ...code.parts, code.b, [0x0b]]);
+}
+
 export class Module {
   constructor() {
     this.types = [];
     this.typeKeys = new Map();
     this.imports = [];
-    this.funcs = [];      // { type, locals, code }
+    this.funcs = [];      // { type, body }
     this.tables = [];
     this.memories = [];
     this.globals = [];
@@ -217,9 +237,11 @@ export class Module {
   func(type, locals, body) {
     const code = body instanceof Code ? body : new Code();
     if (typeof body === 'function') body(code);
-    this.funcs.push({ type, locals: locals.map(valtype), code });
-    return this.counts.func++;
+    return this.define(type, funcBody(locals, code));
   }
+
+  /** Define a function by the bytes of its body (funcBody). */
+  define(type, body) { this.funcs.push({ type, body }); return this.counts.func++; }
 
   table({ elem = 'funcref', ...lim }) { this.tables.push([valtype(elem), ...limits(lim)]); return this.counts.table++; }
   memory(lim) { this.memories.push(limits(lim)); return this.counts.memory++; }
@@ -258,7 +280,6 @@ export class Module {
     // translated region's code is most of a module, and copying it a byte at
     // a time cost more than lifting it.
     const out = [[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]];
-    const size = (parts) => parts.reduce((n, p) => n + p.length, 0);
     const section = (id, items, enc = (x) => [x]) => {
       if (!items.length) return;
       const body = [uleb(items.length), ...items.flatMap(enc)];
@@ -274,25 +295,13 @@ export class Module {
     if (this.start !== null) { const b = uleb(this.start); out.push([8, ...uleb(b.length), ...b]); }
     section(9, this.elems);
     if (this.datas.some((d) => d[0] === 1)) { const b = uleb(this.datas.length); out.push([12, ...uleb(b.length), ...b]); }
-    section(10, this.funcs, (f) => {
-      // Locals are run-length encoded by type.
-      const groups = [];
-      for (const t of f.locals) {
-        const last = groups[groups.length - 1];
-        if (last && last[1] === t) last[0]++; else groups.push([1, t]);
-      }
-      const body = [vec(groups, ([n, t]) => uleb(n).concat(t)), ...f.code.parts, f.code.b, [0x0b]];
-      return [uleb(size(body)), ...body];
-    });
+    section(10, this.funcs, (f) => [uleb(f.body.length), f.body]);
     section(11, this.datas);
     if (this.names.length) {
       const sub = vec(this.names, ([i, s]) => [...uleb(i), ...name(s)]);
       const body = [...name('name'), 1, ...uleb(sub.length), ...sub];
       out.push([0, ...uleb(body.length), ...body]);
     }
-    const bytes = new Uint8Array(size(out));
-    let at = 0;
-    for (const p of out) { bytes.set(p, at); at += p.length; }
-    return bytes;
+    return concat(out);
   }
 }

@@ -53,7 +53,7 @@ test('regions given to onLift come back from their records, up to one cut short'
   data.set(records[1], records[0].length);
   const whole = decode(data);
   assert.equal(whole.length, 2);
-  assert.deepEqual(whole[0], { rip: e.rip, blocks: e.blocks, stops: e.stops, code: e.code, bytes: e.bytes });
+  assert.deepEqual(whole[0], { rip: e.rip, blocks: e.blocks, stops: e.stops, code: e.code, body: e.body });
   assert.equal(whole[1].rip, at + 1);
   for (const cut of [records[0].length + 3, records[0].length + 20, data.length - 1]) assert.equal(decode(data.subarray(0, cut)).length, 1);
 });
@@ -65,7 +65,7 @@ test('a preloaded region runs at its first run, where memory holds its bytes', (
   const region = liftRegion(at, (rip) => cpu.fetch(rip));
   const code = region.blocks.map((b) => bytes.subarray(b.rip - at, b.rip - at + b.len));
   assert.equal(regionKey(region.blocks, code), region.key);
-  preload({ rip: at, bytes: region.bytes, blocks: region.blocks, code, stops: region.stops.map((s) => s.rip) });
+  preload([{ rip: at, body: region.body, blocks: region.blocks, code, stops: region.stops.map((s) => s.rip) }]);
 
   const tr = new Translator();
   const a = space(at, bytes);
@@ -82,10 +82,25 @@ test('a preloaded region whose module does not compile is passed over', () => {
   const { cpu } = space(at, bytes);
   const region = liftRegion(at, (rip) => cpu.fetch(rip));
   const code = region.blocks.map((b) => bytes.subarray(b.rip - at, b.rip - at + b.len));
-  preload({ rip: at, bytes: region.bytes.subarray(0, 20), blocks: region.blocks, code, stops: [] });
+  preload([{ rip: at, body: region.body.subarray(0, 20), blocks: region.blocks, code, stops: [] }]);
   const tr = new Translator({ threshold: 1 });
   const a = space(at, bytes);
   assert.equal(tr.enter(a.cpu, a.mem, 10), 1); // lifted here instead
   assert.equal(a.cpu.r[0], 7n);
   assert.deepEqual([tr.stats.reused, tr.stats.compiled], [0, 1]);
+});
+
+test('regions preloaded together share a module, and chain to each other', () => {
+  // A: inc rax; jmp B.  B: dec rcx; jnz A; int3, at addresses and with bytes no other test uses.
+  const at = CODE + 0xc000, bytes = Uint8Array.of(0x48, 0xff, 0xc0, 0xeb, 0x0b), B = at + 16;
+  const { mem, cpu } = space(at, bytes);
+  mem.writeBytes(B, Uint8Array.of(0x48, 0xff, 0xc9, 0x75, 0xeb, 0xcc));
+  preload([at, B].map((rip) => {
+    const { body, blocks } = liftRegion(rip, (a) => cpu.fetch(a)); // one block each: no other has run
+    return { rip, body, blocks, code: blocks.map((b) => mem.readBytes(b.rip, b.len)), stops: [] };
+  }));
+  const tr = new Translator();
+  cpu.r[1] = 1000n;
+  assert.equal(tr.enter(cpu, mem, 1e6), 4000);
+  assert.deepEqual([cpu.r[0], cpu.rip, tr.stats.reused, tr.stats.entries, mem.regions.instances.size], [1000n, B + 5, 2, 1, 1]);
 });
