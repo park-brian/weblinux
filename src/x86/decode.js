@@ -103,19 +103,29 @@ export function decode(bytes, pos, end = bytes.length) {
     len: 0,
     invalid: false,
     // prefixes
-    lock: false, rep: 0, opsize: false, adsize: false, seg: null,
-    rex: 0, rexW: false, rexR: 0, rexX: 0, rexB: 0,
+    rep: 0, opsize: false, adsize: false, seg: null,
+    mandatory: 0,     // the last of 66, F2 and F3, which selects an SSE instruction
+    rex: 0, rexW: false, rexB: 0,
     // encoding
-    vex: 0,           // 0 legacy, 2 or 3 VEX bytes, 4 EVEX, 5 XOP
-    vvvv: 0, vexL: 0, vexW: false, evex: null,
+    // 0 legacy, 2 or 3 VEX bytes, 4 EVEX, 5 XOP. The last three are only told
+    // apart, not run, so their vector length and other fields are not kept.
+    vex: 0,
     map: MAP_1BYTE, opcode: 0,
     hasModrm: false, mod: 0, reg: 0, rm: 0,
-    hasSib: false, scale: 0, index: -1, base: -1,
+    scale: 0, index: -1, base: -1,
     ripRel: false,
-    disp: 0, dispSize: 0,
-    imm: 0n, immSize: 0, imm2: 0, imm2Size: 0,
+    disp: 0,
+    imm: 0n,
     opsz: 4,          // operand size in bytes for general-purpose forms: 2, 4 or 8
+    // What the CPU keeps on it (cpu.js): its bytes, a character each.
+    bytes: '',
+    // And the translator (translate.js): whether the next instruction starts
+    // a block, how often a block started here, over every address space,
+    // whether that was tried to lift and could not be, and the region that
+    // runs it with its block's number there.
+    blockEnd: undefined, runs: 0, lifted: false, failed: false, region: null, block: 0,
   };
+  let lock = false, rexR = 0, rexX = 0;
   const fail = () => {
     insn.invalid = true;
     insn.len = Math.max(1, Math.min(pos, limit) - start);
@@ -124,14 +134,14 @@ export function decode(bytes, pos, end = bytes.length) {
 
   // Legacy prefixes and REX. A REX byte counts only if it immediately precedes
   // the opcode; a legacy prefix after it cancels it.
-  let mandatory = 0; // last of 66/F2/F3, for SSE opcode selection
+  let mandatory = 0;
   for (;;) {
     if (pos >= limit) return fail();
     const b = bytes[pos];
     if (b === 0x66) { insn.opsize = true; if (!mandatory || mandatory === 0x66) mandatory = 0x66; insn.rex = 0; pos++; continue; }
     if (b === 0x67) { insn.adsize = true; insn.rex = 0; pos++; continue; }
     if (b === 0xf2 || b === 0xf3) { insn.rep = b; mandatory = b; insn.rex = 0; pos++; continue; }
-    if (b === 0xf0) { insn.lock = true; insn.rex = 0; pos++; continue; }
+    if (b === 0xf0) { lock = true; insn.rex = 0; pos++; continue; }
     if (b in SEG_PREFIX) {
       // In 64-bit mode es/cs/ss/ds overrides are ignored but still prefixes.
       if (b === 0x64 || b === 0x65) insn.seg = SEG_PREFIX[b];
@@ -143,8 +153,8 @@ export function decode(bytes, pos, end = bytes.length) {
   insn.mandatory = mandatory;
   if (insn.rex) {
     insn.rexW = (insn.rex & 8) !== 0;
-    insn.rexR = (insn.rex >> 2) & 1;
-    insn.rexX = (insn.rex >> 1) & 1;
+    rexR = (insn.rex >> 2) & 1;
+    rexX = (insn.rex >> 1) & 1;
     insn.rexB = insn.rex & 1;
   }
 
@@ -154,47 +164,40 @@ export function decode(bytes, pos, end = bytes.length) {
 
   if (b === 0xc4 || b === 0xc5 || b === 0x62 || (b === 0x8f && pos < limit && (bytes[pos] & 0x1f) >= 8)) {
     // VEX, EVEX or XOP. Any REX or 66/F2/F3/F0 before them is invalid.
-    if (insn.rex || insn.opsize || insn.rep || insn.lock) return fail();
+    if (insn.rex || insn.opsize || insn.rep || lock) return fail();
     if (b === 0xc5) {
       if (pos + 1 >= limit) return fail();
       const p = bytes[pos++];
       insn.vex = 2;
-      insn.rexR = ((p >> 7) & 1) ^ 1;
-      insn.vvvv = (~p >> 3) & 15;
-      insn.vexL = (p >> 2) & 1;
+      rexR = ((p >> 7) & 1) ^ 1;
       mandatory = [0, 0x66, 0xf3, 0xf2][p & 3];
       insn.map = MAP_0F;
     } else if (b === 0xc4 || b === 0x8f) {
       if (pos + 2 >= limit) return fail();
       const p0 = bytes[pos++], p1 = bytes[pos++];
       insn.vex = b === 0xc4 ? 3 : 5;
-      insn.rexR = ((p0 >> 7) & 1) ^ 1;
-      insn.rexX = ((p0 >> 6) & 1) ^ 1;
+      rexR = ((p0 >> 7) & 1) ^ 1;
+      rexX = ((p0 >> 6) & 1) ^ 1;
       insn.rexB = ((p0 >> 5) & 1) ^ 1;
       insn.map = p0 & 0x1f;
-      insn.vexW = (p1 & 0x80) !== 0;
-      insn.vvvv = (~p1 >> 3) & 15;
-      insn.vexL = (p1 >> 2) & 1;
+      insn.rexW = (p1 & 0x80) !== 0;
       mandatory = [0, 0x66, 0xf3, 0xf2][p1 & 3];
       if (insn.vex === 3 && (insn.map < 1 || insn.map > 3)) return fail();
       if (insn.vex === 5 && (insn.map < 8 || insn.map > 10)) return fail();
     } else {
       if (pos + 3 >= limit) return fail();
-      const p0 = bytes[pos++], p1 = bytes[pos++], p2 = bytes[pos++];
+      const p0 = bytes[pos++], p1 = bytes[pos++];
+      pos++; // vector length, masking and broadcast
       insn.vex = 4;
-      insn.rexR = ((p0 >> 7) & 1) ^ 1;
-      insn.rexX = ((p0 >> 6) & 1) ^ 1;
+      rexR = ((p0 >> 7) & 1) ^ 1;
+      rexX = ((p0 >> 6) & 1) ^ 1;
       insn.rexB = ((p0 >> 5) & 1) ^ 1;
       insn.map = p0 & 7;
-      insn.vexW = (p1 & 0x80) !== 0;
-      insn.vvvv = (~p1 >> 3) & 15;
+      insn.rexW = (p1 & 0x80) !== 0;
       mandatory = [0, 0x66, 0xf3, 0xf2][p1 & 3];
-      insn.vexL = (p2 >> 5) & 3;
-      insn.evex = { rr: ((p0 >> 4) & 1) ^ 1, z: (p2 >> 7) & 1, b: (p2 >> 4) & 1, vv: ((p2 >> 3) & 1) ^ 1, aaa: p2 & 7 };
       if (insn.map === 0 || insn.map === 4 || insn.map === 7) return fail();
     }
     insn.mandatory = mandatory;
-    insn.rexW = insn.vexW;
     insn.opcode = bytes[pos++];
     attr = M;
     if (insn.map === MAP_0F) {
@@ -239,39 +242,39 @@ export function decode(bytes, pos, end = bytes.length) {
     const modrm = bytes[pos++];
     insn.hasModrm = true;
     insn.mod = modrm >> 6;
-    insn.reg = ((modrm >> 3) & 7) | (insn.rexR << 3);
+    insn.reg = ((modrm >> 3) & 7) | (rexR << 3);
     insn.rm = (modrm & 7) | (insn.rexB << 3);
     if (insn.mod !== 3) {
       const rm3 = modrm & 7;
+      let dispSize = 0;
       if (rm3 === 4) {
         if (pos >= limit) return fail();
         const sib = bytes[pos++];
-        insn.hasSib = true;
         insn.scale = sib >> 6;
-        const idx = ((sib >> 3) & 7) | (insn.rexX << 3);
+        const idx = ((sib >> 3) & 7) | (rexX << 3);
         insn.index = idx === 4 ? -1 : idx;
         const base3 = sib & 7;
-        if (base3 === 5 && insn.mod === 0) { insn.base = -1; insn.dispSize = 4; }
+        if (base3 === 5 && insn.mod === 0) { insn.base = -1; dispSize = 4; }
         else insn.base = base3 | (insn.rexB << 3);
       } else if (rm3 === 5 && insn.mod === 0) {
         insn.ripRel = true;
-        insn.dispSize = 4;
+        dispSize = 4;
       } else {
         insn.base = insn.rm;
       }
-      if (insn.mod === 1) insn.dispSize = 1;
-      else if (insn.mod === 2) insn.dispSize = 4;
-      if (pos + insn.dispSize > limit) return fail();
-      if (insn.dispSize === 1) insn.disp = (bytes[pos] << 24) >> 24;
-      else if (insn.dispSize === 4) insn.disp = bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16) | (bytes[pos + 3] << 24);
-      pos += insn.dispSize;
+      if (insn.mod === 1) dispSize = 1;
+      else if (insn.mod === 2) dispSize = 4;
+      if (pos + dispSize > limit) return fail();
+      if (dispSize === 1) insn.disp = (bytes[pos] << 24) >> 24;
+      else if (dispSize === 4) insn.disp = bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16) | (bytes[pos + 3] << 24);
+      pos += dispSize;
     }
     // XOP vs. pop r/m: 8F with reg != 0 was taken as XOP above.
     if (insn.vex === 0 && insn.map === MAP_1BYTE && insn.opcode === 0x8f && (insn.reg & 7) !== 0) return fail();
   }
 
   // Immediates.
-  let immSize = 0;
+  let immSize = 0, second = false; // second: another imm8 follows
   if (attr & IB) immSize = 1;
   if (attr & IZ) immSize = insn.opsize && insn.vex === 0 && !isNearBranch(insn) ? 2 : 4;
   if (attr & IV) immSize = insn.rexW ? 8 : insn.opsize ? 2 : 4;
@@ -279,19 +282,15 @@ export function decode(bytes, pos, end = bytes.length) {
   if (attr & MO) immSize = insn.adsize ? 4 : 8;
   if (attr & GRP3 && (insn.reg & 7) < 2) immSize = insn.opcode === 0xf6 ? 1 : (insn.opsize ? 2 : 4);
   // xabort ib / xbegin rel: C6 F8, C7 F8 (already sized by IB / IZ).
-  if (insn.map === MAP_1BYTE && insn.opcode === 0xc8) { immSize = 2; insn.imm2Size = 1; }
-  if (insn.map === MAP_0F && insn.opcode === 0x78 && (mandatory === 0x66 || mandatory === 0xf2)) insn.imm2Size = 1;
+  if (insn.map === MAP_1BYTE && insn.opcode === 0xc8) { immSize = 2; second = true; }
+  if (insn.map === MAP_0F && insn.opcode === 0x78 && (mandatory === 0x66 || mandatory === 0xf2)) second = true;
 
   if (immSize) {
     if (pos + immSize > limit) return fail();
     insn.imm = readImm(bytes, pos, immSize, !(attr & (MO | IW)) && !(insn.map === MAP_1BYTE && insn.opcode === 0xc8));
-    insn.immSize = immSize;
     pos += immSize;
   }
-  if (insn.imm2Size) {
-    if (pos + 1 > limit) return fail();
-    insn.imm2 = bytes[pos++];
-  }
+  if (second && ++pos > limit) return fail();
 
   insn.len = pos - start;
   return insn;
@@ -312,14 +311,4 @@ function readImm(bytes, pos, size, signed) {
   for (let i = size - 1; i >= 0; i--) v = (v << 8n) | BigInt(bytes[pos + i]);
   if (signed && size < 8) v = BigInt.asIntN(size * 8, v);
   return v;
-}
-
-/** Decode a linear run of instructions, for tools and tests. */
-export function* decodeAll(bytes, pos = 0, end = bytes.length) {
-  while (pos < end) {
-    const insn = decode(bytes, pos, end);
-    insn.offset = pos;
-    yield insn;
-    pos += insn.len;
-  }
 }

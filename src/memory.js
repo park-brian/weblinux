@@ -11,7 +11,6 @@
 import { RUNTIME, RECORD_SIZE } from './x86/record.js';
 
 export const PAGE_SIZE = 4096;
-const PAGE_SHIFT = 12;
 const PAGE_MASK = PAGE_SIZE - 1;
 
 export const PROT_READ = 1;
@@ -46,7 +45,7 @@ export class Fault extends Error {
 
 /** Part [start, end) of a mapping, keeping its offset (in its file or shared pages) in step. */
 function slice(v, start, end) {
-  const out = { start, end, prot: v.prot };
+  const out = { start, end, prot: v.prot, used: v.used };
   if (v.name) out.name = v.name;
   if (v.file) out.file = v.file;
   if (v.shared) out.shared = v.shared;
@@ -56,7 +55,10 @@ function slice(v, start, end) {
 
 export class Memory {
   constructor() {
-    /** Mapped ranges, sorted and non-overlapping: { start, end, prot } with page-aligned bounds. */
+    /**
+     * Mapped ranges, sorted and non-overlapping: { start, end, prot, used } with page-aligned bounds. One
+     * that is not `used` only reserves addresses: never accessible, it holds nothing to copy or clear.
+     */
     this.vmas = [];
     /** Page contents, allocated on first touch. Untouched mapped pages read as zero. */
     this.data = new Map();
@@ -68,7 +70,7 @@ export class Memory {
     this.codePages = new Map();
     /** Touched pages allowed before the process is killed as out of memory. */
     this.maxPages = (512 << 20) / PAGE_SIZE;
-    /** Number of processes and vfork children using this address space. */
+    /** Processes using this address space. */
     this.users = 1;
     /** Where the loader and kernel place things. */
     this.layout = LINUX_LAYOUT;
@@ -149,6 +151,7 @@ export class Memory {
       if (!d) {
         if (this.pageCount() >= this.maxPages) throw new Fault('SIGKILL', addr, 'out of memory');
         d = this.newPage(no);
+        vma.used = true;
         if (vma.file) {
           // Private file mapping: copy this page from the file on first touch.
           const off = vma.offset + (no * PAGE_SIZE - vma.start);
@@ -190,11 +193,15 @@ export class Memory {
     this.vmas = out;
   }
 
-  dropData(start, end) {
-    this.dropPages(start / PAGE_SIZE, end / PAGE_SIZE);
+  /** Forget the contents of the mappings in [start, end), but for the shared ones when `shared` is false. */
+  dropData(start, end, shared = true) {
+    for (const v of this.vmas) {
+      if (v.used && v.end > start && v.start < end && (shared || !v.shared)) this.dropPages(Math.max(v.start, start) / PAGE_SIZE, Math.min(v.end, end) / PAGE_SIZE);
+    }
   }
 
   insert(vma) {
+    vma.used ||= !!(vma.prot || vma.file || vma.shared);
     const v = this.vmas;
     let i = 0;
     while (i < v.length && v[i].start < vma.start) i++;
@@ -213,9 +220,9 @@ export class Memory {
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
     if (addr < this.layout.floor || end > this.layout.limit) throw new Fault('SIGSEGV', addr, 'mapping outside the address space');
     this.saveShared(addr, end);
-    this.carve(addr, end);
     this.dropData(addr, end);
-    const vma = { start: addr, end, prot };
+    this.carve(addr, end);
+    const vma = { start: addr, end, prot, used: false };
     if (file) vma.file = file;
     if (shared) { vma.shared = shared; this.hasShared = true; }
     if (file || shared) vma.offset = offset;
@@ -228,8 +235,8 @@ export class Memory {
   unmap(addr, len) {
     const end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
     this.saveShared(addr, end);
-    this.carve(addr, end);
     this.dropData(addr, end);
+    this.carve(addr, end);
     this.lastPageNo = -1;
     this.flushCode(addr, end);
   }
@@ -312,8 +319,7 @@ export class Memory {
   /** Zero a range in place (MADV_DONTNEED). Shared pages keep their contents, as on Linux. */
   zero(addr, len) {
     const start = Math.floor(addr / PAGE_SIZE) * PAGE_SIZE, end = addr + Math.ceil(len / PAGE_SIZE) * PAGE_SIZE;
-    if (!this.hasShared) this.dropData(start, end);
-    else for (const v of this.vmas) if (!v.shared && v.end > start && v.start < end) this.dropData(Math.max(v.start, start), Math.min(v.end, end));
+    this.dropData(start, end, false);
     this.lastPageNo = -1;
     this.flushCode(start, end);
   }

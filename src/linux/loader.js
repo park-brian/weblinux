@@ -1,7 +1,7 @@
 // Program loader: maps an ELF executable (and its interpreter, if dynamic) and
 // builds the initial stack the way Linux does for execve.
 
-import { parseElf, PT_LOAD, PT_INTERP, PT_PHDR, PF_R, PF_W, PF_X, ET_DYN } from '../elf.js';
+import { parseElf, PT_LOAD, PT_PHDR, PF_R, PF_W, PF_X, ET_DYN } from '../elf.js';
 import { PAGE_SIZE, PROT_READ, PROT_WRITE, PROT_EXEC } from '../memory.js';
 import { RSP } from '../x86/cpu.js';
 

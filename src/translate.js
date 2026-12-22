@@ -110,8 +110,8 @@ export function preload({ rip, bytes, blocks, code, stops }) {
 
 /** The modules a region's code depends on, from src/: a change to any makes earlier translations stale. */
 export const TRANSLATOR_FILES = ['translate.js', 'x86/lift.js', 'wasm/encode.js', 'x86/decode.js', 'x86/record.js', 'wasm-memory.js', 'memory.js'];
-/** Table slots past which a slot's regions are not passed on, so that a slot running many programs starts afresh. */
-const MAX_SLOTS = 4096;
+/** Table slots past which regions are not passed on to the next process: those of dropped regions are never reused. */
+const MAX_SLOTS = 16384;
 
 /**
  * One address space's regions, and the table that regions tail-call each
@@ -270,7 +270,7 @@ export class Translator {
     const hits = regions.hits.get(rip);
     const n = (hits ?? 0) + 1;
     regions.hits.set(rip, n);
-    insn.runs = (insn.runs ?? 0) + 1;
+    insn.runs++;
     if (n < this.threshold && insn.runs >= this.threshold && !insn.lifted) {
       insn.lifted = true;
       if (!this.known(cpu, regions, rip)) this.lift(cpu, regions, rip, insn);

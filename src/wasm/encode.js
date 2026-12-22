@@ -141,10 +141,8 @@ export class Code {
   end() { this.b.push(0x0b); return this; }
   br(depth) { this.b.push(0x0c); uleb(depth, this.b); return this; }
   brIf(depth) { this.b.push(0x0d); uleb(depth, this.b); return this; }
-  brTable(depths, dflt) { this.b.push(0x0e, ...vec(depths, (d) => uleb(d)), ...uleb(dflt)); return this; }
   return() { this.b.push(0x0f); return this; }
   call(f) { this.b.push(0x10); uleb(f, this.b); return this; }
-  callIndirect(type, table = 0) { this.b.push(0x11); uleb(type, this.b); uleb(table, this.b); return this; }
   returnCall(f) { this.b.push(0x12); uleb(f, this.b); return this; }
   returnCallIndirect(type, table = 0) { this.b.push(0x13); uleb(type, this.b); uleb(table, this.b); return this; }
   /** A load or store by name (`i64_load`, `i32_store8`, ...), with an offset and an optional memory index. */
@@ -157,14 +155,9 @@ export class Code {
     return this;
   }
   memorySize(memory = 0) { this.b.push(0x3f); uleb(memory, this.b); return this; }
-  memoryGrow(memory = 0) { this.b.push(0x40); uleb(memory, this.b); return this; }
   /** Bulk memory: memory.copy and memory.fill. */
   memoryCopy(dst = 0, src = 0) { this.b.push(0xfc, 10); uleb(dst, this.b); uleb(src, this.b); return this; }
   memoryFill(memory = 0) { this.b.push(0xfc, 11); uleb(memory, this.b); return this; }
-  tableGet(t = 0) { this.b.push(0x25); uleb(t, this.b); return this; }
-  tableSet(t = 0) { this.b.push(0x26); uleb(t, this.b); return this; }
-  refFunc(f) { this.b.push(0xd2); uleb(f, this.b); return this; }
-  refNull(t = 'funcref') { this.b.push(0xd0, valtype(t)); return this; }
   /** A 0xfd-prefixed SIMD instruction; loads and stores take a memarg (offset, align), lane ops a lane index. */
   simd(opName, ...imm) {
     const code = SIMD[opName];

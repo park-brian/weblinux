@@ -258,7 +258,7 @@ function liftBlock(rip, fetch, max) {
       stop = insn;
       break;
     }
-    key += String.fromCharCode(...insn.bytes);
+    key += insn.bytes;
     count++;
     at += insn.len;
     if (endsBlock(insn)) { last = insn; break; }

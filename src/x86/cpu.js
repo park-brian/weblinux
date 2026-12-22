@@ -40,12 +40,14 @@ export const REG_NAMES = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi'
 export const RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
 
 class Unimplemented extends Fault {
-  constructor(insn, bytes, rip) {
-    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(' ');
-    super('SIGILL', rip, `unimplemented instruction at 0x${rip.toString(16)}: ${hex}`);
+  constructor(insn, rip) {
+    super('SIGILL', rip, `unimplemented instruction at 0x${rip.toString(16)}: ${hexBytes(insn)}`);
     this.unimplemented = opcodeKey(insn);
   }
 }
+
+/** A fetched instruction's bytes, for people: '48 89 e5'. */
+export const hexBytes = (insn) => [...insn.bytes].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join(' ');
 
 /** A stable name for an opcode, used to group unimplemented instructions. */
 export function opcodeKey(insn) {
@@ -68,10 +70,10 @@ const GROUP_OPCODES = new Set(['0:128', '0:129', '0:131', '0:192', '0:193', '0:2
  */
 const decoded = new Map();
 
-/** Whether the first n bytes of buf begin with `bytes`. */
+/** Whether the first n bytes of buf begin with `bytes`, a character each. */
 function startsWith(buf, n, bytes) {
   if (bytes.length > n) return false;
-  for (let i = 0; i < bytes.length; i++) if (buf[i] !== bytes[i]) return false;
+  for (let i = 0; i < bytes.length; i++) if (buf[i] !== bytes.charCodeAt(i)) return false;
   return true;
 }
 
@@ -142,7 +144,7 @@ export class CPU {
         if (insn.len >= n && n < 15) throw new Fault('SIGSEGV', rip + n, `instruction at 0x${rip.toString(16)} runs into an unmapped page`);
         throw new Fault('SIGILL', rip, `invalid instruction at 0x${rip.toString(16)}`);
       }
-      insn.bytes = buf.slice(0, insn.len);
+      insn.bytes = String.fromCharCode(...buf.subarray(0, insn.len));
       decoded.set(rip, insn);
     }
     this.mem.addCode(rip, insn);
@@ -496,12 +498,12 @@ export class CPU {
   // ---- the instruction set ----
 
   exec(insn, rip) {
-    if (insn.vex) throw new Unimplemented(insn, insn.bytes, rip);
+    if (insn.vex) throw new Unimplemented(insn, rip);
     if (insn.map === -1) return this.vsyscall(insn.vsyscall, rip);
     if (insn.map === MAP_1BYTE) return this.exec1(insn, rip);
     if (insn.map === MAP_0F) return this.exec0F(insn, rip);
     if (execSSE4(this, insn)) return; // maps 0F 38 and 0F 3A
-    throw new Unimplemented(insn, insn.bytes, rip);
+    throw new Unimplemented(insn, rip);
   }
 
   exec1(insn, rip) {
@@ -671,7 +673,7 @@ export class CPU {
       case 0xcc: throw new Fault('SIGTRAP', rip, 'int3');
       case 0x9b: return; // fwait: exceptions never trap, so nothing to wait for
       case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
-        return this.x87.exec(insn, () => { throw new Unimplemented(insn, insn.bytes, rip); });
+        return this.x87.exec(insn, () => { throw new Unimplemented(insn, rip); });
       case 0xe8: {
         const t = this.relTarget(insn);
         this.push(BigInt(this.rip));
@@ -706,7 +708,7 @@ export class CPU {
         break;
       }
     }
-    throw new Unimplemented(insn, insn.bytes, rip);
+    throw new Unimplemented(insn, rip);
   }
 
   imulFlags(size, product, dstReg, insn) {
@@ -919,7 +921,7 @@ export class CPU {
       }
     }
     if (execSSE(this, insn)) return;
-    throw new Unimplemented(insn, insn.bytes, rip);
+    throw new Unimplemented(insn, rip);
   }
 
   bitTest(insn, rip) {
@@ -928,7 +930,7 @@ export class CPU {
     let kind, bit;
     if (insn.opcode === 0xba) {
       const r = insn.reg & 7;
-      if (r < 4) throw new Unimplemented(insn, insn.bytes, rip);
+      if (r < 4) throw new Unimplemented(insn, rip);
       kind = r - 4;
       bit = Number(insn.imm & 0xffn) % bits;
       return this.bitApply(insn, kind, sz, bit, 0);

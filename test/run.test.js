@@ -66,3 +66,13 @@ test('500 live processes fit in 4 WebAssembly memories, and one that grows gets 
   assert.equal(new TextDecoder().decode(r.stdout), '2 of 2 children kept their memory\n');
   assert.equal(own, 2);
 });
+
+const threads = new URL('../build/programs/threads', import.meta.url);
+
+test('a process with threads gives its memory back when it ends, and so does a failed start', { skip: !existsSync(threads) && 'run tools/build-test-programs.sh first' }, () => {
+  const pool = new MemoryPool(), createMemory = (o) => pool.create(o), fs = new HostFS('/');
+  assert.equal(runProgram({ path: threads.pathname, fs, createMemory }).status, 0);
+  assert.ok(runProgram({ path: '/no/such/program', fs, createMemory }).error);
+  assert.equal(pool.dedicated.length, 0);
+  assert.ok(pool.shared.every((s) => s.empty));
+});

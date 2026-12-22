@@ -1513,6 +1513,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.7 Entry at any block | A region is entered at any of its blocks, not only the one it was lifted from: the block's number is a parameter of the region's function and is kept in the lookup cache beside the table slot. A block that a region here already has is neither counted nor lifted again | gcc, rustc and Python before and after; region check, bulk cases and runtimes clean | done (a third of the time off rustc; see the notes) |
 | 8.8 String compares | `pcmpistri` of bytes translated, but for ranges: glibc's `strcspn`, `strspn`, `strcmp` and `strstr` run it, and each left translated code for the interpreter. The work is one WebAssembly function that every region imports. `xchg r8, rax` too | The shell loop faster; every control byte against the interpreter, with planted bugs | done (the shell loop twice as fast; see the notes) |
 | 8.9 Compilers in the page | Node, npm, Java, PHP, Go, gcc and rustc run in Chromium from Alpine, Debian and Ubuntu images. Guest memories kept near what is used: slots of 64 MB, not 256, and growth by at most 64 MB more than needed | Each in Chromium before and after; the benchmarks no slower; CI installs PHP with `apk` in the page and runs it | done (rustc from no result in 10 minutes to 62 s; see the notes) |
+| 8.10 Go builds in the page | A process with threads gives its memory back (each thread counted as another user of it, so it never was); a decoded instruction half the size, with one shape for all; memories kept for the program that ran in each; reserved addresses not scanned; unused code removed | `go run` finishes in Chromium; a test that every memory comes back; the check modes and runtimes clean; gcc no slower | done (10 min 22 s for a first `go run`, then 8 s; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1695,6 +1696,41 @@ where it caused 312.
   `rustc` run in Node. Each holds its bytes in a typed array and some 40
   fields, and could be a fraction of that.
 
+### Notes from step 8.10 (2026-12-22)
+
+`go run` of a program that prints a number now finishes in Chromium: 10
+min 22 s the first time, with other checks running beside it, as Go's
+image has no compiled standard library and builds it first (24.5 billion
+instructions with the second run; the same build takes 6.9 s of CPU time
+natively). The second run takes 7.9 s. In Node both take 450 s.
+
+- `clone` counted every thread as a user of its process's memory, and only
+  processes gave theirs up. Every Go, Java, Node and `rustc` process left
+  its memory behind: 47 of them after 2.5 billion instructions of a build.
+- With memories coming back, each of Go's compiler runs can take over the
+  regions of the last. They mostly could not: a spare memory went to
+  whichever program asked next, a program that needs a memory of its own
+  started in a slot and moved, and regions past 4,096 table slots were
+  dropped. Now a spare waits for its program (4 are kept, not 8, as
+  Chromium counts them whole), a program that once outgrew a slot starts in
+  a memory of its own, and the limit is 16,384. Go reserves over a gigabyte
+  of addresses below its heap, and each exit scanned them for pages to
+  clear: 17 percent of the time. A mapping that was never accessible is now
+  skipped.
+- A decoded instruction took 596 bytes of heap and takes 291: its bytes
+  are a string, not a typed array, and fields nothing read are gone. With
+  every field set from the start, all have one shape, which also makes the
+  interpreter faster.
+
+| In Node | Before | After |
+| --- | --- | --- |
+| First 2.5 billion instructions of a Go build | 84 to 85 s | 69 to 74 s |
+| Regions instantiated in it | 117,863 | 5,904 |
+| `gcc -O1` of `float.c`, runs taking turns | 17.9 to 19.0 s | 15.9 to 16.1 s |
+
+- Next: `kernel.js` is 2,600 lines and could be split by kind of system
+  call. A Go image for the page would ship with the standard library built.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1785,3 +1821,4 @@ where it caused 312.
 | 2026-12-22 | 8.7 | 53 | Regions are entered at any of their blocks, so code is translated once instead of about three times: `rustc` 134 s to 91 s, `gcc` 21.3 s to 17.5 s, Python `fib(29)` 11.2 s to 8.6 s |
 | 2026-12-22 | 8.8 | 54 | `pcmpistri` and `xchg r8, rax` translated: the shell loop 6.7 s to 3.0 s |
 | 2026-12-22 | 8.9 | 55 | Compilers and runtimes run in the page; guest memories stay near what they use, which ends Chromium's constant garbage collection: `gcc` 59 s to 14 s, `rustc` from no result to 62 s |
+| 2026-12-22 | 8.10 | 57 | `go run` finishes in the page: processes with threads give their memory back, and each run of a program starts with the translated code of the last. Decoded instructions half the size, `gcc` a seventh faster |

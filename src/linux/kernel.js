@@ -270,6 +270,7 @@ export class Kernel {
     try {
       this.exec(this.task, path, argv, env);
     } catch (e) {
+      this.dropMemory(proc.mem);
       this.reap(proc);
       this.tasks = this.tasks.filter((t) => t.proc !== proc);
       throw e;
@@ -373,10 +374,11 @@ export class Kernel {
     const tid = this.allocPid();
     let proc;
     let mem;
-    if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else mem = pp.mem.clone();
     if (flags & CLONE_THREAD) {
       proc = pp;
+      mem = pp.mem;
     } else {
+      if (flags & CLONE_VM) { mem = pp.mem; mem.users++; } else mem = pp.mem.clone();
       proc = new Process(tid, flags & CLONE_PARENT ? pp.parent : pp);
       proc.parent?.children.add(proc);
       proc.mem = mem;

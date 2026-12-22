@@ -9,7 +9,7 @@ const CASES = [
   ['90', 1],                                   // nop
   ['48 89 e5', 3, { opcode: 0x89, rexW: true, mod: 3, reg: 4, rm: 5 }],
   ['48 8b 05 10 00 00 00', 7, { ripRel: true, disp: 16 }],
-  ['8b 04 24', 3, { hasSib: true, base: 4, index: -1 }],
+  ['8b 04 24', 3, { base: 4, index: -1 }],
   ['8b 04 25 00 10 40 00', 7, { base: -1, disp: 0x401000 }],
   ['42 8b 44 8d f8', 5, { index: 9, scale: 2, base: 5, disp: -8 }],
   ['48 b8 88 77 66 55 44 33 22 11', 10, { imm: 0x1122334455667788n }],
@@ -27,11 +27,11 @@ const CASES = [
   ['66 0f 3a 0f c1 08', 6, { map: 3 }],        // palignr
   ['66 0f 38 00 c1', 5, { map: 2 }],           // pshufb
   ['c5 f9 6f 07', 4, { vex: 2, mandatory: 0x66 }],        // vmovdqa xmm0, [rdi]
-  ['c4 e3 7d 18 c1 01', 6, { vex: 3, map: 3, vexL: 1 }],  // vinsertf128
+  ['c4 e3 7d 18 c1 01', 6, { vex: 3, map: 3 }],  // vinsertf128
   ['62 f1 7d 48 6f 07', 6, { vex: 4 }],                   // vmovdqa32 zmm0, [rdi]
   ['c5 f8 77', 3],                             // vzeroupper: no ModRM
   ['8f c0', 2],                                // pop rax via 8f /0
-  ['f0 48 0f b1 0f', 5, { lock: true }],       // lock cmpxchg [rdi], rcx
+  ['f0 48 0f b1 0f', 5, { opcode: 0xb1 }],      // lock cmpxchg [rdi], rcx
   ['64 48 8b 04 25 28 00 00 00', 9, { seg: 'fs' }],
   ['41 50', 2, { rexB: 1 }],                   // push r8
   ['48 40 01 c0', 4, { rex: 0x40, rexW: false }], // only the last REX counts

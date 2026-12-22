@@ -232,6 +232,21 @@ test('pool: an address space that outgrows its slot moves to a memory of its own
   assert.notEqual(other.space, m.space);
 });
 
+test('pool: a program that outgrew a slot starts in the memory it left, while others keep theirs', () => {
+  const pool = new MemoryPool({ maxMemories: 4, sliceSize: 64 << 20, keep: 2 });
+  const run = (exe) => { const m = pool.create({ exe }); m.expand(); m.regions = { space: m.space }; m.release(); return m; };
+  const a = run('/bin/a'), b = run('/bin/b');
+  assert.notEqual(a.space, b.space); // a's was kept for a
+  for (const old of [a, b]) {
+    const m = pool.create({ exe: old.exe });
+    assert.equal(m.slot, null);
+    assert.equal(m.space, old.space);
+    assert.equal(m.warm?.space, old.space);
+  }
+  const more = [pool.create({ exe: '/bin/a' }), pool.create({ exe: '/bin/a' })];
+  assert.deepEqual(more.map((m) => m.slot === null), [true, false]); // no memory left, so a slot
+});
+
 test('pool: a large program gets a memory of its own, or shares one when no more can be made', () => {
   const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20, keep: 0 });
   const small = pool.create(), big = pool.create({ whole: true }), second = pool.create({ whole: true });
@@ -289,6 +304,20 @@ test('pool: the permission table follows mappings, code and slot swaps', () => {
   assert.deepEqual(table(k), [0, READABLE, 0, 0]);
   p.activate();
   assert.deepEqual(table(p), [RW, READABLE, 0, 0]);
+});
+
+for (const [name, Back] of [['sparse', Memory], ['wasm', WasmMemory]]) test(`${name}: reserved addresses keep what was written while they were accessible`, () => {
+  const m = new Back();
+  m.map(B, 8 * 4096, 0);
+  assert.equal(m.vmas[0].used, false);
+  m.protect(B + 4096, 4096, PROT_READ | PROT_WRITE);
+  m.write32(B + 4096, 7);
+  m.protect(B + 4096, 4096, 0);
+  const copy = m.clone();
+  copy.protect(B, 8 * 4096, PROT_READ);
+  assert.equal(copy.read32(B + 4096), 7);
+  m.map(B, 8 * 4096, PROT_READ); // over it all: zeros again
+  assert.equal(m.read32(B + 4096), 0);
 });
 
 test('wasm: a page is in use when any of its bytes is not zero', () => {

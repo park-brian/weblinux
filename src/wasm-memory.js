@@ -119,7 +119,7 @@ export class MemoryPool {
    * @param {number} [opts.sliceSize] bytes of guest address space in each slot of a shared memory
    * @param {number} [opts.keep] empty memories kept for reuse rather than dropped, of one slot and shared each
    */
-  constructor({ maxMemories = 100, sliceSize = 64 << 20, keep = 8 } = {}) {
+  constructor({ maxMemories = 100, sliceSize = 64 << 20, keep = 4 } = {}) {
     if (!(maxMemories >= 1)) throw new RangeError('a pool needs at least one memory');
     this.maxMemories = maxMemories;
     this.sliceSize = sliceSize;
@@ -127,6 +127,7 @@ export class MemoryPool {
     this.shared = [];    // memories cut into slots
     this.dedicated = []; // memories of one slot
     this.spare = [];     // empty memories of one slot, kept for reuse
+    this.outgrew = new Set(); // programs that outgrew a slot, which start in a memory of their own from then on
   }
 
   get memories() { return this.shared.length + this.dedicated.length + this.spare.length; }
@@ -134,7 +135,7 @@ export class MemoryPool {
   newSpace(slots) {
     if (this.memories >= this.maxMemories) {
       if (!this.spare.length) return null;
-      this.spare.pop(); // give a spare back rather than fail
+      this.spare.shift(); // give a spare back rather than fail
     }
     return new Space(slots);
   }
@@ -155,10 +156,10 @@ export class MemoryPool {
     return [s, index >= 0 ? index : 1];
   }
 
-  /** A memory of its own, one that last ran `exe` if there is one. */
+  /** A memory of its own: a spare that last ran `exe`, else a new one, else the spare unused the longest. */
   whole(exe = null) {
     const i = exe ? this.spare.findIndex((s) => s.warm[0]?.exe === exe) : -1;
-    const s = (i >= 0 ? this.spare.splice(i, 1)[0] : this.spare.pop()) ?? this.newSpace(1);
+    const s = i < 0 && this.spare.length < this.keep ? this.newSpace(1) : this.spare.splice(Math.max(i, 0), 1)[0] ?? this.newSpace(1);
     if (s) this.dedicated.push(s);
     return s;
   }
@@ -172,9 +173,10 @@ export class MemoryPool {
    * shares the least crowded slot.
    */
   create({ low = false, exe = null, whole = false } = {}) {
-    const got = whole ? null : this.slot(low ? 0 : -1, exe);
+    let s = whole || this.outgrew.has(exe) ? this.whole(exe) : null;
+    const got = whole || s ? null : this.slot(low ? 0 : -1, exe);
     if (got) return new WasmMemory({ pool: this, space: got[0], slot: got[1], exe });
-    const s = this.whole(exe);
+    s ??= this.whole(exe);
     if (s) return new WasmMemory({ pool: this, space: s, slot: null, exe });
     const [space, i] = (whole && this.leastCrowded(this.dedicated)) || this.leastCrowded([...this.shared, ...this.dedicated], low);
     return new WasmMemory({ pool: this, space, slot: space.tenants.length > 1 ? i : null, resident: false, exe });
@@ -198,7 +200,8 @@ export class MemoryPool {
     space.warm[i] = regions && { exe: m.exe, regions };
     if (slot === null) {
       this.dedicated.splice(this.dedicated.indexOf(space), 1);
-      if (this.spare.length < this.keep) this.spare.push(space);
+      this.spare.push(space);
+      if (this.spare.length > this.keep) this.spare.shift();
     } else if (space.empty && this.shared.filter((s) => s.empty).length > Math.max(1, this.keep)) {
       this.shared.splice(this.shared.indexOf(space), 1); // keep a few empty shared memories, with what their slots last ran
     }
@@ -286,7 +289,7 @@ export class WasmMemory extends Memory {
 
   /** Call fn(pageNo, hostOffset) for every mapped page that is not zero, while resident. */
   eachHeld(fn) {
-    for (const v of this.vmas) this.space.eachHeld(v.start - BIAS, v.end - BIAS, (host) => fn((host + BIAS) / PAGE_SIZE, host));
+    for (const v of this.vmas) if (v.used) this.space.eachHeld(v.start - BIAS, v.end - BIAS, (host) => fn((host + BIAS) / PAGE_SIZE, host));
   }
 
   /** Grow the memory to cover every accessible mapping, so its pages are always present. */
@@ -355,6 +358,7 @@ export class WasmMemory extends Memory {
     if (this.slot === null || !this.pool) return false;
     const s = this.pool.whole() ?? this.pool.leastCrowded(this.pool.dedicated)?.[0];
     if (!s) return false;
+    if (this.exe) this.pool.outgrew.add(this.exe);
     this.evict();
     this.pool.leave(this.space, this.slot, this, this.regions); // its regions stay with the slot they are bound to
     this.regions = null;
