@@ -101,6 +101,12 @@ jobs:
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/network.json
       - name: A package installed with the image's package manager, against Docker
         run: node tools/verify-run.js --image build/${{ matrix.distro }} --docker weblinux-${{ matrix.distro }} --translate --memory pool test/packages.json
+      - name: Disassemble (temporary)
+        if: matrix.distro == 'debian'
+        run: |
+          docker run --rm weblinux-debian cat /lib/x86_64-linux-gnu/libgcrypt.so.20 > /tmp/g.so
+          objdump -d --no-show-raw-insn --start-address=0xc9800 --stop-address=0xc9a90 /tmp/g.so | tail -n +7
+          objdump -T /tmp/g.so | sort | awk '$1 <= "00000000000c98d9"' | tail -3
       - name: Profile apt-get update (temporary, step 8.6)
         if: matrix.distro == 'debian'
         run: node tools/profile-run.js --image build/debian --top 30 --interpreted -- /bin/sh -c 'apt-get update -q; apt-get install -y -q --no-install-recommends jq > /dev/null; jq --version'
