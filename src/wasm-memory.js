@@ -5,7 +5,7 @@
 // Guest address g lives at byte g - 0x10000 of its WebAssembly memory, so the
 // first 64 KB of the guest wrap past the end of memory and trap in unchecked
 // code, and guest addresses stop at 4 GB. Each address space starts with a
-// 2 MB runtime area (CPU records and caches, see the spec) that the kernel
+// runtime area just under 2 MB (CPU records and caches, see the spec) that the kernel
 // never maps for the guest. Programs are laid out bottom-up so a memory stays
 // as small as its processes; it grows to cover every mapping and never
 // shrinks.
@@ -37,7 +37,6 @@ import { RUNTIME } from './x86/record.js';
 import { Module, OP } from './wasm/encode.js';
 
 export const BIAS = 0x10000;
-export const RUNTIME_AREA = 2 << 20;
 const WASM_PAGE = 65536;
 const MAX_WASM_PAGES = 65535; // 4 GB minus the 64 KB bias
 const FULL = MAX_WASM_PAGES * WASM_PAGE;
@@ -164,20 +163,26 @@ export class MemoryPool {
    * A new, empty address space. `low` asks for one whose addresses start at
    * the bottom of the guest range, for executables that are not position
    * independent; `exe`, the program it will run, for a slot that last ran it
-   * (whose translated code it can take over). With every memory in use it
+   * (whose translated code it can take over); `whole`, for a memory of its
+   * own, for a program too large for a slot. With every memory in use it
    * shares the least crowded slot.
    */
-  create({ low = false, exe = null } = {}) {
-    const got = this.slot(low ? 0 : -1, exe);
+  create({ low = false, exe = null, whole = false } = {}) {
+    const got = whole ? null : this.slot(low ? 0 : -1, exe);
     if (got) return new WasmMemory({ pool: this, space: got[0], slot: got[1], exe });
     const s = this.whole(exe);
     if (s) return new WasmMemory({ pool: this, space: s, slot: null, exe });
+    const [space, i] = (whole && this.leastCrowded(this.dedicated)) || this.leastCrowded([...this.shared, ...this.dedicated], low);
+    return new WasmMemory({ pool: this, space, slot: space.tenants.length > 1 ? i : null, resident: false, exe });
+  }
+
+  /** [space, slot] with the fewest tenants among `spaces`, or null if there are none; `low` as in create(). */
+  leastCrowded(spaces, low = false) {
     let best = null;
-    for (const sp of [...this.shared, ...this.dedicated]) {
-      const slots = sp.tenants.length > 1 ? (low ? [0] : sp.tenants.keys()) : [0];
-      for (const i of slots) if (!best || sp.tenants[i].size < best[0].tenants[best[1]].size) best = [sp, i];
+    for (const sp of spaces) {
+      for (const i of low ? [0] : sp.tenants.keys()) if (!best || sp.tenants[i].size < best[0].tenants[best[1]].size) best = [sp, i];
     }
-    return new WasmMemory({ pool: this, space: best[0], slot: best[0].tenants.length > 1 ? best[1] : null, resident: false, exe });
+    return best;
   }
 
   /** An address space no longer uses its slot. The last one leaves `regions` (translate.js) there for the next. */
@@ -229,11 +234,11 @@ export class WasmMemory extends Memory {
     const size = this.slot === null ? FULL : this.pool.sliceSize;
     const base = (this.slot ?? 0) * size + BIAS; // the address space's first guest address
     return {
-      floor: base + RUNTIME_AREA,             // the runtime area comes first
+      floor: base + RUNTIME.SIZE,             // the runtime area comes first
       limit: base + size,
       runtimeArea: base,
       execBase: base - BIAS + 0x1000000,      // PIE executables 16 MB in
-      stackBase: base + RUNTIME_AREA,         // the stack right above the runtime area, when it fits
+      stackBase: base + RUNTIME.SIZE,         // the stack right above the runtime area, when it fits
       brkHole: Math.min(64 << 20, size / 8),  // room for the program break above the executable
       mmapBase: base - BIAS + 0x1000000,      // moved by the loader above everything it placed
       bottomUp: true,
@@ -339,11 +344,12 @@ export class WasmMemory extends Memory {
 
   /**
    * Move to a memory of its own, at the same addresses, when the slot is too
-   * small. False if it already has one or none is left.
+   * small, or to share the least crowded such memory when no more can be
+   * made. False if it already has one or there is none to share.
    */
   expand() {
     if (this.slot === null || !this.pool) return false;
-    const s = this.pool.whole();
+    const s = this.pool.whole() ?? this.pool.leastCrowded(this.pool.dedicated)?.[0];
     if (!s) return false;
     this.evict();
     this.pool.leave(this.space, this.slot, this, this.regions); // its regions stay with the slot they are bound to

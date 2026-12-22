@@ -140,8 +140,8 @@ The layout grows upward from low addresses. A conventional layout with the stack
 | Guest range | Use |
 | --- | --- |
 | `0x0` to `0xFFFF` | Never mapped. Access traps |
-| `0x10000` to `0x20FFFF` | Runtime area: CPU state records, permission table, lookup and inline caches. Never mapped for the guest. Unchecked code does not stop a stray guest store from reaching it, which is among unchecked mode's accepted limitations |
-| `0x210000` up | Main thread stack, 8 MB by default, with a recorded lower limit |
+| `0x10000` to `0x1FFFFF` | Runtime area: CPU state records, permission table, lookup and inline caches. Never mapped for the guest. Unchecked code does not stop a stray guest store from reaching it, which is among unchecked mode's accepted limitations |
+| `0x200000` up | Main thread stack, 8 MB by default, with a recorded lower limit |
 | Above the stack | Reserved, unmapped |
 | Next | Executable, placed at its preferred address if it has one below 4 GB, otherwise by hash |
 | Next | Program break, growing up |

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Memory, PROT_READ, PROT_WRITE, PROT_EXEC } from '../src/memory.js';
 import { WasmMemory, MemoryPool, BIAS, READABLE, WRITABLE } from '../src/wasm-memory.js';
+import { RUNTIME } from '../src/x86/record.js';
 import { SharedPages } from '../src/shared.js';
 
 // Every test runs on both back ends, at addresses both can map.
@@ -125,8 +126,8 @@ test('pool: small address spaces share memories in slots at their own addresses'
   const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20 });
   const a = pool.create(), b = pool.create(), low = pool.create({ low: true });
   assert.equal(pool.memories, 1);
-  assert.equal(low.layout.floor, BIAS + (2 << 20)); // slot 0 starts at the bottom
-  for (const m of [a, b]) assert.ok(m.layout.floor >= 64 << 20 && m.layout.limit - m.layout.floor === (64 << 20) - (2 << 20));
+  assert.equal(low.layout.floor, 2 << 20); // slot 0 starts at the bottom
+  for (const m of [a, b]) assert.ok(m.layout.floor >= 64 << 20 && m.layout.limit - m.layout.floor === (64 << 20) - RUNTIME.SIZE);
   a.map(a.layout.floor, 4096, PROT_READ | PROT_WRITE);
   b.map(b.layout.floor, 4096, PROT_READ | PROT_WRITE);
   a.write32(a.layout.floor, 1);
@@ -223,6 +224,17 @@ test('pool: an address space that outgrows its slot moves to a memory of its own
   assert.equal(m.expand(), false);
   const other = pool.create(); // no free memory but a free slot
   assert.notEqual(other.space, m.space);
+});
+
+test('pool: a large program gets a memory of its own, or shares one when no more can be made', () => {
+  const pool = new MemoryPool({ maxMemories: 2, sliceSize: 64 << 20, keep: 0 });
+  const small = pool.create(), big = pool.create({ whole: true }), second = pool.create({ whole: true });
+  assert.equal(big.layout.floor, 2 << 20); // where lld links executables that are not position independent
+  assert.equal(second.space, big.space);
+  assert.equal(small.expand(), true);
+  const at = 0x10000000;
+  for (const [i, m] of [big, second, small].entries()) { m.activate(); m.map(at, 4096, PROT_READ | PROT_WRITE); m.write32(at, i + 1); }
+  for (const [i, m] of [big, second, small].entries()) { m.activate(); assert.equal(m.read32(at), i + 1); }
 });
 
 test('wasm: stores made straight into the WebAssembly memory, as translated code makes them, survive fork and slot swaps', () => {

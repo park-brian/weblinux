@@ -630,6 +630,13 @@ export class CPU {
       case 0x9d: this.flags = (this.flags & ~POPF_MASK) | (Number(this.pop() & 0xffffffffn) & POPF_MASK) | 2; return;
       case 0x9e: this.flags = (this.flags & ~0xd5) | (Number((this.r[RAX] >> 8n) & 0xffn) & 0xd5); return; // sahf
       case 0x9f: this.setReg(4, 1, BigInt((this.flags & 0xd5) | 2), { rex: 0 }); return; // lahf -> ah
+      case 0xa0: case 0xa1: case 0xa2: case 0xa3: { // mov al/rax to or from an absolute address
+        const size = op & 1 ? sz : 1;
+        const a = this.addr(insn.imm + (insn.seg === 'fs' ? this.fsBase : insn.seg === 'gs' ? this.gsBase : 0n));
+        if (op < 0xa2) this.setReg(RAX, size, this.mem.read(a, size), insn);
+        else this.mem.write(a, size, this.getReg(RAX, size, insn));
+        return;
+      }
       case 0xa8: this.alu(4, 1, this.r[RAX] & 0xffn, insn.imm & 0xffn); return;
       case 0xa9: this.alu(4, sz, this.r[RAX] & MASK[sz], insn.imm & MASK[sz]); return;
       case 0xa4: case 0xa5: case 0xa6: case 0xa7: case 0xaa: case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:

@@ -20,7 +20,7 @@ import { Engine } from './engine.js';
  * @param {boolean} [opts.trace] record system calls
  * @param {Function} [opts.resolve] name resolution for the guest (Kernel, dns.js); one that returns promises needs runProgramAsync
  * @param {Function} [opts.connect] connections that leave the guest (Kernel); needs runProgramAsync
- * @param {(opts: {low?: boolean, exe?: string}) => import('./memory.js').Memory} [opts.createMemory] makes an address space (sparse by default); `low` asks for one that can hold a non-PIE executable, `exe` names the program it is for
+ * @param {(opts: {low?: boolean, exe?: string, whole?: boolean}) => import('./memory.js').Memory} [opts.createMemory] makes an address space (sparse by default); `low` asks for one that can hold a non-PIE executable, `exe` names the program it is for, `whole` asks for one with room for a large program
  * @returns {{status: number|null, signal: string|null, stdout: Uint8Array, stderr: Uint8Array,
  *   instructions: number, error: string|null, unimplemented: string|null, unknownSyscalls: object, syscalls: object[]|null, timedOut: boolean,
  *   crashes: {pid: number, comm: string, signal: string, message: string, text: string}[]}}

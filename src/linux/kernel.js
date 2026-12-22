@@ -57,6 +57,7 @@ const NORETURN = Symbol('noreturn');
 const RECENT = 64; // system calls kept for crash reports
 const NO_ROOM = Symbol('no room'); // ENOMEM for want of address space: see roomy()
 const INIT_PID = 1;
+const FALLOC_FL_KEEP_SIZE = 1;
 
 export const SYSCALL_NAMES = {
   0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat', 6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap',
@@ -80,7 +81,7 @@ export const SYSCALL_NAMES = {
   203: 'sched_setaffinity', 204: 'sched_getaffinity', 213: 'epoll_create', 217: 'getdents64', 218: 'set_tid_address', 221: 'fadvise64',
   228: 'clock_gettime', 229: 'clock_getres', 230: 'clock_nanosleep', 231: 'exit_group', 232: 'epoll_wait', 233: 'epoll_ctl', 234: 'tgkill', 247: 'waitid',
   257: 'openat', 262: 'newfstatat', 267: 'readlinkat', 269: 'faccessat', 270: 'pselect6', 271: 'ppoll',
-  273: 'set_robust_list', 277: 'sync_file_range', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd',
+  273: 'set_robust_list', 277: 'sync_file_range', 281: 'epoll_pwait', 282: 'signalfd', 283: 'timerfd_create', 284: 'eventfd', 285: 'fallocate',
   286: 'timerfd_settime', 287: 'timerfd_gettime', 288: 'accept4', 289: 'signalfd4', 290: 'eventfd2', 291: 'epoll_create1', 292: 'dup3', 293: 'pipe2', 299: 'recvmmsg', 302: 'prlimit64', 307: 'sendmmsg', 309: 'getcpu', 318: 'getrandom', 319: 'memfd_create', 324: 'membarrier', 332: 'statx',
   334: 'rseq', 434: 'pidfd_open', 435: 'clone3', 436: 'close_range', 437: 'openat2', 439: 'faccessat2', 441: 'epoll_pwait2',
 };
@@ -150,7 +151,7 @@ export class Kernel {
    * @param {boolean} [opts.trace] record every system call
    * @param {() => number} [opts.now] wall clock in ms
    * @param {number} [opts.seed] for getrandom and AT_RANDOM
-   * @param {(opts: {low?: boolean, exe?: string}) => Memory} [opts.createMemory]
+   * @param {(opts: {low?: boolean, exe?: string, whole?: boolean}) => Memory} [opts.createMemory]
    * @param {boolean|Translator} [opts.translate] run hot blocks as WebAssembly (with a WebAssembly memory back end)
    * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
    * @param {(name: string, type: 'A'|'AAAA') => string[]|null|Promise<string[]|null>} [opts.resolve] name resolution for the guest (dns.js);
@@ -311,11 +312,19 @@ export class Kernel {
     if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) throw errno(E.ENOEXEC);
 
     const exe = this.realpath(abs);
-    const mem = this.createMemory({ low: bytes[16] === 2, exe }); // ET_EXEC: linked at fixed, low addresses
-    const cpu = this.newCpu(mem);
     const image = {};
-    try {
+    let mem, cpu;
+    const load = (whole) => {
+      mem = this.createMemory({ low: bytes[16] === 2, exe, whole }); // ET_EXEC: linked at fixed, low addresses
+      cpu = this.newCpu(mem);
       loadProgram({ mem, cpu, kernel: this, proc: image, bytes, path, argv, env });
+    };
+    try {
+      try { load(false); } catch (e) {
+        if (e.errno !== E.ENOMEM || !mem.pool) throw e;
+        mem.release(); // too large for a slot of a shared memory: one of its own
+        load(true);
+      }
     } catch (e) {
       mem.release();
       // A malformed file (a fault or a parse error while loading) is not
@@ -890,6 +899,14 @@ export class Kernel {
       case 232: return this.sysEpollWait(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3) < 0 ? undefined : this.argInt(3));
       case 281: return this.sysEpollWait(this.argInt(0), this.argPtr(1), this.argInt(2), this.argInt(3) < 0 ? undefined : this.argInt(3), this.argPtr(4));
       case 441: return this.sysEpollWait(this.argInt(0), this.argPtr(1), this.argInt(2), this.argPtr(3) > 0 ? this.readTimespec(this.argPtr(3)) : undefined, this.argPtr(4));
+      case 285: { // fallocate: files have no blocks to reserve, so only the size can change
+        const f = this.fd(this.argInt(0)), mode = this.argInt(1), off = this.argNum(2), len = this.argNum(3);
+        if (!(f instanceof RegularFile)) throw errno(E.ENODEV);
+        if (!f.writable) throw errno(E.EBADF);
+        if (off < 0 || len <= 0) throw errno(E.EINVAL);
+        if (mode & ~FALLOC_FL_KEEP_SIZE) throw errno(E.EOPNOTSUPP);
+        return mode || off + len <= f.node.stat().size ? 0 : this.sysTruncate(f.node, off + len);
+      }
       case 284: return this.sysEventfd(this.argU32(0), 0);
       case 290: return this.sysEventfd(this.argU32(0), this.argInt(1));
       case 283: return this.sysTimerfdCreate(this.argInt(0), this.argInt(1));

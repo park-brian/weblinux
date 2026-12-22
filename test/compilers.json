@@ -1,0 +1,7 @@
+[
+  {"name": "gcc", "argv": ["/bin/sh", "-c", "gcc -O1 -o guest-c ../../test/programs/float.c -lm && ./guest-c"], "cwd": "../build/runtimes", "maxInstructions": 20000000000},
+  {"name": "gcc reports an error", "argv": ["/bin/sh", "-c", "echo 'int main() { return x; }' | gcc -x c -"], "cwd": "../build/runtimes", "maxInstructions": 20000000000},
+  {"name": "rustc", "argv": ["/bin/sh", "-c", "./rustc -o guest-rs ../../test/programs/threads.rs && ./guest-rs"], "cwd": "../build/runtimes", "maxInstructions": 20000000000},
+  {"name": "g++", "argv": ["/bin/sh", "-c", "g++ -o guest-cpp ../../test/programs/words.cpp && ./guest-cpp"], "cwd": "../build/runtimes", "maxInstructions": 20000000000},
+  {"name": "go build", "argv": ["/bin/sh", "-c", "HOME=$PWD GOCACHE=$PWD/gocache GOFLAGS=-buildvcs=false CGO_ENABLED=0 ./go build -o guest-go ../../test/programs/goroutines.go && ./guest-go"], "cwd": "../build/runtimes", "maxInstructions": 20000000000}
+]

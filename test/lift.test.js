@@ -56,6 +56,11 @@ const CASES = [
   ['a8 01', 'test al, 1'],
   ['48 85 13', 'test qword ptr [rbx], rdx'],
   ['f7 03 f0 f0 00 00', 'test dword ptr [rbx], 0xf0f0'],
+  ['48 a1 00 01 50 00 00 00 00 00', 'movabs rax, [0x500100]'],
+  ['64 a0 00 02 00 00 00 00 00 00', 'movabs al, fs:[0x200]'],
+  ['66 a3 00 01 50 00 00 00 00 00', 'movabs [0x500100], ax'],
+  ['67 a3 00 02 50 00', 'mov dword ptr [0x500200], eax (32-bit address)'],
+  ['a2 00 01 50 00 00 00 00 80', 'movabs [0x8000000000500100], al'],
   ['f3 48 ab', 'rep stos qword ptr [rdi], rax'],
   ['f3 aa', 'rep stos byte ptr [rdi], al'],
   ['66 ab', 'stos word ptr [rdi], ax'],
@@ -775,6 +780,24 @@ test('address spaces share decodings of the same bytes, and count runs each on t
   assert.equal(enter(a), 1);                       // the region lifted before, from the same bytes
   assert.deepEqual([tr.stats.lifted, tr.stats.reused], [1, 2]);
   assert.notEqual(space(Uint8Array.of(0x48, 0xff, 0xc8, 0xcc)).cpu.fetch(at), a.cpu.fetch(at)); // dec rax
+});
+
+test('past maxModules every region is dropped, in every address space, and hot code is translated again', () => {
+  // inc rax; int3, at addresses no other test uses.
+  const at = CODE + 0x5800, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);
+  const space = () => { const mem = setup(); mem.writeBytes(at, code); mem.writeBytes(at + 64, code); return { mem, cpu: new CPU(mem) }; };
+  const tr = new Translator({ threshold: 2 });
+  const enter = ({ cpu, mem }, rip = at) => { cpu.rip = rip; return tr.enter(cpu, mem, 10); };
+  const a = space(), b = space();
+  assert.deepEqual([enter(a), enter(a), enter(b)], [0, 1, 1]);
+  tr.maxModules = 1;
+  enter(a, at + 64);
+  tr.maxModules = Infinity;
+  assert.equal(tr.stats.flushed, 1);
+  assert.deepEqual([a, b].map((s) => s.mem.regions.run.size), [0, 0]);
+  assert.deepEqual([enter(b), enter(b), enter(a)], [0, 1, 1]);
+  assert.equal(b.cpu.r[0], 2n);
+  assert.deepEqual([tr.stats.compiled, tr.stats.reused], [2, 2]);
 });
 
 test('regions are dropped when their code is unmapped or written', () => {

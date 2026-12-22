@@ -114,6 +114,23 @@ test('cvtsi2ss from a 64-bit integer rounds once', () => {
   assert.equal(BigInt(f), (1n << 60n) + (1n << 37n));
 });
 
+test('rcpps and rsqrtps are within the error the architecture promises', () => {
+  const f = new Float32Array([3, -7e-20, 0, 8e37, 2, 1e-30, 4e37, Infinity]);
+  const xs = [f.subarray(0, 4), f.subarray(4)];
+  for (const [op, sqrt, x] of [['53', false, xs[0]], ['53', false, xs[1]], ['52', true, xs[1]]]) {
+    const cpu = new CPU(new Memory());
+    cpu.mem.map(CODE, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+    cpu.mem.writeBytes(CODE, Uint8Array.from([0x0f, parseInt(op, 16), 0xc1])); // xmm0, xmm1
+    cpu.rip = CODE;
+    new Float32Array(cpu.xmm.buffer, 16, 4).set(x);
+    cpu.step();
+    new Float32Array(cpu.xmm.buffer, 0, 4).forEach((got, i) => {
+      const want = 1 / (sqrt ? Math.sqrt(x[i]) : x[i]);
+      assert.ok(got === want || Math.abs(got / want - 1) <= 1.5 * 2 ** -12, `${op} ${x[i]}: ${got} want ${want}`);
+    });
+  }
+});
+
 test('rep movsb with a 32-bit address size wraps rsi and rdi at 4 GB', () => {
   const c = run('67 f3 a4', { rcx: 1, rsi: 0x1_0060_0000, rdi: 0x1_0060_0010 });
   assert.equal(c.r[6], 0x600001n);
