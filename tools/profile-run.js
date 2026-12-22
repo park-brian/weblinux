@@ -21,7 +21,7 @@ import { runProgramAsync } from '../src/run.js';
 import { MemoryPool } from '../src/wasm-memory.js';
 import { Translator } from '../src/translate.js';
 import { ImageFS } from '../src/linux/imagefs.js';
-import { CPU } from '../src/x86/cpu.js';
+import { CPU, hexBytes } from '../src/x86/cpu.js';
 import { HostFS } from './lib/hostfs.js';
 import { ENV } from './lib/cases.js';
 import { hostResolve } from './lib/resolve.js';
@@ -48,7 +48,7 @@ if (opts.includes('--interpreted')) {
     const insn = step.call(this);
     const form = (insn.map << 20) | (insn.mandatory << 12) | (insn.opcode << 4) | (insn.reg & 7);
     const f = forms.get(form);
-    if (f) f[0]++; else forms.set(form, [1, insn.bytes]);
+    if (f) f[0]++; else forms.set(form, [1, hexBytes(insn)]);
     const vma = this.mem.vmaAt(rip);
     const place = vma?.name ? `${vma.name}+0x${((vma.offset ?? 0) + rip - vma.start).toString(16)}` : `0x${rip.toString(16)}`;
     places.set(place, (places.get(place) ?? 0) + 1);
@@ -72,7 +72,7 @@ if (forms.size) {
   const all = [...forms.values()].reduce((n, [k]) => n + k, 0);
   console.log(`\nInterpreted, ${(all / 1e6).toFixed(1)}M in all, the most run forms (an instance's bytes):`);
   for (const [n, bytes] of [...forms.values()].sort((a, b) => b[0] - a[0]).slice(0, 30)) {
-    console.log(`${pct(n / all)}  ${String(n).padStart(11)}  ${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join(' ')}`);
+    console.log(`${pct(n / all)}  ${String(n).padStart(11)}  ${bytes}`);
   }
   console.log('\nThe most interpreted instructions, by file and offset:');
   for (const [place, n] of [...places].sort((a, b) => b[1] - a[1]).slice(0, 15)) console.log(`${pct(n / all)}  ${String(n).padStart(11)}  ${place}`);

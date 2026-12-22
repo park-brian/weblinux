@@ -14,7 +14,7 @@
 // translations made with other files, or another translator, are never wrong,
 // only unused; the version in the name keeps the second from being fetched.
 
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { ImageFS } from '../src/linux/imagefs.js';

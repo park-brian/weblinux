@@ -28,7 +28,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Memory, Fault } from '../src/memory.js';
-import { CPU, opcodeKey, REG_NAMES, CF, PF, AF, ZF, SF, OF, DF } from '../src/x86/cpu.js';
+import { CPU, hexBytes, opcodeKey, REG_NAMES, CF, PF, AF, ZF, SF, OF, DF } from '../src/x86/cpu.js';
 import { writeRecord, readRecord, RECORD_SIZE } from '../src/x86/record.js';
 
 const recordBuf = new Uint8Array(RECORD_SIZE);
@@ -64,7 +64,6 @@ function cpuidTable() {
 // user_regs_struct field order -> our register numbers
 const NATIVE_ORDER = ['r15', 'r14', 'r13', 'r12', 'rbp', 'rbx', 'r11', 'r10', 'r9', 'r8', 'rax', 'rcx', 'rdx', 'rsi', 'rdi', 'orig_rax', 'rip', 'cs', 'eflags', 'rsp', 'ss', 'fs_base', 'gs_base', 'ds', 'es', 'fs', 'gs'];
 const IDX = Object.fromEntries(NATIVE_ORDER.map((n, i) => [n, i]));
-const REC = 1 + 27 * 8 + (withFp ? 512 : 0);
 
 // ---- stream reader ----
 
@@ -166,7 +165,7 @@ function x87Diffs(insn, nfx) {
   const SWMASK = 0x4700 | 0x3800;
   if ((dv.getUint16(2, true) ^ nv.getUint16(2, true)) & SWMASK) out.push(`fsw ${hex(dv.getUint16(2, true) & SWMASK)} vs native ${hex(nv.getUint16(2, true) & SWMASK)}`);
   if (ours[4] !== nfx[4]) out.push(`x87 tags ${hex(ours[4])} vs native ${hex(nfx[4])}`);
-  const approx = insn.map === 0 && insn.opcode === 0xd9 && insn.mod === 3 && TRANSCENDENTAL.has(insn.bytes[insn.bytes.length - 1]);
+  const approx = insn.map === 0 && insn.opcode === 0xd9 && insn.mod === 3 && TRANSCENDENTAL.has(insn.bytes.charCodeAt(insn.len - 1));
   const top = (dv.getUint16(2, true) >> 11) & 7;
   for (let i = 0; i < 8; i++) {
     if (!((nfx[4] >> ((top + i) & 7)) & 1)) continue;
@@ -185,10 +184,7 @@ function read80(b) {
   return v;
 }
 
-function describe(insn) {
-  const hex = Array.from(insn.bytes, (b) => b.toString(16).padStart(2, '0')).join(' ');
-  return `${hex}  (${opcodeKey(insn)})`;
-}
+const describe = (insn) => `${hexBytes(insn)}  (${opcodeKey(insn)})`;
 
 function flagNames(f) {
   return [[CF, 'CF'], [PF, 'PF'], [AF, 'AF'], [ZF, 'ZF'], [SF, 'SF'], [OF, 'OF'], [DF, 'DF']].filter(([b]) => f & b).map(([, n]) => n).join(' ') || '-';
