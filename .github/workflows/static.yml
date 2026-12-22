@@ -63,10 +63,16 @@ jobs:
           node tools/browser-shell.js --root _site --image build/debian
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
+        # Named by attempt: a re-run keeps the earlier ones, and the deployment fails if two have its name.
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: '_site'
+      # The deployment looks the artifact up once, and has found none half a second after the upload.
+      - run: sleep 10
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
       - name: The shell from the deployed page
         run: node tools/browser-shell.js --url "${{ steps.deployment.outputs.page_url }}web/"
