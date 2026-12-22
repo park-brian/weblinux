@@ -156,7 +156,7 @@ The kernel keeps a sorted list of mappings per address space: range, protection,
 | Table | Granularity | Used by |
 | --- | --- | --- |
 | Permission table | 1 byte per 4 KB page: read, write, execute, contains-translated-code | Checked translations, kernel pointer validation, the interpreter |
-| Region lookup cache | Direct-mapped, guest address to table slot | The run loop and indirect jumps |
+| Region lookup cache | Direct-mapped, guest address to table slot and block | The run loop and indirect jumps |
 
 The kernel never touches guest memory through an unvalidated pointer. Every system call argument that is a pointer is checked against the mapping list first and fails with `EFAULT` if invalid, including writes to read-only pages. A fault inside kernel code is therefore a kernel bug, and is reported as one rather than as a guest signal.
 

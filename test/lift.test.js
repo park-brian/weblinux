@@ -682,6 +682,34 @@ test('a return goes on to the block after the call in the same region', () => {
   assert.deepEqual(mem.regions.run.get(CODE).blocks.map((b) => [b.rip - CODE, b.next.map((t) => t - CODE)]), [[0, [13]], [13, [0, 13, 5]], [5, [0]]]);
 });
 
+test('control enters a region at any of its blocks, from the interpreter, another region or another address space', () => {
+  // A: dec rcx; jz done.  B: add rax, 2; jmp A.  done: int3.  C: inc rbx; jmp B.  At an address no other test uses.
+  const at = CODE + 0x4000, A = at, B = at + 5, C = at + 12;
+  const code = Uint8Array.of(0x48, 0xff, 0xc9, 0x74, 0x06, 0x48, 0x83, 0xc0, 0x02, 0xeb, 0xf5, 0xcc, 0x48, 0xff, 0xc3, 0xeb, 0xf4);
+  const tr = new Translator({ threshold: 2 }), cpu = new CPU(setup());
+  cpu.mem.writeBytes(at, code);
+  const run = (cpu, rip) => {
+    cpu.rip = rip; cpu.r[0] = 0n; cpu.r[1] = 10n;
+    while (cpu.rip !== at + 11) if (!tr.enter(cpu, cpu.mem, 1000)) cpu.step();
+    return cpu.r[0];
+  };
+  assert.equal(run(cpu, A), 18n); // A is hot at its second run, with B
+  assert.deepEqual([tr.stats.lifted, tr.stats.entries], [1, 1]);
+  assert.equal(run(cpu, B), 20n);
+  assert.deepEqual([tr.stats.lifted, tr.stats.entries], [1, 2]);
+  new Translator({ threshold: 1 }).enter(Object.assign(cpu, { rip: C }), cpu.mem, 2); // C, a region of its own
+  assert.equal(run(cpu, C), 20n); // chains to B
+  assert.deepEqual([tr.stats.lifted, tr.stats.entries], [1, 3]);
+  const other = new CPU(setup());
+  other.mem.writeBytes(at, code);
+  assert.equal(run(other, B), 20n); // at its first run
+  assert.deepEqual([tr.stats.lifted, tr.stats.entries, tr.stats.reused], [1, 4, 1]);
+  // A change to one block ends entry at the others.
+  cpu.mem.writeBytes(B + 3, Uint8Array.of(3));
+  assert.deepEqual([A, B, C].map((rip) => cpu.mem.regions.run.has(rip)), [false, false, false]);
+  assert.equal(run(cpu, C), 30n);
+});
+
 test('another address space reuses a region lifted from the same bytes, on its first run', () => {
   // inc rax; int3, at an address no other test uses.
   const at = CODE + 0x6000, code = Uint8Array.of(0x48, 0xff, 0xc0, 0xcc);

@@ -1510,6 +1510,8 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.4 Smaller translated code | Find what the 85 bytes of WebAssembly an instruction are (per instruction kind, from the Python run's regions: address computation, flag updates, memory checks, the dispatch after each block) and shrink the largest, such as shared helpers in place of repeated sequences | Bytes an instruction and the Python run's time recorded before and after; region check and bulk cases clean | done (85 to 66 bytes; see the notes) |
 | 8.5 Translations by program | An image's translations split by the file each region's code is in, with an index by real path (`translations/<version>/index.json`); the kernel reports each file mapped to be run (`onExecutable`: programs, interpreters, libraries) and the page fetches that file's translations then, from the prompt on. Then 8.3's commands for Alpine and Debian | The browser check runs Python in each distribution image and sees its translations arrive; the download for a visit that runs only the shell recorded | done (see the notes) |
 | 8.6 apt-get update | `tools/profile-run.js`: one program's run, from the host or an image, split as the benchmark splits it, with the hottest functions and the instructions the interpreter runs most, by form and by file and offset. Then what it showed for `apt-get update` in CI: the packed shifts, `pmuludq`, the half-register moves, and addresses with an address-size prefix, translated | The install case in CI (`apt-get update` and `install jq` from the Debian image) faster; lifting tests with planted bugs | done (6 min 50 s to 1 min 34 s; see the notes) |
+| 8.7 Entry at any block | A region is entered at any of its blocks, not only the one it was lifted from: the block's number is a parameter of the region's function and is kept in the lookup cache beside the table slot. A block that a region here already has is neither counted nor lifted again | gcc, rustc and Python before and after; region check, bulk cases and runtimes clean | done (a third of the time off rustc; see the notes) |
+| 8.8 String compares | `pcmpistri` and its kin translated: glibc's `strcspn`, `strspn` and `strstr` run them, and each now leaves translated code | The shell loop faster; lifting tests with random operands | next |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1624,6 +1626,34 @@ largest):
   (`apt-cache gencaches`) reproduces the first ones without a network.
 - CI's install case went from 6 min 50 s to 1 min 34 s.
 
+### Notes from step 8.7 (2026-12-22)
+
+Compilers showed the cost: a small `gcc -O1` ran 0.19 billion instructions
+and spent 33 percent of its time in the interpreter and 24 in translation,
+and `rustc` compiled 48,776 regions, past the limit of 16,384 modules
+twice. No instruction stood out in what the interpreter ran: it was the
+first 100 runs of each block, many of them blocks that a compiled region
+already had, which then got a region of their own.
+
+| Run | Regions before | after | Time before | after |
+| --- | --- | --- | --- | --- |
+| `gcc -O1` of `float.c` | 8,791 | 4,109 | 21.3 s | 17.5 s |
+| `rustc` of `threads.rs` | 48,776 | 11,811 | 134 s | 91 s |
+| Python `fib(29)` | 2,920 | 1,304 | 11.2 s | 8.6 s |
+| Python, JSON and regular expressions | 4,615 | 1,925 | 13.8 s | 10.3 s |
+| Shell loop, 20,000 iterations | 405 | 161 | 6.9 s | 6.7 s |
+
+- The medians of three runs for `gcc`, `fib` and the loop, one run each for
+  the others.
+- A block entered in the middle of a region has fewer of the blocks after
+  it there than in a region of its own, so hot code could have become
+  slower. None of these did.
+- The lift threshold stays at 100: at 50, 30 and 15 runs `gcc` takes 19.9,
+  21.4 and 22.9 s against 19.4 s, three programs at once.
+- What is left for `gcc`: 37 percent in the interpreter, 20 in translation
+  and 18 in translated code. A block's first runs and the entries from
+  JavaScript (427,000) are the next things to make cheaper.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1711,3 +1741,4 @@ largest):
 | 2026-12-22 | 8.5 | 49 | An image's translations fetched per program as it first runs; Alpine and Debian ship Python's, git's and the package manager's, and a visit that runs only the shell fetches 1.6 to 2.7 MB of them |
 | 2026-12-22 | 6.10 | 51 | Node, Bun, PHP, Ruby, Rust, gcc, g++, rustc and `go build` match native; compiled modules are limited, which kept large compilers from crashing the engine |
 | 2026-12-22 | 8.6 | 50 | `tools/profile-run.js`; packed shifts, `pmuludq`, half-register moves and 32-bit addresses translated: `apt-get update` and an install in CI 6 min 50 s to 1 min 34 s |
+| 2026-12-22 | 8.7 | 53 | Regions are entered at any of their blocks, so code is translated once instead of about three times: `rustc` 134 s to 91 s, `gcc` 21.3 s to 17.5 s, Python `fib(29)` 11.2 s to 8.6 s |

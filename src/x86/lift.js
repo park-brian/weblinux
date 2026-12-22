@@ -2,9 +2,9 @@
 //
 // The function takes the byte offset of a CPU record (record.js) in the
 // memory it imports, loads the general registers it uses and the flags into
-// locals, and runs its blocks on them: the entry block, then while the budget
-// allows any of its blocks that the last one went on to, so loops stay inside
-// it (step 4.1). When control leaves it, it stores them back with the next rip.
+// locals, and runs its blocks on them: the one it is entered at, which may be
+// any (step 8.7), then while the budget allows any of its blocks that the last
+// one went on to, so loops stay inside it (step 4.1). When control leaves it, it stores them back with the next rip.
 // Then, if it ran to its end and the chain's budget allows, it tail-calls the
 // next rip's region through the address space's table when the lookup cache
 // in the runtime area has it (direct chaining, step 3.8), and otherwise
@@ -49,32 +49,34 @@ const SHIFTS = {
 export const MAX_BLOCK = 256, MAX_BLOCKS = 16, MAX_REGION = 512;
 
 // Parameters: the record's offset, instructions done so far by the chain
-// of regions this call belongs to, and the chain's budget.
-const REC = 0, DONE = 1, BUDGET = 2;
+// of regions this call belongs to, the chain's budget, and the number of
+// the block to run next: at first the one control enters the region at.
+const REC = 0, DONE = 1, BUDGET = 2, BLK = 3;
 // Locals.
 let used = 0;                     // registers the region being lifted uses, a bit each
-const G = (n) => { used |= 1 << n; return 3 + n; }; // rax..r15, i64
-const F = 19;                     // flags, i32
-const A = 20, B = 21, RES = 22, ADDR = 23, T = 24, RIP = 25; // i64
-const RET = 26;                   // i32, this region's (instructions << 2) | status
-const SPAN = 27;                  // i64, addresses [lo, lo + SPAN) are in range
-const OVF = 28;                   // i32, imul's overflow; what m.x87 returned
-const E1 = 29, E2 = 30;           // i64, more scratch (mul, div)
-const H = 31;                     // i32, the next region's lookup cache entry
-const BLK = 32;                   // i32, the number of the block to run next
+const G = (n) => { used |= 1 << n; return 4 + n; }; // rax..r15, i64
+const F = 20;                     // flags, i32
+const A = 21, B = 22, RES = 23, ADDR = 24, T = 25, RIP = 26; // i64
+const RET = 27;                   // i32, this region's (instructions << 2) | status
+const SPAN = 28;                  // i64, addresses [lo, lo + SPAN) are in range
+const OVF = 29;                   // i32, imul's overflow; what m.x87 returned
+const E1 = 30, E2 = 31;           // i64, more scratch (mul, div)
+const H = 32;                     // i32, the next region's lookup cache entry
 // Lazy flags (step 4.6): the last flag-writing add, sub, cmp or logic
 // instruction's kind and size (FK, 0 when F is up to date) and its operands
 // and result, from which flags() computes F when something needs it.
 const FK = 33;                    // i32, FLAGS_ADD/SUB/LOGIC | size << 2
 const FA = 34, FB = 35, FR = 36;  // i64
 const S = 37;                     // i32, what check() found
-const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i32', 'i64', 'i64', 'i64', 'i32'];
+const LOCALS = [...Array(16).fill('i64'), 'i32', ...Array(6).fill('i64'), 'i32', 'i64', 'i32', 'i64', 'i64', 'i32', 'i32', 'i64', 'i64', 'i64', 'i32'];
 const FLAGS_ADD = 1, FLAGS_SUB = 2, FLAGS_LOGIC = 3;
 /** What the lifter knows about F at a point in a block: up to date, pending from an instruction it lifted, or whatever FK says (a block's start). */
 const SETTLED = 0, FROM_FK = -1;
 
-/** The region lookup cache (RUNTIME.LOOKUP): entries of [rip, table slot + 1], 8 bytes each, direct-mapped. */
+/** The region lookup cache (RUNTIME.LOOKUP): entries of [rip, lookupTarget or 0], 8 bytes each, direct-mapped. */
 export const LOOKUP_ENTRIES = 0x8000;
+/** What an entry says of a rip: the table slot of a region, and which of its blocks starts there. */
+export const lookupTarget = (slot, block) => ((slot + 1) * MAX_BLOCKS + block);
 /** The byte offset of rip's entry in the lookup cache (rip below 4 GB). */
 export const lookupEntry = (rip) => (((rip ^ (rip >>> 12)) & (LOOKUP_ENTRIES - 1)) << 3);
 const M32 = 0xffffffffn;
@@ -110,7 +112,7 @@ const unsupported = () => { throw UNSUPPORTED; };
  * @returns {{bytes?: Uint8Array, key?: string, blocks?: {rip: number, len: number, count: number, next: number[]}[], stops: {rip: number, insn: object}[]} | null}
  *   the module (importing function `m.x87` (x87Helper in translate.js), memory `m.mem`, table `m.tab` (the address space's regions), i64 globals
  *   `m.lo` and `m.hi` (the address range), i32 globals `m.marks` (the byte offset of lo's page in the
- *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget)`),
+ *   permission table) and `m.lookup` (the lookup cache's byte offset), exporting `run(rec, done, budget, block)`),
  *   a cache key, the blocks (the entry first) with the region's blocks each may continue to, and the
  *   unhandled instructions blocks stopped before ({rip, insn}); only `stops` when the entry's first instruction is
  *   unhandled, and null when nothing can be fetched
@@ -181,7 +183,7 @@ export function liftRegion(entry, fetch, seen = () => false) {
     .i32Const(LOOKUP_ENTRIES - 1).op(OP.i32_and).i32Const(3).op(OP.i32_shl).globalGet(3).op(OP.i32_add).localSet(H);
   c.localGet(H).mem('i32_load').localGet(RIP).op(OP.i32_wrap_i64).op(OP.i32_eq)
     .localGet(H).mem('i32_load', 4).i32Const(0).op(OP.i32_ne).op(OP.i32_and).if();
-  c.localGet(REC).localGet(DONE).localGet(BUDGET).localGet(H).mem('i32_load', 4).i32Const(1).op(OP.i32_sub).returnCall(CHAIN_FN);
+  c.localGet(REC).localGet(DONE).localGet(BUDGET).localGet(H).mem('i32_load', 4).returnCall(CHAIN_FN);
   c.end().end();
   c.localGet(DONE).i32Const(2).op(OP.i32_shl).localGet(RET).i32Const(3).op(OP.i32_and).op(OP.i32_or);
 
@@ -192,11 +194,10 @@ export function liftRegion(entry, fetch, seen = () => false) {
 
 /**
  * liftBlock, once for each block: a block's code does not depend on the
- * region it is in, and most blocks are lifted into several regions (a
- * Python run lifts each about three times). A block is taken again only
- * where fetching gives the same instructions (the decoder's objects, which
- * it keeps by address and bytes), so code that changed, or other code at
- * the same address, is lifted again.
+ * region it is in, and a block may be in several. A block is taken again
+ * only where fetching gives the same instructions (the decoder's objects,
+ * which it keeps by address and bytes), so code that changed, or other code
+ * at the same address, is lifted again.
  */
 const blockCache = new Map(); // rip -> [{ max, at, insns (fetched there, null where none), b, used }], the last few
 const BLOCK_CACHE = 1 << 15;  // addresses; past this it starts over
@@ -320,10 +321,10 @@ function targets(insn, next) {
 // Every region module is the same but for its function's body, so one
 // Module is built once and given each block's body in turn.
 const REGION = new Module();
-const RUN_TYPE = REGION.type(['i32', 'i32', 'i32'], ['i32']);
+const RUN_TYPE = REGION.type(['i32', 'i32', 'i32', 'i32'], ['i32']);
 const X87_FN = REGION.importFunc('m', 'x87', REGION.type(['f64', 'f64', 'i32'], ['i32']));
 REGION.importMemory('m', 'mem', { min: 1, max: 65535 });
-// The next region is tail-called through chain(rec, done, budget, slot), one
+// The next region is tail-called through chain(rec, done, budget, target), one
 // function per table of regions (CHAIN). Were the table imported here, every
 // instance would hold its own copy of it (V8's dispatch table), resized as
 // the table grows: memory that grows with regions times table size.
@@ -333,12 +334,13 @@ REGION.importGlobal('m', 'hi', 'i64');
 REGION.importGlobal('m', 'marks', 'i32');
 REGION.importGlobal('m', 'lookup', 'i32');
 REGION.export('run', 'func', REGION.func(RUN_TYPE, LOCALS, new Code()));
-/** The module of chain(): instantiated with a table, it tail-calls the region in a slot. */
+/** The module of chain(): instantiated with a table, it tail-calls the region a lookupTarget names, at its block. */
 export const CHAIN = (() => {
   const m = new Module();
   m.importTable('m', 'tab', { elem: 'funcref', min: 1 });
-  const run = m.type(['i32', 'i32', 'i32'], ['i32']);
-  m.export('chain', 'func', m.func(m.type(['i32', 'i32', 'i32', 'i32'], ['i32']), [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).returnCallIndirect(run)));
+  const run = m.type(['i32', 'i32', 'i32', 'i32'], ['i32']);
+  m.export('chain', 'func', m.func(run, [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).i32Const(MAX_BLOCKS - 1).op(OP.i32_and)
+    .localGet(3).i32Const(MAX_BLOCKS).op(OP.i32_div_u).i32Const(1).op(OP.i32_sub).returnCallIndirect(run)));
   return new WebAssembly.Module(new Uint8Array(m.bytes()));
 })();
 /**
