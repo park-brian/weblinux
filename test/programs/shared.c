@@ -98,7 +98,7 @@ int main(void) {
 
   // memfd_create, mapped by a parent and a child.
   int mfd = memfd_create("wl-test", MFD_CLOEXEC);
-  ftruncate(mfd, ps);
+  fallocate(mfd, 0, 0, ps);
   page = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
   if (fork() == 0) { strcpy(page, "memfd from child"); _exit(0); }
   wait(NULL);

@@ -30,7 +30,9 @@ export const EXIT = {
 
 /**
  * The runtime area at the bottom of each address space (spec, "Layout"),
- * as offsets from `layout.runtimeArea`. 2 MB, never mapped for the guest.
+ * as offsets from `layout.runtimeArea`, never mapped for the guest. The
+ * lowest one ends at guest address 2 MB, where lld links executables that
+ * are not position independent (Node's, Bun's).
  */
 export const RUNTIME = {
   HEADER: 0,                       // 4 KB: magic and version
@@ -38,8 +40,8 @@ export const RUNTIME = {
   MAX_RECORDS: 64,
   LOOKUP: 0x20000,                 // region lookup cache (milestone 3)
   LOOKUP_SIZE: 0x40000,
-  PERMISSIONS: 0x100000,           // 1 byte per 4 KB page of the 4 GB range (checked code, milestone 6)
-  SIZE: 2 << 20,
+  PERMISSIONS: 0x60000,            // 1 byte per 4 KB page of the 4 GB range (checked code, milestone 6)
+  SIZE: 0x1f0000,
 };
 
 /** Offset of task record `i` from the start of the runtime area. */

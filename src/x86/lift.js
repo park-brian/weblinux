@@ -491,11 +491,16 @@ class Lifter {
     }
   }
 
+  /** Add the segment's base, if the instruction names fs or gs, to the i64 on the stack. */
+  segment(insn) {
+    if (insn.seg === 'fs' || insn.seg === 'gs') this.c.localGet(REC).mem('i64_load', insn.seg === 'fs' ? R.FS_BASE : R.GS_BASE).op(OP.i64_add);
+  }
+
   /** Compute the memory operand's address into ADDR and check it for `size` bytes. */
   ea(insn, size, write = false) {
     const c = this.c;
     this.offset(insn);
-    if (insn.seg === 'fs' || insn.seg === 'gs') c.localGet(REC).mem('i64_load', insn.seg === 'fs' ? R.FS_BASE : R.GS_BASE).op(OP.i64_add);
+    this.segment(insn);
     c.localSet(ADDR);
     if (insn.seg) { this.check(size, write); return; }
     const regs = insn.ripRel ? [] : [insn.base, insn.index].filter((n) => n >= 0).map(G);
@@ -876,6 +881,16 @@ class Lifter {
       case 0x99: // cwd / cdq / cqo
         this.setReg(RDX, sz, insn, () => { c.i64Const(0); this.getReg(RAX, sz, insn); this.signBit(sz, 0); c.op(OP.i64_extend_i32_u).op(OP.i64_sub); });
         return;
+      case 0xa0: case 0xa1: case 0xa2: case 0xa3: { // mov al/rax to or from an absolute address
+        const size = op & 1 ? sz : 1;
+        c.i64Const(insn.imm);
+        this.segment(insn);
+        c.localSet(ADDR);
+        this.check(size, op >= 0xa2);
+        if (op < 0xa2) this.setReg(RAX, size, insn, () => this.load(size));
+        else this.store(size, () => this.getReg(RAX, size, insn));
+        return;
+      }
       case 0xa4: case 0xa5: case 0xaa: case 0xab:
         return this.string(insn);
       case 0xa8: case 0xa9: {

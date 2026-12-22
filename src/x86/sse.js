@@ -96,6 +96,21 @@ function fpBinary(a, b, w, op) {
   return Number.isNaN(r) ? DEFAULT_NAN[w] : fromF(r, w);
 }
 
+/**
+ * rcpss (1/x) or rsqrtss (1/sqrt(x)) of a single's bits. Processors differ
+ * in the bits of these estimates and promise a relative error of at most
+ * 1.5 * 2^-12; this rounds the exact result to 12 significant bits, about
+ * what they return. Denormals count as zero, both ways, whatever MXCSR says.
+ */
+function fpEstimate(b, sqrt) {
+  if (isNaNBits(b, 4)) return b | QUIET[4];
+  const sign = b & 0x80000000n;
+  if ((b & 0x7f800000n) === 0n) return sign | 0x7f800000n;
+  if (sqrt && sign) return DEFAULT_NAN[4];
+  const x = bitsToF32(b), r = (f32ToBits(1 / (sqrt ? Math.sqrt(x) : x)) + 0x800n) & ~0xfffn;
+  return (r & 0x7f800000n) === 0n ? sign : r;
+}
+
 const FP_OPS = {
   0x58: (x, y) => x + y,
   0x59: (x, y) => x * y,
@@ -435,6 +450,14 @@ export function execSSE(cpu, insn) {
       let m = 0;
       v.forEach((x, i) => { if (x >> BigInt(w * 8 - 1)) m |= 1 << i; });
       cpu.setReg(reg, 4, BigInt(m), insn);
+      return true;
+    }
+    case 0x52: case 0x53: { // rsqrtps, rsqrtss, rcpps, rcpss
+      const b = lanes(cpu.readXmmRM(insn, pfx === 0xf3 ? 4 : 16), 4);
+      if (pfx !== 0xf3 && insn.mod !== 3) cpu.alignCheck(insn);
+      const a = lanes(xmmBytes(cpu, reg), 4);
+      for (let i = 0; i < (pfx === 0xf3 ? 1 : 4); i++) a[i] = fpEstimate(b[i], op === 0x52);
+      store(cpu, reg, a, 4);
       return true;
     }
     case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {

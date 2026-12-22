@@ -43,11 +43,40 @@ const modules = new Map();
 const lifted = new Map();
 const LIFTED_PER_RIP = 4;
 
+/**
+ * Compiled modules kept before all are dropped and hot code is translated
+ * again. Each takes two memory mappings in V8, and Linux gives a process
+ * 65,530: at about 32,000 modules V8 aborts, with the tab. BusyBox's shell
+ * makes some hundreds, Python some thousands; rustc alone would pass it.
+ */
+const MAX_MODULES = 16384;
+let compiledModules = 0;
+const everyRegions = new Set(); // a WeakRef to each Regions, for flush()
+
+function compile(bytes) {
+  compiledModules++;
+  return new WebAssembly.Module(bytes);
+}
+
+/** Drop every compiled module and what refers to one. Preloaded regions not compiled yet stay. Not while translated code runs. */
+function flush() {
+  for (const [key, m] of modules) if (!(m instanceof Uint8Array)) modules.delete(key);
+  for (const [rip, list] of lifted) {
+    const left = list.filter((e) => modules.has(e.key));
+    if (left.length) lifted.set(rip, left); else lifted.delete(rip);
+  }
+  for (const ref of everyRegions) {
+    const regions = ref.deref();
+    if (regions) regions.clear(); else everyRegions.delete(ref);
+  }
+  compiledModules = 0;
+}
+
 /** The module of region `key`, or null if there is none. */
 function compiled(key) {
   let m = modules.get(key) ?? null;
   if (m instanceof Uint8Array) {
-    try { m = new WebAssembly.Module(m); } catch { m = null; }
+    try { m = compile(m); } catch { m = null; }
     modules.set(key, m);
   }
   return m;
@@ -104,6 +133,20 @@ class Regions {
     this.hi = 0;
     this.hits = new Map(); // block start rip -> runs here (memory.js sets it to 0 when the code is written)
     mem.clearLookup();
+    this.ref = new WeakRef(this);
+    everyRegions.delete(warm?.ref); // its table and regions are this one's now
+    everyRegions.add(this.ref);
+  }
+
+  /** Forget every region, and every run counted, as in a new address space. */
+  clear() {
+    for (const map of [this.run, this.kept]) for (const r of map.values()) { r.owner = null; r.fn = null; } // instructions may still point at it
+    for (const map of [this.run, this.kept, this.pages, this.hits]) map.clear();
+    for (let i = 0; i < this.slots; i++) this.table.set(i, null);
+    this.slots = 0;
+    this.lo = Infinity;
+    this.hi = 0;
+    if (this.mem.resident) this.mem.clearLookup(); // else activate() does, before this one runs again
   }
 
   /** Give region r a table slot. */
@@ -181,12 +224,14 @@ export class Translator {
    * @param {(e: {rip: number, bytes: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[], file: string}) => void} [opts.onLift]
    *   called with each region compiled for the first time, and the module's bytes, to keep for preload();
    *   `file` names the mapping its entry is in (the program's or a library's path, or '')
+   * @param {number} [opts.maxModules] compiled modules kept, by every translator, before all are dropped
    */
-  constructor({ threshold = 100, check = 0, onLift = null } = {}) {
+  constructor({ threshold = 100, check = 0, onLift = null, maxModules = MAX_MODULES } = {}) {
+    this.maxModules = maxModules;
     this.threshold = threshold;
     this.check = check;
     this.onLift = onLift;
-    this.stats = { lifted: 0, reused: 0, adopted: 0, compiled: 0, failed: 0, entries: 0, insns: 0 };
+    this.stats = { lifted: 0, reused: 0, adopted: 0, compiled: 0, failed: 0, flushed: 0, entries: 0, insns: 0 };
   }
 
   /** Whether this address space can run translated code. */
@@ -276,7 +321,7 @@ export class Translator {
     const { blocks } = region;
     const e = { rip, key: region.key, blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
     if (!compiled(e.key)) {
-      modules.set(e.key, new WebAssembly.Module(region.bytes));
+      modules.set(e.key, compile(region.bytes));
       this.stats.compiled++;
       keep(e);
       this.onLift?.({ rip, bytes: region.bytes, blocks, code: e.code, stops: e.stops, file: regions.mem.vmaAt(rip)?.name ?? '' });
@@ -301,6 +346,7 @@ export class Translator {
    * so an exit before an instruction it must run makes progress.
    */
   enter(cpu, mem, budget) {
+    if (compiledModules >= this.maxModules) { flush(); this.stats.flushed++; }
     let regions = mem.regions;
     if (regions?.space !== mem.space) this.adoptAll(cpu, regions = mem.regions = new Regions(mem)); // new, or moved by expand()
     let r = this.region(cpu, regions, cpu.rip);

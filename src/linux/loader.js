@@ -21,9 +21,13 @@ function protOf(flags) {
 export function mapElf(mem, bytes, base, name = '') {
   const elf = parseElf(bytes);
   if (elf.header.type !== ET_DYN) base = 0;
+  const loads = elf.segments.filter((s) => s.type === PT_LOAD && s.memsz > 0);
+  // Before anything is written: another process may own what is outside.
+  if (loads.some((s) => Number(s.vaddr) + base < mem.layout.floor || Number(s.vaddr) + base + s.memsz > mem.layout.limit)) {
+    throw Object.assign(new Error('executable outside the address space'), { errno: 12 });
+  }
   let start = Infinity, end = 0;
-  for (const s of elf.segments) {
-    if (s.type !== PT_LOAD || s.memsz === 0) continue;
+  for (const s of loads) {
     const vaddr = Number(s.vaddr) + base;
     const begin = Math.floor(vaddr / PAGE_SIZE) * PAGE_SIZE;
     const stop = Math.ceil((vaddr + s.memsz) / PAGE_SIZE) * PAGE_SIZE;
@@ -54,7 +58,6 @@ export function mapElf(mem, bytes, base, name = '') {
 export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) {
   const L = mem.layout;
   const exe = mapElf(mem, bytes, L.execBase, path);
-  if (exe.end > L.limit) throw Object.assign(new Error('executable outside the address space'), { errno: 12 });
   let entry = Number(exe.elf.header.entry) + exe.base;
   // Bottom-up, the program break gets a hole after the executable and
   // everything else goes above it.
