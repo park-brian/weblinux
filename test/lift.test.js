@@ -351,6 +351,32 @@ const CASES = [
   ['66 0f 73 d3 07', 'psrlq xmm3, 7'],
   ['66 0f 73 f4 3f', 'psllq xmm4, 63'],
   ['66 0f 73 d5 40', 'psrlq xmm5, 64'],
+  ['66 0f 71 d0 03', 'psrlw xmm0, 3'],
+  ['66 0f 71 e1 0f', 'psraw xmm1, 15'],
+  ['66 0f 71 f2 10', 'psllw xmm2, 16'],
+  ['66 0f 72 d3 1f', 'psrld xmm3, 31'],
+  ['66 0f 72 e4 28', 'psrad xmm4, 40'],
+  ['66 0f 72 f5 07', 'pslld xmm5, 7'],
+  ['66 0f d1 c1', 'psrlw xmm0, xmm1 (count)'],
+  ['66 0f d2 d3', 'psrld xmm2, xmm3 (count)'],
+  ['66 0f d3 23', 'psrlq xmm4, xmmword ptr [rbx] (count)'],
+  ['66 0f e1 c1', 'psraw xmm0, xmm1 (count)'],
+  ['66 0f e2 d3', 'psrad xmm2, xmm3 (count)'],
+  ['66 0f f1 e5', 'psllw xmm4, xmm5 (count)'],
+  ['66 0f f2 f7', 'pslld xmm6, xmm7 (count)'],
+  ['66 0f f3 c1', 'psllq xmm0, xmm1 (count)'],
+  ['67 47 8d 1c 2b', 'lea r11d, [r11d + r13d]'],
+  ['67 48 8d 44 8b 08', 'lea rax, [ebx + ecx*4 + 8]'],
+  ['67 8b 43 04', 'mov eax, dword ptr [ebx + 4]'],
+  ['66 0f f4 c1', 'pmuludq xmm0, xmm1'],
+  ['66 0f f4 13', 'pmuludq xmm2, xmmword ptr [rbx]'],
+  ['0f 16 03', 'movhps xmm0, qword ptr [rbx]'],
+  ['66 0f 16 0b', 'movhpd xmm1, qword ptr [rbx]'],
+  ['0f 12 13', 'movlps xmm2, qword ptr [rbx]'],
+  ['0f 17 1b', 'movhps qword ptr [rbx], xmm3'],
+  ['66 0f 13 23', 'movlpd qword ptr [rbx], xmm4'],
+  ['0f 16 ee', 'movlhps xmm5, xmm6'],
+  ['0f 12 f9', 'movhlps xmm7, xmm1'],
   ['f2 0f 58 c1', 'addsd xmm0, xmm1'],
   ['f2 0f 5c 13', 'subsd xmm2, qword ptr [rbx]'],
   ['f2 0f 59 dc', 'mulsd xmm3, xmm4'],
@@ -502,10 +528,16 @@ test('every lifted instruction matches the interpreter from random states', () =
       if (trial % 3 === 1) cpu.r[2] = 0n;
       if (trial % 3 === 2) cpu.r[2] = cpu.r[0] >> 63n ? 0xffffffffffffffffn : 0n;
       for (let i = 0; i < 256; i++) cpu.xmm[i] = byte();
+      // A shift count in an xmm register or memory: in most trials one up to a little past the widest lane.
+      if (/\(count\)/.test(text) && trial % 4) {
+        const count = Uint8Array.of(trial % 70, 0, 0, 0, 0, 0, 0, 0);
+        for (let x = 0; x < 16; x++) cpu.xmm.set(count, 16 * x);
+      }
       cpu.flags = 0x202 | (Number(rand64() & 0xfffn) & 0x8d5);
       cpu.fsBase = BigInt(DATA);
       cpu.rip = at;
       for (const [a, n] of WINDOWS) mem.writeBytes(a, Uint8Array.from({ length: n }, byte));
+      if (/\(count\)/.test(text) && trial % 4) mem.writeBytes(RBX, Uint8Array.of(trial % 70, 0, 0, 0, 0, 0, 0, 0));
       // Floating point: special operands in most trials, and now and then an MXCSR that is not the default.
       const w = /sd |sd2|2sd|sd$|ss |ss2|2ss|ss$/.test(text) ? (/sd/.test(text) ? 8 : 4) : 0;
       if (w && trial % 4) {

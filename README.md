@@ -47,6 +47,7 @@ node tools/verify-run.js --translate --memory pool test/runtimes.json    # Go, J
 node tools/verify-run.js --translate --memory wasm test/compilers.json   # gcc, g++, rustc and go build (minutes)
 node tools/lockstep.js -x build/programs/arith    # first instruction whose result differs from the CPU
 node tools/bench.js                               # instructions per second, interpreted and translated
+node tools/profile-run.js --interpreted -- CMD...  # where one program's run goes
 ```
 
 The shell in a browser tab:

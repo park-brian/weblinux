@@ -37,6 +37,14 @@ const CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, DF = 0x400, OF = 0x80
 const SZP = SF | ZF | PF;
 const RAX = 0, RCX = 1, RDX = 2, RSP = 4, RBP = 5, RSI = 6, RDI = 7;
 
+const LOW_DWORDS = [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+/** Packed shifts by lane width and the reg field of 0F 71 to 73 (2 logical right, 4 arithmetic right, 6 left). */
+const SHIFTS = {
+  2: { 2: 'i16x8_shr_u', 4: 'i16x8_shr_s', 6: 'i16x8_shl' },
+  4: { 2: 'i32x4_shr_u', 4: 'i32x4_shr_s', 6: 'i32x4_shl' },
+  8: { 2: 'i64x2_shr_u', 6: 'i64x2_shl' },
+};
+
 /** The most instructions in one block, blocks in one region, and instructions in one region. */
 export const MAX_BLOCK = 256, MAX_BLOCKS = 16, MAX_REGION = 512;
 
@@ -477,11 +485,10 @@ class Lifter {
     c.end();
   }
 
-  /** Push the memory operand's offset (without a segment base), as lea computes it. */
+  /** Push the memory operand's offset (without a segment base), as lea computes it: 32 bits wide with an address-size prefix. */
   offset(insn) {
     const c = this.c;
-    if (insn.adsize) unsupported();
-    if (insn.ripRel) { c.i64Const(BigInt(this.next) + BigInt(insn.disp)); return; }
+    if (insn.ripRel) { c.i64Const((BigInt(this.next) + BigInt(insn.disp)) & (insn.adsize ? M32 : M64)); return; }
     c.i64Const(insn.disp);
     if (insn.base >= 0) c.localGet(G(insn.base)).op(OP.i64_add);
     if (insn.index >= 0) {
@@ -489,6 +496,7 @@ class Lifter {
       if (insn.scale) c.i64Const(insn.scale).op(OP.i64_shl);
       c.op(OP.i64_add);
     }
+    if (insn.adsize) c.i64Const(M32).op(OP.i64_and);
   }
 
   /** Add the segment's base, if the instruction names fs or gs, to the i64 on the stack. */
@@ -502,7 +510,7 @@ class Lifter {
     this.offset(insn);
     this.segment(insn);
     c.localSet(ADDR);
-    if (insn.seg) { this.check(size, write); return; }
+    if (insn.seg || insn.adsize) { this.check(size, write); return; } // proofs below assume no wrapping at 32 bits
     const regs = insn.ripRel ? [] : [insn.base, insn.index].filter((n) => n >= 0).map(G);
     const key = insn.ripRel ? '' : `${insn.base},${insn.index},${insn.scale}`;
     const d = insn.ripRel ? this.next + Number(insn.disp) : Number(insn.disp), e = d + size;
@@ -1529,6 +1537,31 @@ class Lifter {
           return true;
         }
         return false;
+      case 0x12: case 0x13: case 0x16: case 0x17: { // movlps/movlpd, movhps/movhpd, movhlps, movlhps
+        if (pfx !== 0 && pfx !== 0x66) return false;
+        const lane = op >= 0x16 ? 1 : 0;
+        if (op & 1) { // store a half
+          if (insn.mod === 3) return false;
+          this.ea(insn, 8, true);
+          this.store(8, () => { this.xget(reg); c.simd('i64x2_extract_lane', lane); });
+          return true;
+        }
+        if (insn.mod === 3) { // movhlps: the low half from the source's high one; movlhps: the high half from its low one
+          if (pfx) return false;
+          this.xset(reg, () => { this.xget(reg); this.xget(insn.rm); c.simd('i64x2_extract_lane', 1 - lane).simd('i64x2_replace_lane', lane); });
+          return true;
+        }
+        this.ea(insn, 8);
+        this.xset(reg, () => { this.xget(reg); this.load(8); c.simd('i64x2_replace_lane', lane); });
+        return true;
+      }
+      case 0xf4: { // pmuludq: the low dwords of each qword, multiplied unsigned
+        if (pfx !== 0x66) return false;
+        if (insn.mod !== 3) this.ea16(insn, true);
+        const low = () => c.simd('v128_const', LOW_DWORDS).simd('v128_and');
+        this.xset(reg, () => { this.xget(reg); low(); this.xsrc(insn); low(); c.simd('i64x2_mul'); });
+        return true;
+      }
       case 0xd6: { // movq xmm/m64, xmm
         if (pfx !== 0x66) return false;
         const low = () => { this.xget(reg); c.simd('i64x2_extract_lane', 0); };
@@ -1567,6 +1600,27 @@ class Lifter {
         }
         if (insn.mod !== 3) this.ea16(insn, true);
         this.xset(reg, () => { this.xget(reg); this.xsrc(insn); c.simd('i8x16_shuffle', lanes); });
+        return true;
+      }
+      case 0x71: case 0x72: { // psrlw/psraw/psllw, psrld/psrad/pslld by an immediate
+        const r = insn.reg & 7;
+        if (pfx !== 0x66 || insn.mod !== 3 || (r !== 2 && r !== 4 && r !== 6)) return false;
+        const w = op === 0x71 ? 2 : 4, n = Number(insn.imm & 0xffn);
+        if (r !== 4 && n >= 8 * w) this.xset(insn.rm, () => c.simd('v128_const', ZERO));
+        else this.xset(insn.rm, () => { this.xget(insn.rm); c.i32Const(Math.min(n, 8 * w - 1)).simd(SHIFTS[w][r]); });
+        return true;
+      }
+      case 0xd1: case 0xd2: case 0xd3: case 0xe1: case 0xe2: case 0xf1: case 0xf2: case 0xf3: { // the same shifts, and psrlq and psllq, by xmm/m128
+        if (pfx !== 0x66) return false;
+        const w = 1 << (op & 3), r = op >> 4 === 0xd ? 2 : op >> 4 === 0xe ? 4 : 6, bits = 8 * w;
+        if (insn.mod !== 3) this.ea16(insn, true);
+        this.xsrc(insn); c.simd('i64x2_extract_lane', 0).localSet(T); // the count; past the width, every bit goes (or the sign fills an arithmetic shift)
+        const fits = () => c.localGet(T).i64Const(bits).op(OP.i64_lt_u);
+        this.xset(reg, () => {
+          this.xget(reg);
+          if (r === 4) { c.localGet(T).i64Const(bits - 1); fits(); c.op(OP.select).op(OP.i32_wrap_i64).simd(SHIFTS[w][r]); }
+          else { c.localGet(T).op(OP.i32_wrap_i64).simd(SHIFTS[w][r]).simd('v128_const', ZERO); fits(); c.op(OP.select); }
+        });
         return true;
       }
       case 0x73: { // psrlq, psrldq, psllq, pslldq by an immediate
