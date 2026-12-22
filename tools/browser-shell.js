@@ -129,18 +129,27 @@ const speed = await page.evaluate(() => document.getElementById('speed')?.textCo
 // are there after a reload (web/overlay-store.js), and gone after one with
 // ?reset=1. Once the translations of this visit are saved, a reload loads
 // them and lifts few itself; an image with translations
-// (tools/build-translations.js) gives them to the first visit.
+// (tools/build-translations.js) gives them to the first visit, each
+// program's as it first runs.
 let cache = '';
 if (!crossOrigin) {
   const stats = () => page.evaluate(() => window.stats);
   // A package installed through the relay (an image with `apk`) is kept like any other file.
   if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
+  const translated = !args.includes('--interpret');
+  const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
+  // An image's translations for a program come with its first run: Python's, where it has Python.
+  if (prebuilt && translated && /^\/\S*python3$/m.test(await run('command -v python3'))) {
+    const had = (await stats()).prebuilt, end = Date.now() + 15000;
+    if (!/^42$/m.test(await run(`python3 -c 'print(6 * 7)'`, 60000))) await fail('python3');
+    let n;
+    while ((n = (await stats()).prebuilt) <= had) { if (Date.now() > end) await fail(`no translations for python3 (${had} before)`); await page.waitForTimeout(100); }
+    cache = `; python3's first run fetched ${n - had} translations`;
+  }
   const was = (await stats()).stored;
   await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/profile');
   const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -cx -e motd -e shells) $(stat -c %a /etc/profile) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
   const end = Date.now() + 15000;
-  const translated = !args.includes('--interpret');
-  const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
   let m;
   while (!((m = await stats()) && m.stored > was && (!translated || (m.saved >= m.lifted && (m.prebuilt || !prebuilt))))) {
     if (Date.now() > end) await fail(`files or translations not kept: ${JSON.stringify(m)}`);
@@ -158,7 +167,7 @@ if (!crossOrigin) {
     // depends on how typing interleaves with the shell, so a reload may lift
     // a few regions the first session made differently: a few, not most.
     if (m.cached < first.saved || m.lifted > Math.max(first.lifted / 4, 20)) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
-    cache = `; ${first.prebuilt} translations from the image, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
+    cache = `; ${first.prebuilt} translations from the image${cache}, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
   }
   await page.click('#term');
   if (!new RegExp(`^kept 0 600 moved${pkg ? ` ${pkg}` : ''}$`, 'm').test(await run(check))) await fail('files changed before the reload');

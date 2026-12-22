@@ -19,11 +19,13 @@ import { Engine } from './engine.js';
  * @param {Function} [opts.resolve] name resolution for the guest (Kernel, linux/dns.js)
  * @param {Function} [opts.connect] connections that leave the guest (Kernel), such as relayConnector's (linux/relay.js)
  * @param {object} [opts.overlay] files kept from an earlier session, put over `fs` before the shell starts (linux/overlay.js)
+ * @param {(path: string) => void} [opts.onExecutable] each file mapped to be run, from the shell's own start on (Kernel)
  * @returns {Promise<{kernel: Kernel, engine: Engine, tty: object, done: Promise<object>, input(bytes: Uint8Array): void, resize(rows: number, cols: number): void}>}
  */
-export async function startShell({ fs, output, rows = 24, cols = 80, argv = null, wasm = true, translate = false, resolve = null, connect = null, overlay = null }) {
+export async function startShell({ fs, output, rows = 24, cols = 80, argv = null, wasm = true, translate = false, resolve = null, connect = null, overlay = null, onExecutable = null }) {
   const pool = wasm ? new MemoryPool() : null;
   const kernel = new Kernel({ fs, cwd: '/root', createMemory: pool ? (o) => pool.create(o) : undefined, translate, resolve, connect });
+  kernel.onExecutable = onExecutable;
   await overlay?.load(kernel.fs);
   argv ??= [kernel.fs.stat('/bin/bash') ? '/bin/bash' : '/bin/sh', '-l'];
   const tty = kernel.createTty(output);

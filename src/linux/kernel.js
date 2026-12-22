@@ -190,6 +190,8 @@ export class Kernel {
     this.crashes = [];
     /** Called with each crash report as it happens. */
     this.onCrash = null;
+    /** Called with the real path of each file mapped to be run: programs, their interpreters, and libraries. */
+    this.onExecutable = null;
     this.unknown = new Map(); // syscall number -> count
     this.futexWaiters = new Map();
     this.unixNames = new Map(); // abstract socket name -> listening or bound socket
@@ -322,6 +324,8 @@ export class Kernel {
       if (e instanceof Fault || e instanceof RangeError || e.errno !== undefined || e.message === 'not an ELF64 x86-64 file') throw errno(e.errno ?? E.ENOEXEC);
       throw e;
     }
+    this.onExecutable?.(exe);
+    if (image.interp) this.onExecutable?.(this.realpath(image.interp));
     // Point of no return: other threads end, the old memory goes.
     for (const t of proc.tasks) if (t !== task) this.endTask(t);
     this.dropMemory(proc.mem);
@@ -2370,6 +2374,7 @@ export class Kernel {
       if (isShared && f.writable) (shared = fileShared(f.node)).save();
       file = f.node.contents();
       name = f.path;
+      if (prot & PROT_EXEC && this.onExecutable) this.onExecutable(this.realpath(name));
     } else if (isShared) {
       shared = new SharedPages();
       name = '/dev/zero (deleted)';
