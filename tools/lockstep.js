@@ -222,7 +222,7 @@ async function main() {
 
   for (;;) {
     let insn;
-    try { insn = cpu.fetch(cpu.rip); } catch (e) { insn = null; }
+    try { insn = cpu.fetch(cpu.rip); } catch { insn = null; }
     const before = cpu.rip;
     let emuFault = null;
     if (insn && insn.map === 1 && insn.opcode === 0x05) {
