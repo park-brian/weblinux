@@ -1514,6 +1514,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.8 String compares | `pcmpistri` of bytes translated, but for ranges: glibc's `strcspn`, `strspn`, `strcmp` and `strstr` run it, and each left translated code for the interpreter. The work is one WebAssembly function that every region imports. `xchg r8, rax` too | The shell loop faster; every control byte against the interpreter, with planted bugs | done (the shell loop twice as fast; see the notes) |
 | 8.9 Compilers in the page | Node, npm, Java, PHP, Go, gcc and rustc run in Chromium from Alpine, Debian and Ubuntu images. Guest memories kept near what is used: slots of 64 MB, not 256, and growth by at most 64 MB more than needed | Each in Chromium before and after; the benchmarks no slower; CI installs PHP with `apk` in the page and runs it | done (rustc from no result in 10 minutes to 62 s; see the notes) |
 | 8.10 Go builds in the page | A process with threads gives its memory back (each thread counted as another user of it, so it never was); a decoded instruction half the size, with one shape for all; memories kept for the program that ran in each; reserved addresses not scanned; unused code removed | `go run` finishes in Chromium; a test that every memory comes back; the check modes and runtimes clean; gcc no slower | done (10 min 22 s for a first `go run`, then 8 s; see the notes) |
+| 8.11 The kernel in parts | `kernel.js` was 2,600 lines. The system calls move, unchanged, to `calls/` by kind (processes, files, events, sockets, memory, information), each a class whose methods are Kernel's; Linux's numbers and byte layouts to `abi.js`. The processes, scheduler, signals and dispatch stay | All checks clean and the benchmarks no slower; no undefined or unused name by `eslint` | done |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1728,8 +1729,7 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | Regions instantiated in it | 117,863 | 5,904 |
 | `gcc -O1` of `float.c`, runs taking turns | 17.9 to 19.0 s | 15.9 to 16.1 s |
 
-- Next: `kernel.js` is 2,600 lines and could be split by kind of system
-  call. A Go image for the page would ship with the standard library built.
+- A Go image for the page would ship with the standard library built.
 
 ### Review of the milestone 8 plan (2026-12-21)
 
@@ -1822,3 +1822,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.8 | 54 | `pcmpistri` and `xchg r8, rax` translated: the shell loop 6.7 s to 3.0 s |
 | 2026-12-22 | 8.9 | 55 | Compilers and runtimes run in the page; guest memories stay near what they use, which ends Chromium's constant garbage collection: `gcc` 59 s to 14 s, `rustc` from no result to 62 s |
 | 2026-12-22 | 8.10 | 57 | `go run` finishes in the page: processes with threads give their memory back, and each run of a program starts with the translated code of the last. Decoded instructions half the size, `gcc` a seventh faster |
+| 2026-12-22 | 8.11 | 58 | `kernel.js` split: system calls by kind in `src/linux/calls/`, moved unchanged |

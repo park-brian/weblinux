@@ -134,7 +134,7 @@ export class CPU {
         const d = this.mem.pageData(rip + n, PROT_EXEC);
         for (let i = (rip + n) & (PAGE_SIZE - 1); i < PAGE_SIZE && n < 15; i++) buf[n++] = d[i];
       }
-    } catch (e) {
+    } catch {
       if (n === 0) throw new Fault('SIGSEGV', rip, `instruction fetch from 0x${rip.toString(16)}`);
     }
     insn = decoded.get(rip);

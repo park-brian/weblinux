@@ -9,7 +9,7 @@
 // instruction boundaries must match. Mismatches are grouped by opcode so one
 // table bug shows up as one line, not thousands.
 
-import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
 import { readFileSync, readdirSync, lstatSync, openSync, readSync, closeSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
