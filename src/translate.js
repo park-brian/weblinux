@@ -37,8 +37,8 @@
 // memory back end can run translated code; with the sparse one the
 // interpreter runs everything.
 
-import { liftRegion, regionModule, lookupEntry, lookupTarget, regionKey, pcmpistri } from './x86/lift.js';
-import { EXIT, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
+import { liftRegion, regionModule, lookupEntry, lookupTarget, regionKey, pcmpistri, CHAIN } from './x86/lift.js';
+import { EXIT, R, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 import { Fault, PAGE_SIZE, PROT_EXEC, PROT_WRITE } from './memory.js';
 
 /**
@@ -67,7 +67,6 @@ const LIFTED_PER_RIP = 4;
 /** Regions kept before all are dropped and hot code is translated again: each holds some kilobytes of machine code. */
 const MAX_REGIONS = 65536;
 let compiledRegions = 0;
-const CHAIN = regionModule([]); // for its chain()
 const everyRegions = new Set(); // a WeakRef to each Regions, for flush()
 
 /** Compile the regions with a module each as one bundle, and run them from it wherever they run. Not while translated code runs. */
@@ -159,12 +158,8 @@ class Regions {
     this.slots = warm?.slots ?? 0;
     this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
-    this.imports = warm?.imports;
-    if (!warm) {
-      const m = { x87: x87Helper, pcmpistri, tab: this.table, mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup };
-      m.chain = new WebAssembly.Instance(CHAIN, { m }).exports.chain;
-      this.imports = { m };
-    }
+    const chain = () => new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports.chain;
+    this.imports = warm?.imports ?? { m: { x87: x87Helper, pcmpistri, chain: chain(), mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
     this.instances = warm?.instances ?? new Map(); // bundle -> its functions here
     this.run = new Map(); // block rip -> the region that runs it: { fn, entry, blocks, checked (runs from each block), slot, owner }
     this.pages = new Map(); // page -> regions with a block on it (some since dropped), for drop()
@@ -436,7 +431,7 @@ export class Translator {
       // The region check runs one region at a time: it leaves the lookup cache empty.
       const { region: r, block } = to;
       if (!this.check) regions.link(dv, rip, r, block);
-      const ret = r.checked[block] < this.check ? this.compare(cpu, mem, dv, off, r, block) : r.fn(off, 0, budget - n, block);
+      const ret = r.checked[block] < this.check ? this.compare(cpu, mem, dv, off, r, block) : call(r.fn, dv, off, budget - n, block);
       n += ret >>> 2;
       if ((ret & 3) !== EXIT.NEXT || n >= budget || !(to = this.region(cpu, regions, rip = recordRip(dv, off)))) break;
     }
@@ -514,6 +509,20 @@ export class Translator {
       }
     }
     return ret;
+  }
+}
+
+/**
+ * Run a chain of regions from `fn`. Should the stack run out as one hands
+ * over to the next, the record holds all there is to go on from: the slice
+ * ends there, taken to have run its budget. Inside a region it is an error.
+ */
+function call(fn, dv, off, budget, block) {
+  try {
+    return fn(off, 0, budget, block);
+  } catch (e) {
+    if (!(e instanceof RangeError) || dv.getUint32(off + R.STATUS, true) === EXIT.RUNNING) throw e;
+    return (budget << 2) | EXIT.NEXT;
   }
 }
 

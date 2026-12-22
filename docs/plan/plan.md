@@ -1519,6 +1519,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.13 A Node image | `test/images/node.Dockerfile`: Node 22 and npm on Alpine, with translations of `node`, `fetch` and npm commands; and what it showed broken: npm crashed, and `fetch` failed | CI fetches from a server in Node in Chromium; a test of how a new process's strings are laid out | done (see the notes) |
 | 8.14 Faster npm | What an npm command's time goes to once translated: instructions left to the interpreter (`cmpxchg`, `xadd`, `ret imm16`, `cld`, `shufps`), blocks found by comparing, and a module for every region. Saved translations share modules | npm commands a third faster in Chromium; every case the same, with the region check | done (see the notes) |
 | 8.15 Regions past 16,000 | Regions translated in the page move into shared modules, a thousand at a time, so a visit no longer drops every translation at 16,384 modules, V8's limit being near | A test of a thousand regions lifted one by one; `npm ls` over and over in Chromium without saved translations | done (see the notes) |
+| 8.16 Out of stack | The live page stopped with `Maximum call stack size exceeded` where one region hands over to the next, in a module of 11 saved regions. The hand-over is a module of its own again, as before 8.14, and running out of stack there ends the time slice instead of the shell | A test of a chain that runs out of stack; not reproduced in Chromium 159 on x86-64 | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1819,6 +1820,21 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - The Node compile cache of npm's own modules gives only 6% in Chromium, so it
   stays out of the image.
 
+### Notes from step 8.16 (2026-12-22)
+
+- The report: `RangeError` at the `return_call_indirect` of `chain()` in a
+  module whose offsets are those of exactly 11 regions, with nothing but
+  `enter()` below it. Tail calls should not use stack.
+- Not reproduced in Chromium 159 on x86-64: rings of regions in one, two and
+  three modules, 6 s each, with small stacks and with each of V8's compilers
+  alone; the shell, `node` and npm with a stack of 120 KB.
+- What step 8.14 changed there: `chain()` and the regions it calls were in
+  one instance, where V8 inlines the usual targets of an indirect call. That
+  is a guess at the cause. The hand-over is now where it was before.
+- A region marks the record while it runs, so `enter()` knows whether an
+  overflow came between two regions. Then the record is complete and the
+  shell goes on; inside one it still stops with the error.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1915,3 +1931,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.13 | 60 | A Node image for the page; npm no longer crashes when it renames its process, and `fetch` works |
 | 2026-12-22 | 8.14 | 61 | npm a third faster in the page: saved translations share modules, blocks branch straight to each other, and the instructions that kept leaving translated code are lifted |
 | 2026-12-22 | 8.15 | 62 | A long visit keeps its translations: past 16,000 regions they were all dropped, and npm slowed four times over, crashed or froze |
+| 2026-12-22 | 8.16 | 63 | The page no longer stops when Chrome runs out of stack between two translated regions, as it did for a user after 8.14 |

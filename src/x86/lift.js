@@ -143,6 +143,7 @@ export function liftRegion(entry, fetch, seen = () => false) {
   for (let n = 0; n < 16; n++) if (used & (1 << n)) regs.push(n);
   for (const n of regs) c.localGet(REC).mem('i64_load', R.GPR + 8 * n).localSet(G(n));
   c.localGet(REC).mem('i32_load', R.FLAGS).localSet(F);
+  c.localGet(REC).i32Const(EXIT.RUNNING).mem('i32_store', R.STATUS);
   // SPAN = min(hi, BIAS + memory bytes) - lo
   c.globalGet(1).memorySize().op(OP.i64_extend_i32_u).i64Const(16).op(OP.i64_shl).i64Const(BIAS).op(OP.i64_add).localTee(T)
     .globalGet(1).localGet(T).op(OP.i64_lt_u).op(OP.select).globalGet(0).op(OP.i64_sub).localSet(SPAN);
@@ -388,28 +389,32 @@ const X87_FN = 0, PCMPISTRI_FN = 1, CHAIN_FN = 2, CHECK_FN = 3, FLAGS_FN = 4;
 const RUN = [['i32', 'i32', 'i32', 'i32'], ['i32']];
 
 /**
- * A module without its regions yet. A region tail-calls the next one through
- * chain(rec, done, budget, target), which calls the region a lookupTarget
- * names, at its block, from the table of regions. A module of many regions
- * (`shared`) has the table and chain itself. One with a single region imports
- * chain from such a module: every instance with the table holds its own copy
- * of it (V8's dispatch table), resized as the table grows, so with thousands
- * of them memory would grow with regions times table size.
+ * A module whose chain(rec, done, budget, target) tail-calls the region a
+ * lookupTarget names, at its block, from the table `m.tab`. Regions import it
+ * (step 8.16), though one with the table itself is a tenth faster for npm:
+ * Chrome then ran out of stack at this call for one user, which has not been
+ * reproduced; from here V8 cannot inline the regions it calls, and only one
+ * instance holds a copy of the table (V8's dispatch table), resized as it grows.
  */
-function emptyModule(shared) {
+export const CHAIN = (() => {
   const m = new Module(), run = m.type(...RUN);
+  m.importTable('m', 'tab', { elem: 'funcref', min: 1 });
+  m.export('chain', 'func', m.func(run, [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).i32Const(MAX_BLOCKS - 1).op(OP.i32_and)
+    .localGet(3).i32Const(MAX_BLOCKS).op(OP.i32_div_u).i32Const(1).op(OP.i32_sub).returnCallIndirect(run)));
+  return new WebAssembly.Module(m.bytes());
+})();
+
+/** The module regionModule() gives its regions: built once. */
+const REGIONS = (() => {
+  const m = new Module();
   m.importFunc('m', 'x87', m.type(['f64', 'f64', 'i32'], ['i32']));
   m.importFunc('m', 'pcmpistri', m.type(['v128', 'v128', 'i32'], ['i32']));
+  m.importFunc('m', 'chain', m.type(...RUN));
   m.importMemory('m', 'mem', { min: 1, max: 65535 });
   m.importGlobal('m', 'lo', 'i64');
   m.importGlobal('m', 'hi', 'i64');
   m.importGlobal('m', 'marks', 'i32');
   m.importGlobal('m', 'lookup', 'i32');
-  if (shared) {
-    m.importTable('m', 'tab', { elem: 'funcref', min: 1 });
-    m.func(run, [], (c) => c.localGet(0).localGet(1).localGet(2).localGet(3).i32Const(MAX_BLOCKS - 1).op(OP.i32_and)
-      .localGet(3).i32Const(MAX_BLOCKS).op(OP.i32_div_u).i32Const(1).op(OP.i32_sub).returnCallIndirect(run));
-  } else m.importFunc('m', 'chain', run);
   // check(addr, span, size, need) for Lifter.check: 0 if [addr, addr + size)
   // is in range and its pages allow the access `need` (READABLE or WRITABLE),
   // else the exit status, FAULT or FALLBACK.
@@ -427,25 +432,22 @@ function emptyModule(shared) {
   });
   m.func(m.type(['i32', 'i64', 'i64', 'i64', 'i32'], ['i32']), ['i64', 'i32'], flagsBody());
   return m;
-}
-// Built once, and given each module's regions in turn.
-const SHARED = emptyModule(true), ALONE = emptyModule(false);
+})();
+const HELPERS = REGIONS.funcs.length;
 
 /**
  * The module of the regions with these bodies (liftRegion), the i-th
  * exported as `i`: run(rec, done, budget, block). It imports functions
- * `m.x87` (x87Helper in translate.js) and `m.pcmpistri`, memory `m.mem`, i64
- * globals `m.lo` and `m.hi` (the address range), and i32 globals `m.marks`
- * (the byte offset of lo's page in the permission table) and `m.lookup` (the
- * lookup cache's byte offset); with one region `m.chain`, else table `m.tab`,
- * and then it exports `chain`.
+ * `m.x87` (x87Helper in translate.js), `m.pcmpistri` and `m.chain` (CHAIN),
+ * memory `m.mem`, i64 globals `m.lo` and `m.hi` (the address range), and i32
+ * globals `m.marks` (the byte offset of lo's page in the permission table)
+ * and `m.lookup` (the lookup cache's byte offset).
  */
 export function regionModule(bodies) {
-  const shared = bodies.length !== 1, m = shared ? SHARED : ALONE;
-  m.funcs.length = FLAGS_FN + 1 - (shared ? CHAIN_FN : CHECK_FN); // those not imported
+  const m = REGIONS;
+  m.funcs.length = HELPERS;
   m.counts.func = FLAGS_FN + 1;
   m.exports = [];
-  if (shared) m.export('chain', 'func', CHAIN_FN);
   bodies.forEach((b, i) => m.export(`${i}`, 'func', m.define(m.type(...RUN), b)));
   return new WebAssembly.Module(m.bytes());
 }

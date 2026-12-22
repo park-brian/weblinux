@@ -26,6 +26,7 @@ export const EXIT = {
   NEXT: 0,      // ran to the end of a region; rip is the next instruction
   FALLBACK: 1,  // stopped before an instruction the interpreter must run (a jump out of user space)
   FAULT: 2,     // stopped before an instruction whose memory access may fault; the interpreter runs it
+  RUNNING: 3,   // in a region, so the rest of the record is not up to date
 };
 
 /**
