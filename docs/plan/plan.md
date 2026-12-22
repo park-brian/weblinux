@@ -1536,6 +1536,15 @@ next step:
   dispatch compares the next `rip` with each target as a 64-bit constant,
   and a block ending in a return or an indirect jump with all 16 of the
   region's blocks. That is the next thing to shrink, with the exits.
+- Measured, then left alone (2026-12-22): of the Python run's 9.5 MB of
+  function bodies, the dispatch after blocks is 2.0 MB (41 bytes after a
+  block that ends in a direct branch, 220 after one that ends in a return
+  or an indirect jump), the exit 0.64 MB and the entry 0.31 MB. Skipping
+  the compare for a direct branch's last target saved 1.5 percent; one
+  shared search for indirect branches, as selects at the top of the loop,
+  3 percent more, but it runs all 16 compares where the chain stops at the
+  first match. Neither changed the run time measurably, so neither was
+  kept. Code is now mostly the blocks' own (39 bytes an instruction).
 
 ### Review of the milestone 8 plan (2026-12-21)
 
