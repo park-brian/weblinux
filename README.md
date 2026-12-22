@@ -43,6 +43,8 @@ node tools/verify-run.js --translate test/cases.json  # the same with hot blocks
 node tools/verify-run.js --translate --check test/cases.json  # and each region compared with the interpreter
 node tools/verify-run.js --translate --check --threshold 2 test/cases.json  # with nearly every block lifted
 node tools/verify-run.js --translate --memory pool test/distro.json  # Python, git and perl from the host's distribution
+node tools/verify-run.js --translate --memory pool test/runtimes.json    # Go, Java, Rust, Node and PHP programs
+node tools/verify-run.js --translate --memory wasm test/compilers.json   # gcc, g++, rustc and go build (minutes)
 node tools/lockstep.js -x build/programs/arith    # first instruction whose result differs from the CPU
 node tools/bench.js                               # instructions per second, interpreted and translated
 ```

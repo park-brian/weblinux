@@ -36,7 +36,7 @@ jobs:
         run: node tools/verify-run.js --translate --memory pool test/distro.json
       - name: Names, HTTPS and git through the kernel's DNS server and the runner's network
         run: node tools/verify-run.js --async --translate --memory pool test/network.json
-      - name: Go and Java (the runner's toolchains), translated, with the region check
+      - name: Programs in Go, Java, Rust, JavaScript (Node) and PHP (the runner's toolchains), translated, with the region check
         run: |
           go version && java -version 2>&1 | head -1
           node tools/verify-run.js --translate --check --memory pool test/runtimes.json
@@ -75,6 +75,23 @@ jobs:
         run: node tools/browser-run.js test/cases.json
       - name: The bulk cases in Chromium, translated
         run: node tools/browser-run.js --translate test/cases.json
+
+  # The runner's compilers run in the guest, and what they build too. Billions
+  # of instructions, so apart from the rest; each process has a memory of its
+  # own, as the few small ones of `--memory pool` would be swapped all the time.
+  compilers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install musl
+        run: (sudo apt-get update -q || true) && sudo apt-get install -y -q musl-tools
+      - name: Build the runtime programs
+        run: ./tools/build-test-programs.sh
+      - name: gcc, g++, rustc and go build, translated
+        run: node tools/verify-run.js --translate --memory wasm test/compilers.json
 
   # The distribution cases run from Alpine and Debian images with Python,
   # git and perl (test/images), against the same images in Docker.

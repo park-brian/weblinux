@@ -1,5 +1,8 @@
 [
   {"name": "go goroutines", "argv": ["../build/runtimes/goroutines"]},
   {"name": "java -version", "argv": ["/usr/bin/java", "-version"], "maxInstructions": 600000000},
-  {"name": "java hello", "argv": ["/usr/bin/java", "-cp", ".", "Hello"], "cwd": "../build/runtimes", "maxInstructions": 600000000}
+  {"name": "java hello", "argv": ["/usr/bin/java", "-cp", ".", "Hello"], "cwd": "../build/runtimes", "maxInstructions": 600000000},
+  {"name": "rust threads and panic", "argv": ["../build/runtimes/threads-rs"]},
+  {"name": "node", "argv": ["../build/runtimes/node", "../../test/programs/runtime.cjs"], "cwd": "../build/runtimes", "maxInstructions": 20000000000},
+  {"name": "php", "argv": ["/usr/bin/php", "-r", "$w = array_count_values(['b', 'a', 'b']); ksort($w); echo json_encode($w), hash('crc32b', 'x'), preg_replace('/a(.)/', '$1', 'abab'), \"\\n\"; try { intdiv(1, 0); } catch (Error $e) { echo $e->getMessage(), \"\\n\"; }"], "cwd": "../build/runtimes", "maxInstructions": 20000000000}
 ]

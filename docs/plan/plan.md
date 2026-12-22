@@ -1439,6 +1439,7 @@ Milestone 6, split after a survey of real programs (notes below):
 | 6.7 x86-64-v2 | SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT in the interpreter (then the lifter for the hot ones), advertised by CPUID; AVX stays unadvertised, and CPUID and XGETBV agree on it. Programs built for newer distribution baselines run | Lockstep vectors for every new form; BusyBox 1.37 (the page crash) runs | done |
 | 6.8 Go and Java | What their runtimes need: reservations (large inaccessible mappings that do not grow the memory), `sigaltstack`, `tgkill`, `sched_*`, `madvise` forms, and whatever else the survey finds | A Go program with goroutines and a channel; `java -version` and a Java hello world start and finish | done |
 | 6.9 Checked code | The checked variant: translated loads and stores check page permissions (with check elimination where a block proves an access safe), and stores to writable code pages are checked, so JIT compilers and programs that rely on SIGSEGV work translated | Region check clean with permission faults; a JIT test program and a guard-page test translated | done |
+| 6.10 Toolchains | Language runtimes and compilers from the host run against native: Node, Bun, PHP, Ruby, Rust, gcc, g++, clang, rustc, `go build`, javac, cmake | `test/runtimes.json` and `test/compilers.json` in CI | done (see the notes) |
 
 Milestone 7, split after milestone 6 (review below):
 
@@ -1450,6 +1451,33 @@ Milestone 7, split after milestone 6 (review below):
 | 7.4 Persistent overlay | What the session changed in an image's files (contents, new and removed entries, renames, metadata) is kept in origin-private storage, written while the shell waits, and put back over the image after a reload; `?reset=1` forgets it | The browser check writes, moves, removes and changes files, reloads, and sees the changes; a reset clears them | done |
 | 7.5 Package installation | What `apk add` and `apt-get install` need on top of 7.1 to 7.4, found by running them | `apk add` of a small package in the browser check through the relay, and in the Alpine image in CI; then the milestone's check (spec) | done |
 | 7.6 Distribution images in the page | The Pages workflow builds the Alpine and Debian images beside BusyBox's, and the page offers them; package installation there needs a relay, which `?relay=` points at, such as the development server's on the visitor's machine | The browser check boots each image from the assembled site; CI installs a package in Alpine's through the relay | done |
+
+### Notes from step 6.10 (2026-12-22)
+
+What stood in the way, found by running about 40 commands against native:
+
+- lld links executables that are not position independent (Node's, Bun's) at
+  2 MB, 64 KB below the runtime area's end, so loading one overwrote part
+  of the permission table. The runtime area now ends at 2 MB.
+- An executable too large for its slot was written past the slot's end, over
+  another process's memory, before it failed. It is now checked first, and
+  loaded in a memory of its own; with no memory left, `exec` and a process
+  that outgrows its slot share the least crowded one.
+- V8 aborts, and the tab with it, at about 32,000 compiled modules, as each
+  takes two of the 65,530 memory mappings Linux gives a process. rustc,
+  g++, javac and tsc all got there. Past 16,384 every module is dropped and hot code
+  is translated again. Several regions to a module would raise the limit
+  and is the next step if the retranslation shows in a profile.
+- Missing: `mov` with an absolute address (V8's generated code), `rcpps`
+  and `rsqrtps` (Java's logarithm), `fallocate` (the Go linker).
+- Compilers are slow, as they are nearly all warm-up: about 10 million
+  instructions a second. A small C file takes about half a minute, Rust 2.5
+  minutes and C++ 5 (measured with other work on the machine).
+- Node's `fetch`, and `import` of `node:http`, need
+  `NODE_OPTIONS=--disable-wasm-trap-handler`: V8 otherwise reserves about
+  10 GB for each WebAssembly memory, and a guest has 4 GB. Node fails the
+  same way natively under `ulimit -v`. It is not a default because older
+  versions refuse to start with an option they do not know.
 
 ## Milestone 8: large programs
 
@@ -1652,3 +1680,4 @@ largest):
 | 2026-12-21 | 8.2 | 46 | The Python benchmark in `tools/bench.js` and CI, and every workload's time against native: `fib(30)` 59 times native cold; the lift threshold stays at 100; the spec's Python target revised |
 | 2026-12-21 | 8.4 | 48 | Memory checks out of line in one function per module: 85 to 66 bytes of WebAssembly an instruction, run time unchanged |
 | 2026-12-22 | 8.5 | 49 | An image's translations fetched per program as it first runs; Alpine and Debian ship Python's, git's and the package manager's, and a visit that runs only the shell fetches 1.6 to 2.7 MB of them |
+| 2026-12-22 | 6.10 | PRNUM | Node, Bun, PHP, Ruby, Rust, gcc, g++, rustc and `go build` match native; compiled modules are limited, which kept large compilers from crashing the engine |
