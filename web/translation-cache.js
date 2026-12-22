@@ -13,11 +13,12 @@
 // still used only where memory holds the bytes it was lifted from.
 //
 // Records: u32 header length, the header (JSON: rip, blocks, stops, the
-// length of each block's bytes, the module's length), each block's bytes,
-// the module. A record cut short at the end is dropped. Appends are
+// length of each block's bytes, the function's length), each block's bytes,
+// the function's body. A record cut short at the end is dropped. Appends are
 // serialized across tabs with a Web Lock.
 
 import { preload, TRANSLATOR_FILES } from '../src/translate.js';
+import { concat } from '../src/wasm/encode.js';
 
 const LOCK = 'weblinux-translations';
 const MAX_BYTES = 64 << 20; // past this the file starts over
@@ -42,7 +43,7 @@ async function fetchSource(f) {
 /** Preload the records in `data`; returns how many. */
 function preloadAll(data) {
   const records = decode(data);
-  for (const r of records) preload(r);
+  preload(records);
   return records.length;
 }
 
@@ -121,11 +122,11 @@ export async function openTranslationCache(version) {
 }
 
 /** A region as onLift gives it, as a record. */
-export function encode({ rip, bytes, blocks, code, stops }) {
-  const header = new TextEncoder().encode(JSON.stringify({ rip, blocks, stops, code: code.map((c) => c.length), wasm: bytes.length }));
+export function encode({ rip, body, blocks, code, stops }) {
+  const header = new TextEncoder().encode(JSON.stringify({ rip, blocks, stops, code: code.map((c) => c.length), wasm: body.length }));
   const prefix = new Uint8Array(4);
   new DataView(prefix.buffer).setUint32(0, header.length, true);
-  return concat([prefix, header, ...code, bytes]);
+  return concat([prefix, header, ...code, body]);
 }
 
 /** The records in `data` (as encode() was given them), up to the first one cut short. */
@@ -141,15 +142,8 @@ export function decode(data) {
     const end = at + h.code.reduce((a, b) => a + b, 0) + h.wasm;
     if (end > data.length) break;
     const code = h.code.map((len) => data.slice(at, at += len));
-    out.push({ rip: h.rip, blocks: h.blocks, stops: h.stops, code, bytes: data.slice(at, end) });
+    out.push({ rip: h.rip, blocks: h.blocks, stops: h.stops, code, body: data.slice(at, end) });
     off = end;
   }
-  return out;
-}
-
-function concat(parts) {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
   return out;
 }

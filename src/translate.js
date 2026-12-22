@@ -8,6 +8,9 @@
 // addresses are baked in), and instantiated per address space on its
 // WebAssembly memory.
 //
+// Regions made in an earlier visit, or with the image (preload), are compiled
+// by the hundred into one module (step 8.14); one lifted here has its own.
+//
 // Control may enter a region at any of its blocks (step 8.7), so a block is
 // not counted, nor lifted again as an entry of its own, where a region
 // already has it.
@@ -34,16 +37,22 @@
 // memory back end can run translated code; with the sparse one the
 // interpreter runs everything.
 
-import { liftRegion, lookupEntry, lookupTarget, regionKey, pcmpistri, CHAIN } from './x86/lift.js';
+import { liftRegion, regionModule, lookupEntry, lookupTarget, regionKey, pcmpistri } from './x86/lift.js';
 import { EXIT, RUNTIME, recordOffset, recordRip, writeRegisters, readRegisters } from './x86/record.js';
 import { Fault, PAGE_SIZE, PROT_EXEC, PROT_WRITE } from './memory.js';
 
 /**
- * Modules by key, shared by every address space and translator; a preloaded
- * region's module is kept as its bytes until it is first instantiated, and
- * as null if they do not compile.
+ * Where each region's function is, by key, shared by every address space and
+ * translator: { bundle, index }. A bundle is the regions of one module: their
+ * function bodies until one is first run, then the module, null if it does
+ * not compile. A region lifted here is a bundle of its own; preloaded ones
+ * share theirs (step 8.14), because control passing between modules costs
+ * many times what it does inside one when they are thousands: each has its
+ * own instance, and code on pages of its own.
  */
 const modules = new Map();
+/** The most preloaded regions in one bundle: V8 compiles each function when it first runs, but decodes them all at once. */
+const BUNDLE = 512;
 /** Lifted regions by the rip of each of their blocks, shared likewise: [{ rip, key, blocks, code (each block's bytes), stops (rips) }]. */
 const lifted = new Map();
 const LIFTED_PER_RIP = 4;
@@ -56,16 +65,17 @@ const LIFTED_PER_RIP = 4;
  */
 const MAX_MODULES = 16384;
 let compiledModules = 0;
+const CHAIN = regionModule([]); // for its chain()
 const everyRegions = new Set(); // a WeakRef to each Regions, for flush()
 
-function compile(bytes) {
+function compile(bodies) {
   compiledModules++;
-  return new WebAssembly.Module(bytes);
+  return regionModule(bodies);
 }
 
 /** Drop every compiled module and what refers to one. Preloaded regions not compiled yet stay. Not while translated code runs. */
 function flush() {
-  for (const [key, m] of modules) if (!(m instanceof Uint8Array)) modules.delete(key);
+  for (const [key, m] of modules) if (m.bundle.module !== undefined) modules.delete(key);
   for (const [rip, list] of lifted) {
     const left = list.filter((e) => modules.has(e.key));
     if (left.length) lifted.set(rip, left); else lifted.delete(rip);
@@ -77,14 +87,16 @@ function flush() {
   compiledModules = 0;
 }
 
-/** The module of region `key`, or null if there is none. */
+/** Where region `key`'s function is, its bundle compiled, or null if there is none. */
 function compiled(key) {
-  let m = modules.get(key) ?? null;
-  if (m instanceof Uint8Array) {
-    try { m = compile(m); } catch { m = null; }
-    modules.set(key, m);
+  const m = modules.get(key);
+  if (!m) return null;
+  const { bundle } = m;
+  if (bundle.module === undefined) {
+    try { bundle.module = compile(bundle.bodies); } catch { bundle.module = null; }
+    bundle.bodies = null;
   }
-  return m;
+  return bundle.module && m;
 }
 
 /** Keep lifted region `e` ({ rip, key, blocks, code, stops }) for any address space to take. */
@@ -97,15 +109,19 @@ function keep(e) {
 }
 
 /**
- * A region lifted elsewhere, as `onLift` gave it (web/translation-cache.js):
- * kept as if lifted here, and compiled from `bytes` when an address space
- * first takes it.
+ * Regions lifted elsewhere, as `onLift` gave them (web/translation-cache.js):
+ * kept as if lifted here, and compiled, with those near them in the list,
+ * when an address space first takes one.
  */
-export function preload({ rip, bytes, blocks, code, stops }) {
-  const key = regionKey(blocks, code);
-  if (modules.has(key)) return;
-  modules.set(key, bytes);
-  keep({ rip, key, blocks, code, stops });
+export function preload(regions) {
+  let bundle = null;
+  for (const { rip, body, blocks, code, stops } of regions) {
+    const key = regionKey(blocks, code);
+    if (modules.has(key)) continue;
+    if (!bundle || bundle.bodies.length === BUNDLE) bundle = { bodies: [], module: undefined };
+    modules.set(key, { bundle, index: bundle.bodies.push(body) - 1 });
+    keep({ rip, key, blocks, code, stops });
+  }
 }
 
 /** The modules a region's code depends on, from src/: a change to any makes earlier translations stale. */
@@ -133,8 +149,13 @@ class Regions {
     this.slots = warm?.slots ?? 0;
     this.kept = warm ? new Map([...warm.kept, ...warm.run]) : new Map();
     this.lookup = mem.runtimeArea().base + RUNTIME.LOOKUP;
-    const { chain } = new WebAssembly.Instance(CHAIN, { m: { tab: this.table } }).exports;
-    this.imports = { m: { x87: x87Helper, chain, pcmpistri, mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup } };
+    this.imports = warm?.imports;
+    if (!warm) {
+      const m = { x87: x87Helper, pcmpistri, tab: this.table, mem: mem.space.wasm, lo: BigInt(mem.layout.floor), hi: BigInt(mem.layout.limit), marks: mem.marksBase(), lookup: this.lookup };
+      m.chain = new WebAssembly.Instance(CHAIN, { m }).exports.chain;
+      this.imports = { m };
+    }
+    this.instances = warm?.instances ?? new Map(); // bundle -> its functions here
     this.run = new Map(); // block rip -> the region that runs it: { fn, entry, blocks, checked (runs from each block), slot, owner }
     this.pages = new Map(); // page -> regions with a block on it (some since dropped), for drop()
     this.lo = Infinity;     // [lo, hi) holds every block of `run`, so drop() skips other ranges at once
@@ -149,7 +170,7 @@ class Regions {
   /** Forget every region, and every run counted, as in a new address space. */
   clear() {
     for (const map of [this.run, this.kept]) for (const r of map.values()) { r.owner = null; r.fn = null; } // instructions may still point at it
-    for (const map of [this.run, this.kept, this.pages, this.hits]) map.clear();
+    for (const map of [this.run, this.kept, this.pages, this.hits, this.instances]) map.clear();
     for (let i = 0; i < this.slots; i++) this.table.set(i, null);
     this.slots = 0;
     this.lo = Infinity;
@@ -163,6 +184,13 @@ class Regions {
     r.slot = this.slots++;
     this.table.set(r.slot, r.fn);
     this.own(r);
+  }
+
+  /** The functions of a bundle's regions here. */
+  functions(bundle) {
+    let fns = this.instances.get(bundle);
+    if (!fns) this.instances.set(bundle, fns = new WebAssembly.Instance(bundle.module, this.imports).exports);
+    return fns;
   }
 
   /** Region r, which has a table slot, runs here: every block of it that no other region here has. */
@@ -228,8 +256,8 @@ export class Translator {
    *   compiling and instantiating a block costs about as much as interpreting it a few hundred
    *   times, so a short-lived block is better left to the interpreter (tools/bench.js, browser-shell.js)
    * @param {number} [opts.check] entries of each region also run in the interpreter and compared (the region check)
-   * @param {(e: {rip: number, bytes: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[], file: string}) => void} [opts.onLift]
-   *   called with each region compiled for the first time, and the module's bytes, to keep for preload();
+   * @param {(e: {rip: number, body: Uint8Array, blocks: object[], code: Uint8Array[], stops: number[], file: string}) => void} [opts.onLift]
+   *   called with each region compiled for the first time, and its function's body, to keep for preload();
    *   `file` names the mapping its entry is in (the program's or a library's path, or '')
    * @param {number} [opts.maxModules] compiled modules kept, by every translator, before all are dropped
    */
@@ -337,14 +365,14 @@ export class Translator {
     const region = liftRegion(rip, fetch, (at) => regions.hits.get(at) > 0);
     // The interpreter runs an instruction a block stopped before; a block starts after it.
     for (const stop of region?.stops ?? []) stop.insn.blockEnd = true;
-    if (!region?.bytes) { insn.failed = true; this.stats.failed++; return null; }
+    if (!region?.body) { insn.failed = true; this.stats.failed++; return null; }
     const { blocks } = region;
     const e = { rip, key: region.key, blocks, code: blocks.map((b) => regions.mem.readBytes(b.rip, b.len)), stops: region.stops.map((s) => s.rip) };
     if (!compiled(e.key)) {
-      modules.set(e.key, compile(region.bytes));
+      modules.set(e.key, { bundle: { bodies: null, module: compile([region.body]) }, index: 0 });
       this.stats.compiled++;
       keep(e);
-      this.onLift?.({ rip, bytes: region.bytes, blocks, code: e.code, stops: e.stops, file: regions.mem.vmaAt(rip)?.name ?? '' });
+      this.onLift?.({ rip, body: region.body, blocks, code: e.code, stops: e.stops, file: regions.mem.vmaAt(rip)?.name ?? '' });
     }
     this.stats.lifted++;
     return e;
@@ -352,7 +380,8 @@ export class Translator {
 
   /** Region `e` (a lifted entry) instantiated in this address space. */
   instantiate(regions, e) {
-    const r = { fn: new WebAssembly.Instance(compiled(e.key), regions.imports).exports.run, entry: e, blocks: e.blocks, checked: e.blocks.map(() => 0), slot: -1, owner: null };
+    const { bundle, index } = compiled(e.key);
+    const r = { fn: regions.functions(bundle)[index], entry: e, blocks: e.blocks, checked: e.blocks.map(() => 0), slot: -1, owner: null };
     regions.add(r);
     return r;
   }
