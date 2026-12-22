@@ -1,0 +1,7 @@
+echo hello; ls -la /bin /etc | wc -l; head -2 /etc/os-release
+seq 3000 | sort -r | uniq | wc -l; seq 3000 | awk '{ s += $1 } END { print s }'; seq 20000 | gzip | gunzip | md5sum
+find / -xdev -type f 2>/dev/null | wc -l; i=0; while [ $i -lt 300 ]; do i=$((i+1)); done; echo $i
+node -e 'console.log(6 * 7)'
+cd /tmp; echo 'import { readdirSync } from "node:fs"; import { createHash } from "node:crypto"; const s = await Promise.all([1, 2].map(async (n) => n * 2)); console.log(JSON.stringify(s), readdirSync("/").length, createHash("sha256").update("a").digest("hex"))' > a.mjs; node a.mjs
+mkdir -p p && cd p && npm init -y > /dev/null && npm --version && npm ls; cd /
+node -e 'require("http").createServer((q, r) => r.end("hi")).listen(8080, async () => { console.log(await (await fetch("http://127.0.0.1:8080")).text()); process.exit(); })'

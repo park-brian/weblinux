@@ -14,6 +14,13 @@ for (const [name, createMemory] of [['sparse', undefined], ['wasm', () => new Wa
   assert.equal(new TextDecoder().decode(r.stdout), 'hello from /bin/hello with 2 args\narg 1: x\n');
 });
 
+test('arguments and then the environment lie in order without gaps, for programs that write a title over them', { skip: !existsSync(hello) && 'run tools/build-test-programs.sh first' }, () => {
+  const k = new Kernel({ fs: new MemFS({ '/bin/hello': new Uint8Array(readFileSync(hello)) }) });
+  k.spawn({ path: '/bin/hello', argv: ['hello', 'one', 'two'], env: ['A=1', 'B=2'] });
+  const first = Number(k.readU64(Number(k.cpu.r[4]) + 8)); // argv[0], past argc at rsp
+  assert.equal(new TextDecoder().decode(k.mem.readBytes(first, 22)), 'hello\0one\0two\0A=1\0B=2\0');
+});
+
 test('src/ is isomorphic: no Node built-ins', () => {
   const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(new URL(d.name + '/', dir)) : [new URL(d.name, dir)]));
   for (const file of walk(new URL('../src/', import.meta.url))) {

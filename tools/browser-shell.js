@@ -133,6 +133,7 @@ const speed = await page.evaluate(() => document.getElementById('speed')?.textCo
 // program's as it first runs.
 const PRINT_42 = {
   python3: "python3 -c 'print(6 * 7)'",
+  node: `node -e 'require("http").createServer((q, r) => r.end("42")).listen(8080, async () => { console.log(await (await fetch("http://127.0.0.1:8080")).text()); process.exit(); })'`,
   go: `printf 'package main\\nimport "fmt"\\nfunc main() { fmt.Println(6 * 7) }\\n' > /tmp/a.go; go run /tmp/a.go`,
 };
 let cache = '';
@@ -142,7 +143,7 @@ if (!crossOrigin) {
   if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
   const translated = !args.includes('--interpret');
   const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
-  // An image's translations for a program come with its first run: Python's or Go's, in an image with either.
+  // An image's translations for a program come with its first run: Python's, Node's or Go's, in an image with one.
   for (const [program, command] of prebuilt && translated ? Object.entries(PRINT_42) : []) {
     if (!new RegExp(`^/\\S*/${program}$`, 'm').test(await run(`command -v ${program}`))) continue;
     const had = (await stats()).prebuilt, end = Date.now() + 15000;
@@ -155,8 +156,11 @@ if (!crossOrigin) {
   await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/profile');
   const check = 'echo $(cat /root/kept/file 2>/dev/null) $(ls /etc | grep -cx -e motd -e shells) $(stat -c %a /etc/profile) $(test -s /root/kept/motd && echo moved)' + (pkg ? ` $(${pkg} --version > /dev/null && echo ${pkg})` : '');
   const end = Date.now() + 15000;
-  let m;
-  while (!((m = await stats()) && m.stored > was && (!translated || (m.saved >= m.lifted && (m.prebuilt || !prebuilt))))) {
+  // Changes are written every two seconds, if there are any: a count that has
+  // stood longer covers this command's, not only what a write already under way had.
+  let m, stored = was, since = 0;
+  while (!((m = await stats()) && m.stored > was && m.stored === stored && Date.now() - since > 3000 && (!translated || (m.saved >= m.lifted && (m.prebuilt || !prebuilt))))) {
+    if (m && m.stored !== stored) { stored = m.stored; since = Date.now(); }
     if (Date.now() > end) await fail(`files or translations not kept: ${JSON.stringify(m)}`);
     await page.waitForTimeout(100);
   }
