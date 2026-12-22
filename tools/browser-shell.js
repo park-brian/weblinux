@@ -165,8 +165,9 @@ if (!crossOrigin) {
     while (!(m = await stats())) await page.waitForTimeout(100);
     // A region takes in the blocks that have run when it is lifted, which
     // depends on how typing interleaves with the shell, so a reload may lift
-    // a few regions the first session made differently: a few, not most.
-    if (m.cached < first.saved || m.lifted > Math.max(first.lifted / 4, 20)) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
+    // a few regions the first session made differently: up to 34 in CI, where
+    // a start with nothing kept lifts over 300.
+    if (m.cached < first.saved || m.lifted > Math.max(first.lifted / 4, 50)) await fail(`after a reload: ${JSON.stringify(m)}, before: ${JSON.stringify(first)}`);
     cache = `; ${first.prebuilt} translations from the image${cache}, ${first.lifted} lifted, all kept for the reload, which lifted ${m.lifted} (prompt after ${again} ms)`;
   }
   await page.click('#term');
