@@ -107,7 +107,7 @@ export function loadProgram({ mem, cpu, kernel, proc, bytes, path, argv, env }) 
   const envPtrs = pushAll(env);
   const argPtrs = pushAll(argv);
   const platform = pushStr('x86_64');
-  const random = pushBytes(Uint8Array.from({ length: 16 }, () => kernel.random32() & 0xff));
+  const random = pushBytes(kernel.randomBytes(16));
 
   const auxv = [
     [AT_PHDR, phdr], [AT_PHENT, 56], [AT_PHNUM, exe.elf.header.phnum], [AT_PAGESZ, PAGE_SIZE],

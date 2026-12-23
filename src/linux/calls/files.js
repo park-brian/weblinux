@@ -33,7 +33,7 @@ export class FileCalls {
     const p = this.resolve(path);
     const dev = devName(p);
     if (dev) return { mode: S_IFCHR | 0o666, size: 0, rdev: DEVICES[dev], ino: DEVICES[dev] };
-    return this.lookup(p, follow).stat();
+    return this.lookup(p, follow || path.endsWith('/')).stat();
   }
 
   sysOpen(dirfd, pathPtr, flags, mode) {
@@ -44,7 +44,8 @@ export class FileCalls {
     if (dev) return this.allocFd(new Device(dev, fl, this), 0, cloexec);
     const self = /^\/(?:proc\/(?:self|thread-self)\/fd|dev\/fd)\/(\d+)$/.exec(path.replace(`/proc/${this.proc.pid}/`, '/proc/self/'))
       ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
-    if (self) return this.allocFd(this.fd(Number(self[1])), 0, cloexec);
+    const same = self && this.fd(Number(self[1]));
+    if (same && !(same instanceof RegularFile)) return this.allocFd(same, 0, cloexec);
     if (path === '/dev/tty') {
       if (!this.proc.tty) throw errno(E.ENXIO);
       return this.allocFd(new TtyFile(this.proc.tty, fl), 0, cloexec);
@@ -56,13 +57,14 @@ export class FileCalls {
       if (!(flags & 0o400 /* O_NOCTTY */) && this.proc.sid === this.proc.pid && !this.proc.tty && !tty.sid) { tty.sid = this.proc.sid; tty.fg = this.proc.pgid; this.proc.tty = tty; }
       return this.allocFd(new TtyFile(tty, fl), 0, cloexec);
     }
-    const r = this.fs.walk(path, !(flags & O_EXCL && flags & O_CREAT) && !(flags & 0o400000 /* O_NOFOLLOW */));
+    // A file is opened anew, with a position of its own.
+    const r = same ? { node: same.node } : this.fs.walk(path, !(flags & O_EXCL && flags & O_CREAT) && !(flags & 0o400000 /* O_NOFOLLOW */));
     let node = r.node;
     if (node && flags & O_CREAT && flags & O_EXCL) throw errno(E.EEXIST);
     if (!node) {
       if (!(flags & O_CREAT)) throw errno(E.ENOENT);
       if (!r.parent) throw errno(E.ENOENT);
-      node = this.fs.create(path, mode & ~this.proc.umask);
+      node = this.fs.create(path, mode & ~this.proc.umask, r); // where a dangling link leads, too
     } else if (node.isLink) throw errno(E.ELOOP);
     const acc = flags & O_ACCMODE;
     if (node.isDir) {
@@ -72,7 +74,7 @@ export class FileCalls {
     if (flags & O_DIRECTORY) throw errno(E.ENOTDIR);
     if (!node.isFile) throw errno(E.ENXIO); // fifos and device nodes from the image: not yet
     if (flags & O_TRUNC && acc !== 0) node.truncate(0);
-    return this.allocFd(new RegularFile(path, node, fl), 0, cloexec);
+    return this.allocFd(new RegularFile(same ? same.path : path, node, fl), 0, cloexec);
   }
 
   sysClose(fd) {
@@ -168,14 +170,13 @@ export class FileCalls {
   sysSendfile(outFd, inFd, offPtr, count) {
     const out = this.fd(outFd), inp = this.fd(inFd);
     if (!out.writable || !inp.readable) throw errno(E.EBADF);
-    let data;
-    if (offPtr > 0) {
-      if (!(inp instanceof RegularFile)) throw errno(E.ESPIPE);
-      const off = Number(this.readU64(offPtr));
-      data = inp.pread(Math.min(count, 1 << 20), off);
-      this.copyOut(offPtr, u64le(BigInt(off + data.length)));
-    } else data = inp.read(this, Math.min(count, 1 << 20));
-    return data.length ? out.write(this, data) : 0;
+    if (!(inp instanceof RegularFile)) throw errno(offPtr > 0 ? E.ESPIPE : E.EINVAL); // programs then copy it themselves
+    const off = offPtr > 0 ? Number(this.readU64(offPtr)) : inp.pos;
+    const data = inp.pread(Math.min(count, 1 << 20), off);
+    // The write may block, to be tried again, or take less: only what went is passed.
+    const n = data.length ? out.write(this, data) : 0;
+    if (offPtr > 0) this.copyOut(offPtr, u64le(BigInt(off + n))); else inp.pos = off + n;
+    return n;
   }
 
   sysLseek(fd, off, whence) {
@@ -216,7 +217,7 @@ export class FileCalls {
       if (dirfd === AT_FDCWD) return this.sysStat(this.proc.cwd, buf, true);
       return this.sysFstat(dirfd, buf);
     }
-    return this.sysStat(this.resolve(path, dirfd), buf, !(flags & AT_SYMLINK_NOFOLLOW));
+    return this.sysStat(this.resolve(path, dirfd), buf, !(flags & AT_SYMLINK_NOFOLLOW) || path.endsWith('/'));
   }
 
   sysStatfs(buf) {
@@ -327,7 +328,8 @@ export class FileCalls {
 
   sysUnlink(dirfd, pathPtr, flags) {
     const AT_REMOVEDIR = 0x200;
-    const path = this.resolve(this.str(pathPtr), dirfd);
+    const name = this.str(pathPtr), path = this.resolve(name, dirfd);
+    if (flags & AT_REMOVEDIR && /(^|\/)\.\/*$/.test(name)) throw errno(E.EINVAL);
     if (flags & AT_REMOVEDIR) this.fs.rmdir(path);
     else this.fs.unlink(path);
     return 0;
@@ -336,7 +338,9 @@ export class FileCalls {
   sysRename(olddir, oldPtr, newdir, newPtr, flags) {
     const RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2;
     if (flags & ~RENAME_NOREPLACE) throw errno(flags & RENAME_EXCHANGE ? E.EINVAL : E.EINVAL);
-    const from = this.resolve(this.str(oldPtr), olddir), to = this.resolve(this.str(newPtr), newdir);
+    // With no links on the way, so that a directory's move into itself shows.
+    const real = (path) => this.realpath(path.replace(/\/[^/]*$/, '')).replace(/\/$/, '') + path.slice(path.lastIndexOf('/'));
+    const from = real(this.resolve(this.str(oldPtr), olddir)), to = real(this.resolve(this.str(newPtr), newdir));
     if (flags & RENAME_NOREPLACE && this.fs.walk(to, false).node) throw errno(E.EEXIST);
     this.fs.rename(from, to);
     return 0;
@@ -405,7 +409,7 @@ export class FileCalls {
   sysDup3(fd, to, flags, dup2) {
     const f = this.fd(fd);
     if (fd === to) { if (dup2) return to; throw errno(E.EINVAL); }
-    if (to < 0 || to >= 1024 || flags & ~O_CLOEXEC) throw errno(E.EBADF);
+    if (to < 0 || to >= this.proc.maxFds[0] || flags & ~O_CLOEXEC) throw errno(E.EBADF);
     this.installFd(this.proc, to, f, (flags & O_CLOEXEC) !== 0);
     return to;
   }
@@ -429,13 +433,14 @@ export class FileCalls {
     const f = this.fd(fd);
     const slot = this.fds.get(fd);
     switch (cmd) {
-      case 0: case 1030: return this.allocFd(f, arg, cmd === 1030); // F_DUPFD, F_DUPFD_CLOEXEC
+      case 0: case 1030: if (arg < 0 || arg >= this.proc.maxFds[0]) throw errno(E.EINVAL); return this.allocFd(f, arg, cmd === 1030); // F_DUPFD, F_DUPFD_CLOEXEC
       case 1: return slot.cloexec ? 1 : 0;
       case 2: slot.cloexec = (arg & 1) !== 0; return 0;
       case 3: return f.flags;
       case 4: { const CHANGEABLE = O_APPEND | O_NONBLOCK; f.flags = (f.flags & ~CHANGEABLE) | (arg & CHANGEABLE); return 0; }
-      case 5: case 6: case 7: return 0; // locks always succeed
-      case 1031: return 65536; // F_GETPIPE_SZ
+      case 5: case 36: this.copyOut(arg, new Uint8Array([2, 0])); return 0; // F_GETLK, F_OFD_GETLK: nobody has it locked (F_UNLCK)
+      case 6: case 7: case 37: case 38: return 0; // locks always succeed
+      case 1031: case 1032: if (!(f instanceof PipeEnd)) throw errno(E.EBADF); return 65536; // F_SETPIPE_SZ, F_GETPIPE_SZ
       default: throw errno(E.EINVAL);
     }
   }

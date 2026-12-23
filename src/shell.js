@@ -5,6 +5,13 @@ import { Kernel } from './linux/kernel.js';
 import { MemoryPool } from './wasm-memory.js';
 import { Engine } from './engine.js';
 
+/** `n` bytes of the host's cryptographic randomness, which it gives 64 KB at a time. */
+function random(n) {
+  const b = new Uint8Array(n);
+  for (let i = 0; i < n; i += 65536) crypto.getRandomValues(b.subarray(i, i + 65536));
+  return b;
+}
+
 /**
  * Start a login shell on a terminal and run it through the asynchronous loop,
  * once the files it starts from are at hand.
@@ -24,7 +31,7 @@ import { Engine } from './engine.js';
  */
 export async function startShell({ fs, output, rows = 24, cols = 80, argv = null, wasm = true, translate = false, resolve = null, connect = null, overlay = null, onExecutable = null }) {
   const pool = wasm ? new MemoryPool() : null;
-  const kernel = new Kernel({ fs, cwd: '/root', createMemory: pool ? (o) => pool.create(o) : undefined, translate, resolve, connect });
+  const kernel = new Kernel({ fs, cwd: '/root', createMemory: pool ? (o) => pool.create(o) : undefined, translate, resolve, connect, random });
   kernel.onExecutable = onExecutable;
   await overlay?.load(kernel.fs);
   argv ??= [kernel.fs.stat('/bin/bash') ? '/bin/bash' : '/bin/sh', '-l'];
