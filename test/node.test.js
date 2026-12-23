@@ -122,12 +122,12 @@ test('hosted node: imports are read where they are used', () => {
 test('node-lib: each module becomes a function; large and rare ones a file of their own', () => {
   const sources = { fs: 'module.exports = 1;', 'internal/bootstrap/realm': 'return process;', 'internal/http2/core': 'x', 'internal/deps/v8/tools/csvparser': 'x', big: ' '.repeat(500_000) };
   const files = new Map(nodeLibFiles({ facts: { natives: Object.keys(sources), versions: { node: '22.0.0' } }, sources }));
-  assert.deepEqual([...files.keys()], ['lib.js', 'internal-http2-core.js', 'big.js']);
+  assert.deepEqual([...files.keys()], ['lib.js', 'internal-http2-core.lib.js', 'big.lib.js']);
   const self = {};
   new Function('self', files.get('lib.js'))(self);
   assert.deepEqual(Object.keys(self.nodeLib.modules), ['fs', 'internal/bootstrap/realm']);
   assert.equal(self.nodeLib.modules['internal/bootstrap/realm']('p'), 'p');
-  assert.deepEqual(self.nodeLib.lazy, { 'internal/http2/core': 'internal-http2-core.js', big: 'big.js' });
+  assert.deepEqual(self.nodeLib.lazy, { 'internal/http2/core': 'internal-http2-core.lib.js', big: 'big.lib.js' });
 });
 
 test('hosted node: values are written as V8 writes them, and read back', () => {
