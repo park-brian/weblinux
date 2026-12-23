@@ -127,7 +127,7 @@ function sizes(proc) {
 function statLine(k, proc, tid) {
   const { vm, rss } = sizes(proc);
   const ppid = proc.parent?.pid ?? 0;
-  const tty = proc.tty ? (136 << 8) : 0; // /dev/pts/0
+  const tty = proc.tty ? (136 << 8) + proc.tty.index : 0; // /dev/pts/N
   const f = [tid, `(${proc.comm})`, stateOf(proc), ppid, proc.pgid, proc.sid, tty, proc.tty?.fg ?? -1, 0x400000,
     0, 0, 0, 0, 0, 0, 0, 0, 20, 0, proc.tasks.size || 1, 0, 0, vm, rss / 4096, '18446744073709551615',
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];

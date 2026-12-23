@@ -6,14 +6,14 @@ import { Socket } from '../sockets.js';
 import { PROT_WRITE, PAGE_SIZE } from '../../memory.js';
 import * as E from '../errno.js';
 import { errno, RegularFile, Directory, Device, DEVICES, Pipe, PipeEnd, S_IFMT, S_IFDIR, S_IFREG, S_IFCHR, O_ACCMODE, O_NONBLOCK } from '../files.js';
-import { TtyFile } from '../tty.js';
+import { TtyFile, PtyMaster } from '../tty.js';
 import {
   AT_FDCWD, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_DIRECTORY, O_CLOEXEC, u64le, u32le, concat, encoder,
 } from '../abi.js';
 
 /** The device a path names, if it is one of ours. */
 function devName(path) {
-  const m = /^\/dev\/(null|zero|full|random|urandom)$/.exec(path);
+  const m = /^\/dev\/(null|zero|full|random|urandom|tty|ptmx)$/.exec(path);
   return m ? m[1] : null;
 }
 
@@ -41,22 +41,18 @@ export class FileCalls {
     const cloexec = (flags & O_CLOEXEC) !== 0;
     const fl = flags & ~(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC);
     const dev = devName(path);
+    if (dev === 'ptmx') return this.allocFd(new PtyMaster(this, fl), 0, cloexec);
+    if (dev === 'tty') {
+      if (!this.proc.tty) throw errno(E.ENXIO);
+      return this.allocFd(new TtyFile(this.proc.tty, fl), 0, cloexec);
+    }
     if (dev) return this.allocFd(new Device(dev, fl, this), 0, cloexec);
     const self = /^\/(?:proc\/(?:self|thread-self)\/fd|dev\/fd)\/(\d+)$/.exec(path.replace(`/proc/${this.proc.pid}/`, '/proc/self/'))
       ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
     const same = self && this.fd(Number(self[1]));
     if (same && !(same instanceof RegularFile)) return this.allocFd(same, 0, cloexec);
-    if (path === '/dev/tty') {
-      if (!this.proc.tty) throw errno(E.ENXIO);
-      return this.allocFd(new TtyFile(this.proc.tty, fl), 0, cloexec);
-    }
     const pts = /^\/dev\/pts\/(\d+)$/.exec(path);
-    if (pts && this.ttys?.[Number(pts[1])]) {
-      const tty = this.ttys[Number(pts[1])];
-      // A session leader without a terminal acquires the one it opens.
-      if (!(flags & 0o400 /* O_NOCTTY */) && this.proc.sid === this.proc.pid && !this.proc.tty && !tty.sid) { tty.sid = this.proc.sid; tty.fg = this.proc.pgid; this.proc.tty = tty; }
-      return this.allocFd(new TtyFile(tty, fl), 0, cloexec);
-    }
+    if (pts && this.ttys?.[Number(pts[1])]) return this.allocFd(this.openTty(this.ttys[Number(pts[1])], fl), 0, cloexec);
     // A file is opened anew, with a position of its own.
     const r = same ? { node: same.node } : this.fs.walk(path, !(flags & O_EXCL && flags & O_CREAT) && !(flags & 0o400000 /* O_NOFOLLOW */));
     let node = r.node;

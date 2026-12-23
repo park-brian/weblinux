@@ -29,7 +29,7 @@ import { Ports } from './sockets.js';
 import { Memory, PROT_WRITE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
-import { BLOCK, Pending, Errno, errno, RegularFile, Directory, Source, Sink, S_IFMT, S_IFDIR, S_IFREG, S_IFLNK } from './files.js';
+import { BLOCK, Pending, Errno, errno, RegularFile, Directory, Source, Sink, S_IFMT, S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR } from './files.js';
 import * as S from './signals.js';
 import { loadProgram } from './loader.js';
 import { Vfs, Inode, normalize } from './vfs.js';
@@ -142,6 +142,10 @@ export class Kernel {
     this.fs.root.dir().set('proc', procRoot(this)); // over any /proc of the lower filesystem
     // shm_open and sem_open (POSIX shared memory and semaphores) make files in /dev/shm.
     for (const [path, mode] of [['/dev', 0o755], ['/dev/shm', 0o1777]]) if (!this.fs.walk(path, false).node) this.fs.mkdir(path, mode);
+    // /dev/pts lists the guest's terminals, not the host's.
+    const pts = new Inode(this.fs, S_IFDIR | 0o755);
+    this.pts = pts.entries = new Map();
+    this.fs.get('/dev').dir().set('pts', pts);
     this.cwd = cwd;
     this.rng = 1; // random32()'s state
     if (random) this.randomBytes = random;
@@ -221,9 +225,26 @@ export class Kernel {
   /** A terminal whose output goes to the host. Feed it keystrokes with `input`. */
   createTty(output) {
     this.ttys ??= [];
-    const tty = new Tty(this, output, this.ttys.length);
-    this.ttys.push(tty);
+    const free = this.ttys.indexOf(null);
+    const tty = new Tty(this, output, free < 0 ? this.ttys.length : free);
+    this.ttys[tty.index] = tty;
+    tty.node = new Inode(this.fs, S_IFCHR | 0o620);
+    tty.node.rdev = 0x8800 + tty.index;
+    this.pts.set(String(tty.index), tty.node);
     return tty;
+  }
+
+  removeTty(tty) {
+    this.ttys[tty.index] = null;
+    this.pts.delete(String(tty.index));
+  }
+
+  /** Open a terminal; a session leader without one acquires it. */
+  openTty(tty, flags) {
+    const { proc } = this;
+    if (!(flags & 0o400 /* O_NOCTTY */) && proc.sid === proc.pid && !proc.tty && !tty.sid) { tty.sid = proc.sid; tty.fg = proc.pgid; proc.tty = tty; }
+    if (tty.master) tty.master.opened = true;
+    return new TtyFile(tty, flags & ~O_CLOEXEC);
   }
 
   allocPid() {
