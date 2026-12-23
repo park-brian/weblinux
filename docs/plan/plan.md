@@ -1963,6 +1963,8 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - Tried with the host's programs: `script` records a session, and `tmux`
   splits a window, detaches and attaches again. Packet mode (`TIOCPKT`),
   which `rlogind` and `telnetd` use, is left out.
+- An empty write to a stream socket is no longer taken for the end of the
+  input by its reader.
 
 ### Review of the milestone 8 plan (2026-12-21)
 

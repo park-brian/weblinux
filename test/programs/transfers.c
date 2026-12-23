@@ -72,6 +72,7 @@ int main(void) {
     for (int i = 0; i < 4; i++) { usleep(1000); write(fds[1], data + i * 1000, 1000); }
     _exit(0);
   }
+  printf("nothing: %zd\n", write(fds[1], "", 0));
   printf("all: %zd", recv(fds[0], got, 4000, MSG_WAITALL));
   printf(" %s\n", memcmp(got, data, 4000) ? "wrong" : "right");
   struct timeval soon = {0, 20000};

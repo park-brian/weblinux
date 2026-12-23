@@ -242,8 +242,8 @@ export class TtyFile extends OpenFile {
     const { master } = this.tty;
     return k.transfer(bytes.length, (done) => {
       if (this.tty.dead) throw errno(E.EIO);
-      const room = master ? OUTPUT_BYTES - master.queued : bytes.length;
-      if (room <= 0) {
+      const room = master ? OUTPUT_BYTES - master.queued : Infinity;
+      if (room <= 0 && bytes.length) {
         if (this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
         throw BLOCK;
       }
