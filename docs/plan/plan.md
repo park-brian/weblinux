@@ -1523,6 +1523,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.17 Smaller images | Blobs and packs are gzipped, each chunk on its own, and unpacked by the page as they are read. The site was 735 MB of the 1 GB GitHub Pages allows | An image is read back as written, and one cut short is an I/O error; the browser check on every image | done (see the notes) |
 | 8.18 A C and C++ image | `test/images/gcc.Dockerfile`: gcc, g++ and make on Alpine, with translations of the compilers, assembler and linker | CI builds and runs a C program with gcc and a C++ one with make in Chromium | done (see the notes) |
 | 8.19 Rust, Java and PHP images | `test/images/rust.Dockerfile`, `java.Dockerfile` and `php.Dockerfile`, each with translations of its language's programs | CI builds and runs a program in each in Chromium | done (see the notes) |
+| 8.20 More saved translations | An image's translations take in code that ran 10 times while they were made, not 100. A compiler's cold code was left to the interpreter: 40% of a second `rustc` | The same commands in Chromium with both, taking turns; every image's browser check | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1892,6 +1893,29 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - The browser check counts prompts on the screen, and lost count once two
   programs had filled it; its window is taller.
 
+### Notes from step 8.20 (2026-12-23)
+
+| In Chromium, runs taking turns, twice each | At 100 | At 10 |
+| --- | --- | --- |
+| `rustc`, first, second, third | 10.7, 7.9, 6.2 s | 10.9, 6.8, 4.3 s |
+| `gcc`, first, second, third | 2.8, 1.5, 1.5 s | 2.8, 1.1, 0.9 s |
+| `javac`, first, second | 15.6, 17.0 s | 15.7, 15.6 s |
+| `node -e`, first, second | 4.1, 1.3 s | 4.5, 1.2 s |
+| `npm --version`, first, second | 7.5, 5.0 s | 7.2, 4.9 s |
+| `php`, first, second, third | 1.4, 0.8, 0.6 s | 1.4, 0.9, 0.5 s |
+
+- A first run gains nothing: V8 compiles each function as it is first
+  called, which costs about as much as interpreting code that runs a few
+  times. At 3 runs, `rustc` has 105,000 regions, more than are kept.
+- Rust's translations grow from 11 to 28 MB, Node's from 11 to 18, Java's
+  from 10 to 15, gcc's (C only) from 2 to 5.
+- Left out: mapping files page by page and fetching only the chunks used.
+  `rustc` touches 57 MB of the 296 MB of its library, but all over it: the
+  8 MB chunks with a page in use are 84 of its 110 MB gzipped, and 1 MB
+  chunks 75.
+- Java's options for its heap, its counters and when it compiles made no
+  difference beyond that between runs.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1992,3 +2016,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.17 | 64 | Images 30 to 40% of their size: their files are gzipped, which leaves the site room for more |
 | 2026-12-23 | 8.18 | 65 | A C and C++ image for the page: a small program compiles in 2 to 3 s |
 | 2026-12-23 | 8.19 | 66 | Rust, Java and PHP images for the page; Java set to compile less of its own code, which takes `javac` from 26 to 15 s |
+| 2026-12-23 | 8.20 | 67 | Images save translations of code that runs seldom too: a second `gcc` takes a quarter less, a third `rustc` 30% less |
