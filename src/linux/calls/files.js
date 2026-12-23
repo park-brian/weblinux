@@ -132,7 +132,7 @@ export class FileCalls {
     const f = this.fd(fd);
     if (!f.writable) throw errno(E.EBADF);
     if (len < 0) throw errno(E.EINVAL);
-    return f.write(this, this.copyIn(buf, len));
+    return f.write(this, (this.task.call ??= {}).data ??= this.copyIn(buf, len)); // copied once, however often it blocks
   }
 
   iovecs(iov, cnt) {
