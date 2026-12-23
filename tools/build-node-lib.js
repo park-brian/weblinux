@@ -41,7 +41,8 @@ export function nodeLibFiles({ facts, sources }) {
     if (LEFT_OUT.test(id) || typeof sources[id] !== 'string') continue;
     const define = `self.nodeLib.modules[${JSON.stringify(id)}] = function(${parameters(id)}) {${sources[id]}\n};\n`;
     if (sources[id].length > LARGE || RARE.test(id)) {
-      files.push([lazy[id] = `${id.replaceAll('/', '-')}.js`, define]);
+      // .lib.js, for `node --test` takes any file named *-test.js for a test.
+      files.push([lazy[id] = `${id.replaceAll('/', '-')}.lib.js`, define]);
     } else lib += define;
   }
   lib += `Object.assign(self.nodeLib.lazy, ${JSON.stringify(lazy)});\nself.nodeLib.facts = ${JSON.stringify(facts)};\n`;
