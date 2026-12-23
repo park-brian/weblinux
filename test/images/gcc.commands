@@ -1,0 +1,5 @@
+echo hello; ls -la /bin /etc | wc -l; head -2 /etc/os-release
+seq 3000 | sort -r | uniq | wc -l; seq 3000 | awk '{ s += $1 } END { print s }'; seq 20000 | gzip | gunzip | md5sum
+find / -xdev -type f 2>/dev/null | wc -l; i=0; while [ $i -lt 300 ]; do i=$((i+1)); done; echo $i
+cd /tmp; printf '#include <stdio.h>\nint main(void) { printf("%%d\\n", 6 * 7); }\n' > a.c; gcc a.c && ./a.out; gcc -O2 -c a.c; echo 'int main() { return x; }' | gcc -x c -
+cd /tmp; printf '#include <iostream>\n#include <map>\n#include <string>\nint main() { std::map<std::string, int> m; m["a"] = 6 * 7; for (auto &[k, n] : m) std::cout << n << "\\n"; }\n' > b.cpp; make b && ./b; g++ -O2 -c b.cpp

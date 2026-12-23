@@ -1521,6 +1521,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.15 Regions past 16,000 | Regions translated in the page move into shared modules, a thousand at a time, so a visit no longer drops every translation at 16,384 modules, V8's limit being near | A test of a thousand regions lifted one by one; `npm ls` over and over in Chromium without saved translations | done (see the notes) |
 | 8.16 Out of stack | The live page stopped with `Maximum call stack size exceeded` where one region hands over to the next, in a module of 11 saved regions. The hand-over is a module of its own again, as before 8.14, and running out of stack there ends the time slice instead of the shell | A test of a chain that runs out of stack; not reproduced in Chromium 159 on x86-64 | done (see the notes) |
 | 8.17 Smaller images | Blobs and packs are gzipped, each chunk on its own, and unpacked by the page as they are read. The site was 735 MB of the 1 GB GitHub Pages allows | An image is read back as written, and one cut short is an I/O error; the browser check on every image | done (see the notes) |
+| 8.18 A C and C++ image | `test/images/gcc.Dockerfile`: gcc, g++ and make on Alpine, with translations of the compilers, assembler and linker | CI builds and runs a C program with gcc and a C++ one with make in Chromium | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1850,6 +1851,19 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
   machine (3.6 and 3.7 s before, 4.2 and 3.8 s after).
 - Images get version 2; one built before is refused, and is built again.
 
+### Notes from step 8.18 (2026-12-23)
+
+| In Chromium, with gcc 15.2 | Time |
+| --- | --- |
+| `gcc` of a small program, first and second | 2.8 s, 1.7 s |
+| `gcc -O2` of one with three headers | 1.9 s |
+
+- Measured with the gcc of the Rust image on Alpine 3.25, as packages could
+  not be fetched where this was written: 45 MB, without g++. CI builds the
+  image itself, from Alpine 3.21, and is where g++ and make are run.
+- What serves only link-time optimization, plugins and sanitizers is left
+  out.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1948,3 +1962,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.15 | 62 | A long visit keeps its translations: past 16,000 regions they were all dropped, and npm slowed four times over, crashed or froze |
 | 2026-12-22 | 8.16 | 63 | The page no longer stops when Chrome runs out of stack between two translated regions, as it did for a user after 8.14 |
 | 2026-12-22 | 8.17 | 64 | Images 30 to 40% of their size: their files are gzipped, which leaves the site room for more |
+| 2026-12-23 | 8.18 | 65 | A C and C++ image for the page: a small program compiles in 2 to 3 s |

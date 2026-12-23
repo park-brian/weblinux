@@ -54,7 +54,7 @@
   window.term = shell.term; // for tools/browser-shell.js
 
   // The images beside this one (build/images.json, from tools/build-image.js and tools/build-site.sh).
-  const LABELS = { image: 'BusyBox', alpine: 'Alpine (apk)', debian: 'Debian (apt)', go: 'Go', node: 'Node (npm)' };
+  const LABELS = { image: 'BusyBox', alpine: 'Alpine (apk)', debian: 'Debian (apt)', go: 'Go', node: 'Node (npm)', gcc: 'C and C++ (gcc)' };
   const picker = document.getElementById('image');
   const current = params.get('image') ?? '../build/image/';
   const names = await fetch('../build/images.json').then((r) => (r.ok ? r.json() : []), () => []);
