@@ -2067,4 +2067,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-23 | 8.20 | 67 | Images save translations of code that runs seldom too: a second `gcc` takes a quarter less, a third `rustc` 30% less |
 | 2026-12-23 | 8.21 | 68 | System calls compared with Linux: `sendfile` into a full pipe no longer loses data, the page's random numbers come from the browser, and paths, locks and limits follow Linux |
 | 2026-12-23 | 8.23 | 70 | Pipes and sockets compared with Linux: a large blocking write finishes, and socket timeouts, `MSG_WAITALL` and options work |
-| 2026-12-23 | 8.24 | PRNUM | Pseudo-terminals: `tmux` and `script` work |
+| 2026-12-23 | 8.24 | 71 | Pseudo-terminals: `tmux` and `script` work |
