@@ -533,8 +533,8 @@ An image is a directory of static files: a manifest, content-addressed blobs, pa
 | Path | Contents |
 | --- | --- |
 | `manifest.json` | Every path with type, mode, owner, times, size, content hash and link target. Also the image’s command, environment and working directory, taken from the container configuration |
-| `blobs/<hash>` | File contents for files above a size threshold. Very large files are split into fixed-size chunk files, so hosts without range requests work |
-| `packs/<hash>` | Many small files concatenated, kept small enough to fetch whole. The manifest maps each small file to a pack, offset and length |
+| `blobs/<hash>` | File contents for files above a size threshold. Very large files are split into fixed-size chunk files, so hosts without range requests work. Gzipped, each chunk on its own |
+| `packs/<hash>` | Many small files concatenated, kept small enough to fetch whole. The manifest maps each small file to a pack, offset and length in the unpacked contents. Gzipped |
 | `bundles/<program hash>` | One pack of the files that program reads at start-up |
 | `translations/<translator version>.gz` | Regions lifted while commands ran in the image's shell when it was built, in the translation cache's records; the page preloads them once its shell is at its prompt |
 | `sidecars/<translator version>/<file hash>.u` and `.c` | Unchecked and checked region modules for one executable or library, from static discovery (not built yet) |

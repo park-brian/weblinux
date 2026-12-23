@@ -55,6 +55,10 @@ test('an image is read back as written: metadata at once, contents fetched on fi
     const broken = await ImageFS.open(async (p) => { if (p.startsWith('blobs/')) throw new Error('offline'); return new Uint8Array(readFileSync(join(dir, p))); });
     await broken.prefetch(['/bin/mid']);
     assert.throws(() => broken.readFile('/bin/mid'), (e) => e instanceof Errno && e.code === 5);
+    // So is one cut short.
+    const cut = await ImageFS.open(async (p) => { const d = new Uint8Array(readFileSync(join(dir, p))); return p.startsWith('blobs/') ? d.subarray(0, -20) : d; });
+    await cut.prefetch(['/bin/mid']);
+    assert.throws(() => cut.readFile('/bin/mid'), (e) => e instanceof Errno && e.code === 5);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
