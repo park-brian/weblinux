@@ -37,9 +37,10 @@ const STYLE = `
  * @param {(stats: {instructions: number, translated: number, ms: number}) => void} [opts.onStats] every half second while it runs
  * @param {(report: object) => void} [opts.onCrash] a process was killed by a signal (src/linux/diagnostics.js)
  * @param {(result: object) => void} [opts.onExit] the shell exited
+ * @param {() => void} [opts.onIsolate] the image has node, which runs many times faster in a page isolated from other origins, as this one is not (web/isolate.js)
  * @returns {{term: Terminal, worker: Worker, stop(): void}}
  */
-export function mount(element, { image = DEFAULT_IMAGE, translate = true, relay = null, reset = false, onStatus = () => {}, onStats = () => {}, onCrash = (r) => console.error(r.text), onExit = () => {} } = {}) {
+export function mount(element, { image = DEFAULT_IMAGE, translate = true, relay = null, reset = false, onStatus = () => {}, onStats = () => {}, onCrash = (r) => console.error(r.text), onExit = () => {}, onIsolate = () => {} } = {}) {
   if (!document.getElementById('weblinux-style')) {
     const style = Object.assign(document.createElement('style'), { id: 'weblinux-style', textContent: STYLE });
     document.head.append(style);
@@ -54,6 +55,7 @@ export function mount(element, { image = DEFAULT_IMAGE, translate = true, relay 
     else if (m.type === 'status') onStatus(m.text);
     else if (m.type === 'stats') onStats(m);
     else if (m.type === 'crash') onCrash(m.report);
+    else if (m.type === 'isolate') onIsolate();
     else if (m.type === 'exit') onExit(m.result);
   };
   worker.onerror = (e) => onStatus(`the engine failed to start: ${e.message ?? e}`);

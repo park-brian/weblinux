@@ -24,6 +24,7 @@ prior art.
 | `src/linux/` | System calls (by kind in `calls/`), processes, signals, terminals, ELF loader, filesystems, images (`imagefs.js`), `/proc` (`procfs.js`) |
 | `src/engine.js`, `src/shell.js` | The asynchronous run loop, and a shell on a terminal from an image |
 | `src/translate.js`, `src/x86/lift.js`, `src/wasm/` | The translator: hot blocks to WebAssembly |
+| `src/node/` | Node on the browser's own JavaScript engine: node's library, with its native bindings remade on this kernel's system calls |
 | `web/` | The browser page: terminal screen model, terminal, engine worker, translations kept between visits, `embed.js` for other pages |
 | `tools/` | Node command-line tools: run a program, and the three bulk verifiers |
 | `test/` | Unit tests (`node --test`), C test programs, run cases |
@@ -57,9 +58,11 @@ node tools/build-image.js        # build/image/ from /usr/bin/busybox (busybox-s
 node tools/build-image.js --from alpine.tar --out build/alpine   # or from a container (docker save, OCI layout)
 node tools/wl.js --image build/alpine /bin/sh -c 'cat /etc/os-release'   # run from an image
 node tools/build-translations.js build/image   # optional: translations made by typing commands, for first visits
+node tools/build-node-lib.js build/node       # an image with node: run it on the browser's own engine
 node tools/serve.js              # then open http://127.0.0.1:8080/
 node tools/browser-shell.js      # the automated check: types into the page in Chromium (needs Playwright)
 node tools/browser-shell.js --url https://park-brian.github.io/weblinux/web/   # the same against the deployed page
+node tools/browser-node.js       # programs in Node in the page, against this machine's node
 node tools/browser-run.js test/cases.json   # the bulk cases in Chromium, against native runs
 ```
 
@@ -73,6 +76,15 @@ to the page, the local one or the deployed one:
 node tools/serve.js --relay      # then open http://127.0.0.1:8080/web/?relay=/relay
 # or https://park-brian.github.io/weblinux/web/?relay=ws://127.0.0.1:8080/relay
 ```
+
+In the Node image, `node` and npm run on the browser's own JavaScript engine,
+in a worker for each process, with files, pipes, children and sockets from the
+guest's kernel, and with HTTP requests to the outside made by the browser, so
+`npm install` needs no relay. This takes a page isolated from other origins,
+which `tools/serve.js` and `web/isolate.js` see to. A program that needs what
+is still missing there (ciphers, key pairs, Brotli, addons that use V8's own API)
+is started again with the guest's own node, translated, as is one run with
+`WEBLINUX_NODE=guest`.
 
 As a library, import `src/index.js` and call `runProgram({ path, argv, fs })` (or
 `runProgramAsync`) with a `MemFS`, or `await startShell({ fs, output })` with

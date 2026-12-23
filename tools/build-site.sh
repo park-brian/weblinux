@@ -3,7 +3,8 @@
 # and the image, in the repository's layout (web/ loads ../src/ and
 # ../build/image/), with the image's translations (tools/build-translations.js),
 # and other images beside it, such as build/alpine, which the page offers
-# (with translations from test/images/alpine.commands).
+# (with translations from test/images/alpine.commands). An image with node
+# gets node's library (tools/build-node-lib.js).
 # Needs build/image (tools/build-image.js).
 #
 #   tools/build-site.sh [OUT [IMAGE...]]      default: _site
@@ -19,6 +20,7 @@ names=
 for image in build/image "$@"; do
   cp -r "$image" "$out/build/"
   commands=test/images/$(basename "$image").commands # what to run for them, if not the default's BusyBox commands
+  if grep -q '"/usr/local/bin/node":{"type":"file"' "$image/manifest.json"; then node tools/build-node-lib.js "$out/build/$(basename "$image")"; fi # node on the browser's own engine
   node tools/build-translations.js "$out/build/$(basename "$image")" $(test -f "$commands" && echo --commands "$commands")
   names="$names\"$(basename "$image")\","
 done

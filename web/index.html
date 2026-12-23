@@ -26,16 +26,19 @@
   // the terminal; Alpine's and Debian's install packages through a relay (`node tools/serve.js --relay`,
   // then ?relay=ws://127.0.0.1:8080/relay).
   import { mount } from './embed.js';
+  import { isolate } from './isolate.js';
 
   const params = new URLSearchParams(location.search);
+  const image = params.get('image') ?? '../build/image/';
   const msg = document.getElementById('msg'), speed = document.getElementById('speed');
   let last = { instructions: 0, ms: 0 };
   const shell = mount(document.getElementById('term'), {
-    image: params.get('image') ?? '../build/image/',
+    image,
     translate: params.get('translate') !== '0',
     relay: params.get('relay'),
     reset: params.get('reset') === '1',
     onStatus: (text) => { msg.textContent = text; },
+    onIsolate: isolate,
     onExit: () => { msg.textContent = 'the shell exited: reload to start again'; },
     onCrash: (report) => {
       // The shell reports the signal; the details go to the console.
@@ -56,9 +59,8 @@
   // The images beside this one (build/images.json, from tools/build-image.js and tools/build-site.sh).
   const LABELS = { image: 'BusyBox', alpine: 'Alpine (apk)', debian: 'Debian (apt)', go: 'Go', node: 'Node (npm)', gcc: 'C and C++ (gcc)', rust: 'Rust (cargo)', java: 'Java', php: 'PHP' };
   const picker = document.getElementById('image');
-  const current = params.get('image') ?? '../build/image/';
   const names = await fetch('../build/images.json').then((r) => (r.ok ? r.json() : []), () => []);
-  for (const name of names) picker.add(new Option(LABELS[name] ?? name, `../build/${name}/`, false, `../build/${name}/` === current));
+  for (const name of names) picker.add(new Option(LABELS[name] ?? name, `../build/${name}/`, false, `../build/${name}/` === image));
   picker.hidden = names.length < 2 || picker.selectedIndex < 0;
   picker.onchange = () => { params.set('image', picker.value); params.delete('reset'); location.search = params; };
 </script>
