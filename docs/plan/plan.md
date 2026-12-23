@@ -1527,6 +1527,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.21 System calls against Linux | The corner cases of files, paths, locks and limits compared with Linux, and what differed fixed; the page's random numbers from the browser | `test/programs/files.c` and a shell test | done (see the notes) |
 | 8.23 Pipes and sockets against Linux | Socket, process, signal and event calls compared with Linux; writes finish, timeouts and `MSG_WAITALL` work | `test/programs/transfers.c` | done (see the notes) |
 | 8.24 Pseudo-terminals | `/dev/ptmx` and `/dev/pts`, for `tmux`, `script` and `expect` | `test/programs/pty.c` | done (see the notes) |
+| 8.25 Programs at work | The development machine's programs, and 21 scripts of real work, compared with native | `test/programs/locks.c` and a shell case | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1966,6 +1967,28 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - An empty write to a stream socket is no longer taken for the end of the
   input by its reader.
 
+### Notes from step 8.25 (2026-12-23)
+
+- 867 programs from `/usr/bin` were run with `--version`: 812 matched. Of
+  the rest, 40 needed more than the 100 million instructions they had, and
+  9 print what the processor can do. None but `ffmpeg`, at work, met an
+  instruction that is not implemented.
+- Of eight slow ones tried again with more, six match. The seventh takes
+  14 s natively. The eighth, `pandoc`, cannot run: Haskell's runtime asks
+  for memory until it gets some above 8 GB, and a guest has 4 GB of
+  addresses.
+- Of 21 scripts with encryption, compression, git, builds, editors and
+  Python, 18 match. The others trace programs (`gdb`, `strace`) or count
+  the machine's processes.
+- `diff <(a) <(b)` failed: `stat` of `/dev/fd/63` followed the link to
+  `pipe:[7]`, which is no path. Named pipes could be made but not opened.
+- `flock` and `fcntl` locks were always granted. Now the description or the
+  process holds them, and another has to wait.
+- `emms`, which `ffmpeg` runs, and `mlock`, which `gpg` asks for, were
+  missing, and `nice` had no effect that a program could read back.
+- Left: `ptrace`, `timer_create` (`timeout` rounds up to a second without
+  it), `/proc/net` and `inotify`.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -2070,3 +2093,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-23 | 8.21 | 68 | System calls compared with Linux: `sendfile` into a full pipe no longer loses data, the page's random numbers come from the browser, and paths, locks and limits follow Linux |
 | 2026-12-23 | 8.23 | 70 | Pipes and sockets compared with Linux: a large blocking write finishes, and socket timeouts, `MSG_WAITALL` and options work |
 | 2026-12-23 | 8.24 | 71 | Pseudo-terminals: `tmux` and `script` work |
+| 2026-12-23 | 8.25 | 72 | More real programs compared with native: named pipes, `diff <(a) <(b)`, file locks, ffmpeg and gpg work |

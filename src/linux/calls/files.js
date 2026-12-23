@@ -5,7 +5,7 @@
 import { Socket } from '../sockets.js';
 import { PROT_WRITE, PAGE_SIZE } from '../../memory.js';
 import * as E from '../errno.js';
-import { errno, RegularFile, Directory, Device, DEVICES, Pipe, PipeEnd, S_IFMT, S_IFDIR, S_IFREG, S_IFCHR, O_ACCMODE, O_NONBLOCK } from '../files.js';
+import { errno, RegularFile, Directory, Device, DEVICES, Pipe, PipeEnd, S_IFMT, S_IFDIR, S_IFREG, S_IFCHR, S_IFIFO, O_ACCMODE, O_NONBLOCK } from '../files.js';
 import { TtyFile, PtyMaster } from '../tty.js';
 import {
   AT_FDCWD, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_DIRECTORY, O_CLOEXEC, u64le, u32le, concat, encoder,
@@ -33,7 +33,32 @@ export class FileCalls {
     const p = this.resolve(path);
     const dev = devName(p);
     if (dev) return { mode: S_IFCHR | 0o666, size: 0, rdev: DEVICES[dev], ino: DEVICES[dev] };
-    return this.lookup(p, follow || path.endsWith('/')).stat();
+    const same = follow && this.ownFd(p);
+    return same ? same.stat() : this.lookup(p, follow || path.endsWith('/')).stat();
+  }
+
+  /** The caller's open description that a path such as /dev/fd/3 or /dev/stdin names, or null. */
+  ownFd(path) {
+    const m = /^\/(?:proc\/(?:self|thread-self)\/fd|dev\/fd)\/(\d+)$/.exec(path.replace(`/proc/${this.proc.pid}/`, '/proc/self/'));
+    const std = ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
+    return m || std >= 0 ? this.fd(m ? Number(m[1]) : std) : null;
+  }
+
+  /** Open a named pipe: an end waits until the other has been opened. */
+  openFifo(path, node, flags) {
+    const pipe = (node.pipe ??= new Pipe(node.ino)), call = (this.task.call ??= {});
+    const acc = flags & O_ACCMODE, peers = acc ? 'readers' : 'writers';
+    if (acc === 1 && flags & O_NONBLOCK && !pipe.readers) throw errno(E.ENXIO);
+    if (!call.end) {
+      const seen = pipe.opened[peers];
+      call.met = () => pipe[peers] > 0 || pipe.opened[peers] !== seen;
+      call.end = new PipeEnd(pipe, flags, path, node); // the kernel's giveUp() closes it if the wait ends early
+      this.changed();
+    }
+    if (acc < 2 && !(flags & O_NONBLOCK) && !call.met()) return this.block();
+    const { end } = call;
+    call.end = null;
+    return end;
   }
 
   sysOpen(dirfd, pathPtr, flags, mode) {
@@ -47,9 +72,7 @@ export class FileCalls {
       return this.allocFd(new TtyFile(this.proc.tty, fl), 0, cloexec);
     }
     if (dev) return this.allocFd(new Device(dev, fl, this), 0, cloexec);
-    const self = /^\/(?:proc\/(?:self|thread-self)\/fd|dev\/fd)\/(\d+)$/.exec(path.replace(`/proc/${this.proc.pid}/`, '/proc/self/'))
-      ?? (path === '/dev/stdin' ? [0, '0'] : path === '/dev/stdout' ? [0, '1'] : path === '/dev/stderr' ? [0, '2'] : null);
-    const same = self && this.fd(Number(self[1]));
+    const same = this.ownFd(path);
     if (same && !(same instanceof RegularFile)) return this.allocFd(same, 0, cloexec);
     const pts = /^\/dev\/pts\/(\d+)$/.exec(path);
     if (pts && this.ttys?.[Number(pts[1])]) return this.allocFd(this.openTty(this.ttys[Number(pts[1])], fl), 0, cloexec);
@@ -68,7 +91,8 @@ export class FileCalls {
       return this.allocFd(new Directory(path, node, fl), 0, cloexec);
     }
     if (flags & O_DIRECTORY) throw errno(E.ENOTDIR);
-    if (!node.isFile) throw errno(E.ENXIO); // fifos and device nodes from the image: not yet
+    if ((node.mode & S_IFMT) === S_IFIFO) return this.allocFd(this.openFifo(path, node, fl), 0, cloexec);
+    if (!node.isFile) throw errno(E.ENXIO); // sockets, and device nodes from the image
     if (flags & O_TRUNC && acc !== 0) node.truncate(0);
     return this.allocFd(new RegularFile(same ? same.path : path, node, fl), 0, cloexec);
   }
@@ -235,7 +259,7 @@ export class FileCalls {
   sysAccess(dirfd, pathPtr, mode) {
     const p = this.resolve(this.str(pathPtr), dirfd);
     if (devName(p)) return 0;
-    const st = this.lookup(p).stat();
+    const st = (this.ownFd(p) ?? this.lookup(p)).stat();
     // Everyone is root: only execute permission can be refused.
     if (mode & 1 && (st.mode & S_IFMT) !== S_IFDIR && !(st.mode & 0o111)) throw errno(E.EACCES);
     return 0;
@@ -414,8 +438,8 @@ export class FileCalls {
     if (flags & ~(O_CLOEXEC | O_NONBLOCK | 0o40000)) throw errno(E.EINVAL);
     const pipe = new Pipe(this.nextIno++);
     const cloexec = (flags & O_CLOEXEC) !== 0;
-    const r = this.allocFd(new PipeEnd(pipe, false, flags & O_NONBLOCK), 0, cloexec);
-    const w = this.allocFd(new PipeEnd(pipe, true, flags & O_NONBLOCK), 0, cloexec);
+    const r = this.allocFd(new PipeEnd(pipe, flags & O_NONBLOCK), 0, cloexec);
+    const w = this.allocFd(new PipeEnd(pipe, 1 /* O_WRONLY */ | flags & O_NONBLOCK), 0, cloexec);
     try {
       this.copyOut(ptr, concat(u32le(r), u32le(w)));
     } catch (e) {
@@ -434,11 +458,65 @@ export class FileCalls {
       case 2: slot.cloexec = (arg & 1) !== 0; return 0;
       case 3: return f.flags;
       case 4: { const CHANGEABLE = O_APPEND | O_NONBLOCK; f.flags = (f.flags & ~CHANGEABLE) | (arg & CHANGEABLE); return 0; }
-      case 5: case 36: this.copyOut(arg, new Uint8Array([2, 0])); return 0; // F_GETLK, F_OFD_GETLK: nobody has it locked (F_UNLCK)
-      case 6: case 7: case 37: case 38: return 0; // locks always succeed
+      case 5: case 6: case 7: case 36: case 37: case 38: return this.recordLock(f, cmd, arg);
       case 1031: case 1032: if (!(f instanceof PipeEnd)) throw errno(E.EBADF); return 65536; // F_SETPIPE_SZ, F_GETPIPE_SZ
       default: throw errno(E.EINVAL);
     }
+  }
+
+  /** flock: a lock on a whole file, held by an open description. */
+  sysFlock(fd, op) {
+    const LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8;
+    const f = this.fd(fd);
+    if (!f.node) return 0;
+    const held = (f.node.flocks ??= new Map()); // description -> whether it alone may hold it
+    if (op & LOCK_UN) held.delete(f);
+    else if ([...held].some(([d, alone]) => d !== f && (alone || op & LOCK_EX))) {
+      if (op & LOCK_NB) throw errno(E.EAGAIN);
+      return this.block();
+    } else held.set(f, (op & LOCK_EX) !== 0);
+    this.changed();
+    return 0;
+  }
+
+  /** fcntl's locks on part of a file, held by a process or, for the F_OFD_ commands, by an open description. */
+  recordLock(f, cmd, arg) {
+    const F_WRLCK = 1, F_UNLCK = 2, ofd = cmd >= 36, what = ofd ? cmd - 31 : cmd; // 5 F_GETLK, 6 F_SETLK, 7 F_SETLKW
+    const b = this.copyIn(arg, 32), dv = new DataView(b.buffer);
+    const { node } = f, owner = ofd ? f : this.proc;
+    if (!node) throw errno(E.EINVAL);
+    const type = dv.getInt16(0, true), len = Number(dv.getBigInt64(16, true));
+    const at = [0, f.pos, node.size][dv.getInt16(2, true)] + Number(dv.getBigInt64(8, true));
+    const start = Math.min(at, at + len), end = len ? Math.max(at, at + len) : Infinity;
+    if (!(start >= 0) || type < 0 || type > F_UNLCK) throw errno(E.EINVAL);
+    const locks = (node.locks ??= []);
+    const other = type !== F_UNLCK && locks.find((l) => l.owner !== owner && l.start < end && start < l.end && (type === F_WRLCK || l.type === F_WRLCK));
+    if (what === 5) {
+      if (other) {
+        dv.setInt16(2, 0, true);
+        dv.setBigInt64(8, BigInt(other.start), true);
+        dv.setBigInt64(16, other.end === Infinity ? 0n : BigInt(other.end - other.start), true);
+        dv.setInt32(24, other.owner.pid ?? -1, true);
+      }
+      dv.setInt16(0, other ? other.type : F_UNLCK, true);
+      this.copyOut(arg, b);
+      return 0;
+    }
+    if (other) {
+      if (what === 6) throw errno(E.EAGAIN);
+      return this.block();
+    }
+    // What the owner had is replaced where the two overlap.
+    node.locks = locks.flatMap((l) => (l.owner !== owner ? [l] : [{ ...l, end: Math.min(l.end, start) }, { ...l, start: Math.max(l.start, end) }].filter((p) => p.start < p.end)));
+    if (type !== F_UNLCK) node.locks.push({ owner, type, start, end });
+    this.changed();
+    return 0;
+  }
+
+  /** `owner` closed the file, which ends its locks on it. */
+  dropLocks(node, owner) {
+    const left = node.locks.filter((l) => l.owner !== owner);
+    if (left.length !== node.locks.length) { node.locks = left; this.changed(); }
   }
 
   sysIoctl(fd, req, arg) {
