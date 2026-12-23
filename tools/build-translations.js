@@ -4,7 +4,7 @@
 // lifts to IMAGE/translations/<translator version>/, a file for each
 // program or library the region's code is in, and an index of them by real
 // path, which the page fetches as it first runs each (web/translation-cache.js),
-// so those commands' hot code runs translated at its first run in a
+// so those commands' code runs translated at its first run in a
 // visitor's first visit.
 //
 //   node tools/build-translations.js IMAGE [--commands FILE]
@@ -46,7 +46,8 @@ const src = new URL('../src/', import.meta.url);
 const version = await translatorVersion(async (f) => readFileSync(new URL(f, src), 'utf8'));
 const byFile = new Map(); // real path -> records
 const lifted = [];
-const translate = new Translator({ onLift: (e) => lifted.push(e) });
+// Lifting costs a visitor nothing here, so code is kept that runs less often than would pay in the page (100 times).
+const translate = new Translator({ threshold: 10, onLift: (e) => lifted.push(e) });
 const fs = await ImageFS.open(async (p) => new Uint8Array(readFileSync(join(image, p))));
 let output = '';
 const shell = await startShell({ fs, translate, output: (b) => { output += new TextDecoder().decode(b); } });
