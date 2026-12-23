@@ -7,6 +7,22 @@ const globalEval = self.eval;
 const URL_COMMENT = /\/\/[#@]\s*sourceMappingURL=(\S+)\s*$/;
 const named = (source, filename) => `${source}\n//# sourceURL=${String(filename).replace(/[\r\n]/g, ' ')}`;
 
+const namespaces = new WeakSet();
+
+/**
+ * A module namespace's exports are getters here. Whoever asks what they are is
+ * told what they would be: called before node's library takes its copies of
+ * these functions.
+ */
+export function describeNamespaces() {
+  const plain = (o, k, d) => (d?.get && namespaces.has(o) ? { value: d.get(), writable: true, enumerable: d.enumerable, configurable: false } : d);
+  const { getOwnPropertyDescriptor, getOwnPropertyDescriptors } = Object;
+  const patch = (on, name, value) => Object.defineProperty(on, name, { value, writable: true, configurable: true, enumerable: false });
+  patch(Object, 'getOwnPropertyDescriptor', { getOwnPropertyDescriptor: (o, k) => plain(o, k, getOwnPropertyDescriptor(o, k)) }.getOwnPropertyDescriptor);
+  patch(Reflect, 'getOwnPropertyDescriptor', { getOwnPropertyDescriptor: (o, k) => { if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError('Reflect.getOwnPropertyDescriptor called on non-object'); return plain(o, k, getOwnPropertyDescriptor(o, k)); } }.getOwnPropertyDescriptor);
+  patch(Object, 'getOwnPropertyDescriptors', { getOwnPropertyDescriptors: (o) => { const all = getOwnPropertyDescriptors(o); if (namespaces.has(o)) for (const k of Reflect.ownKeys(all)) all[k] = plain(o, k, all[k]); return all; } }.getOwnPropertyDescriptors);
+}
+
 export function moduleBindings({ facts, load, symbols }) {
   let acornModule;
   const emptyBuffer = () => { const { Buffer } = load('buffer'); return Buffer['alloc'](0); };
@@ -44,7 +60,7 @@ export function moduleBindings({ facts, load, symbols }) {
 
   // ---- contexts: objects that serve as globals ----
 
-  const contexts = new WeakMap(); // sandbox -> { proxy, global }
+  const contexts = new WeakMap(); // sandbox, or its global object -> the state below
   const BUILTINS = Object.getOwnPropertyNames(globalThis).filter((k) => /^(Array|ArrayBuffer|Atomics|BigInt|BigInt64Array|BigUint64Array|Boolean|DataView|Date|Error|EvalError|AggregateError|FinalizationRegistry|Float32Array|Float64Array|Function|Infinity|Int16Array|Int32Array|Int8Array|Intl|Iterator|JSON|Map|Math|NaN|Number|Object|Promise|Proxy|RangeError|ReferenceError|Reflect|RegExp|Set|SharedArrayBuffer|String|Symbol|SyntaxError|TypeError|URIError|Uint16Array|Uint32Array|Uint8Array|Uint8ClampedArray|WeakMap|WeakRef|WeakSet|WebAssembly|decodeURI|decodeURIComponent|encodeURI|encodeURIComponent|escape|eval|isFinite|isNaN|parseFloat|parseInt|undefined|unescape)$/.test(k));
   const builtins = Object.fromEntries(BUILTINS.map((k) => [k, globalThis[k]]));
   function makeContext(sandbox) {
@@ -56,18 +72,28 @@ export function moduleBindings({ facts, load, symbols }) {
         if (k === Symbol.unscopables) return undefined;
         if (k in lexical) return lexical[k];
         if (k in t) return t[k];
-        if (k === 'globalThis') return t;
+        if (k === 'globalThis') return global;
         if (Object.hasOwn(builtins, k)) return builtins[k];
         if (typeof k === 'string' && !state.probing) throw new ReferenceError(`${k} is not defined`);
         return undefined;
       },
       set(t, k, v) { if (k in lexical) lexical[k] = v; else t[k] = v; return true; },
     });
-    const state = { proxy, target, lexical, probing: false };
+    // The global object as an object: the sandbox, with the language's own names.
+    const builtin = (t, k) => !(k in t) && (Object.hasOwn(builtins, k) || k === 'globalThis');
+    const global = new Proxy(target, {
+      has: (t, k) => k in t || builtin(t, k),
+      get: (t, k) => (builtin(t, k) ? (k === 'globalThis' ? global : builtins[k]) : t[k]),
+      set: (t, k, v) => { t[k] = v; return true; },
+      ownKeys: (t) => [...new Set([...Reflect.ownKeys(t), ...BUILTINS, 'globalThis'])],
+      getOwnPropertyDescriptor: (t, k) => (builtin(t, k) ? { value: k === 'globalThis' ? global : builtins[k], writable: true, enumerable: false, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k)),
+    });
+    const state = { proxy, target, lexical, global, probing: false };
     contexts.set(target, state);
-    if (typeof sandbox === 'symbol') { const g = target; return g; }
+    contexts.set(global, state);
+    if (typeof sandbox === 'symbol') return global;
     sandbox[symbols.contextify_context_private_symbol] = sandbox;
-    return undefined;
+    return sandbox;
   }
   // `typeof x` of a name nobody has must not throw: scripts that use typeof run with probing.
   const runIn = (state, script) => {
@@ -90,7 +116,7 @@ export function moduleBindings({ facts, load, symbols }) {
     const was = state.probing;
     state.probing = /\btypeof\b/.test(source);
     try {
-      return globalEval('(function ($wl_scope, $wl_import, $wl_code) { with ($wl_scope) { return eval($wl_code); } })').call(state.target, state.proxy, importer(script.symbol, script.filename), named(code, script.filename));
+      return globalEval('(function ($wl_scope, $wl_import, $wl_code) { with ($wl_scope) { return eval($wl_code); } })').call(state.global, state.proxy, importer(script.symbol, script.filename), named(code, script.filename));
     } finally { state.probing = was; }
   };
 
@@ -152,7 +178,6 @@ export function moduleBindings({ facts, load, symbols }) {
   // ---- modules ----
 
   const M = facts.b_module_wrap, { kUninstantiated, kInstantiated, kEvaluating, kEvaluated, kErrored } = M;
-  const namespaces = new WeakSet();
   const missing = (specifier, name) => new SyntaxError(`The requested module '${specifier}' does not provide an export named '${name}'`);
 
   class ModuleWrap {

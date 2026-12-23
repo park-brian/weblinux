@@ -33,7 +33,6 @@ export const env = {
 
 const channel = new MessageChannel();
 let posted = false, running = false, started = false;
-channel.port1.onmessage = () => { posted = false; turn(); };
 export function wake() { if (!posted && started) { posted = true; channel.port2.postMessage(0); } }
 
 const pending = [];   // completed operations: functions
@@ -134,7 +133,12 @@ function timers() {
   }
 }
 
-export function start(fn) { started = true; enter(fn); wake(); }
+export function start(fn) {
+  channel.port1.onmessage = () => { posted = false; turn(); };
+  started = true;
+  enter(fn);
+  wake();
+}
 
 // ---- descriptors ----
 

@@ -513,7 +513,7 @@ export function fsBinding({ Buffer, facts }) {
     enableCompileCache: () => [3],
     getCompileCacheDir: () => undefined,
     flushCompileCache() {},
-    setLazyPathHelpers() {},
+    setLazyPathHelpers(meta, u) { const filename = toPath(u); meta.dirname = filename.slice(0, filename.lastIndexOf('/')) || '/'; meta.filename = filename; },
     getPackageJSONScripts: () => undefined,
     compileCacheStatus: ['FAILED', 'ENABLED', 'ALREADY_ENABLED', 'DISABLED'],
   };

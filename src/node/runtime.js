@@ -12,7 +12,7 @@ import * as core from './core.js';
 import { fsBinding } from './fs.js';
 import { bufferBindings } from './buffer.js';
 import { urlBinding } from './url.js';
-import { moduleBindings } from './modules.js';
+import { describeNamespaces, moduleBindings } from './modules.js';
 import { streamBindings } from './streams.js';
 import { httpParserBinding } from './http.js';
 import { zlibBinding } from './zlib.js';
@@ -49,6 +49,7 @@ async function prepare({ lib }) {
   const symbols = { __proto__: null }, privateSymbols = core.privateSymbols(facts.priv, facts.b_util.privateSymbols);
   for (const s of facts.sym) symbols[s] = Symbol(s);
   settleWebAssembly();
+  describeNamespaces();
   functionImports(() => mods);
   hideBrowser();
 

@@ -8,7 +8,8 @@
 //               {type: 'stats', instructions, translated, ms (spent running guest code),
 //                 lifted (regions lifted in this visit), cached (loaded from earlier visits), saved (for later ones),
 //                 prebuilt (loaded from the image), kept (files and directories that differ from the image, kept for
-//                 later visits), stored (times they were written)},
+//                 later visits), stored (times they were written), hosted (node programs run on the browser's own engine)},
+//               {type: 'isolate'} (the image's programs would gain from cross-origin isolation, which the page lacks),
 //               {type: 'crash', report} (see src/linux/diagnostics.js), {type: 'exit', result}
 
 import { startShell } from '../src/shell.js';
@@ -21,7 +22,7 @@ import { translatorVersion, openTranslationCache, openPrebuilt } from './transla
 import { openOverlayStore } from './overlay-store.js';
 import { openNodeHost } from './node-host.js';
 
-let shell = null;
+let shell = null, host = null;
 const enc = new TextEncoder();
 
 self.onmessage = async ({ data: m }) => {
@@ -49,7 +50,7 @@ self.onmessage = async ({ data: m }) => {
       const store = await openOverlayStore(m.image).catch(warn);
       overlay = store && new Overlay(store);
       if (m.reset) await overlay?.clear();
-      const host = await openNodeHost(m.image).catch(warn);
+      host = openNodeHost(m.image, fs.manifest, () => self.postMessage({ type: 'isolate' }));
       // Names resolve through DNS over HTTPS (src/linux/dns.js); connections go out through the relay, if there is one.
       shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), connect: m.relay ? relayConnector(m.relay) : null, overlay, host, onExecutable: prebuilt && onExecutable, output: (b) => self.postMessage({ type: 'output', data: b }) });
     } catch (e) {
@@ -68,7 +69,7 @@ self.onmessage = async ({ data: m }) => {
     const tr = shell.kernel.translator;
     const stats = setInterval(() => self.postMessage({ type: 'stats', instructions: shell.kernel.insns, translated: tr?.stats.insns ?? 0,
       ms: shell.engine.busyMs, lifted: tr?.stats.compiled ?? 0, cached: cache?.loaded ?? 0, saved: cache?.saved() ?? 0, prebuilt: prebuilt?.loaded ?? 0,
-      kept: overlay?.saved ?? 0, stored }), 500);
+      kept: overlay?.saved ?? 0, stored, hosted: host?.started ?? 0 }), 500);
     shell.done.then((result) => self.postMessage({ type: 'exit', result }),
       (e) => self.postMessage({ type: 'status', text: `engine error: ${e?.stack ?? e}` })).finally(() => { clearInterval(stats); clearInterval(keep); });
   } else if (m.type === 'input') shell?.input(enc.encode(m.data));

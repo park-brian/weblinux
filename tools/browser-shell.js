@@ -6,7 +6,8 @@
 //                               [--interpret] [--cross-origin]
 //
 // --root serves another directory laid out like the repository, such as the
-// site the Pages workflow assembles. --url checks a page that is already
+// site the Pages workflow assembles, without the headers the development
+// server adds and Pages cannot (web/isolate.js). --url checks a page that is already
 // served, such as the deployed one. --image opens another image than
 // build/image, such as one tools/build-image.js made from Alpine's, and
 // --install installs a package in it with `apk` through the relay first
@@ -42,7 +43,7 @@ if (!url && !existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url
 const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require(require.resolve('playwright', { paths: [process.cwd()] })); }
-const server = url ? null : await serve({ port: 0, quiet: true, root, relay: true });
+const server = url ? null : await serve({ port: 0, quiet: true, root, relay: true, isolated: !root });
 const host = crossOrigin ? await serve({ port: 0, quiet: true, root }) : server;
 const browser = await playwright.chromium.launch();
 const page = await browser.newPage({ viewport: { width: 900, height: 900 } }); // tall enough that no prompt scrolls away: `run` counts them
@@ -89,6 +90,10 @@ if (url) await page.goto(url);
 else if (crossOrigin) await page.goto(`http://127.0.0.1:${host.address().port}/web/embed.html?from=${engine}/web/&image=${engine}/${image}/`);
 else await page.goto(`${engine}/web/?relay=/relay&image=../${image}/${args.includes('--interpret') ? '&translate=0' : ''}`);
 await until(AT_PROMPT, 'the first prompt');
+if (root && existsSync(join(root, image, 'node-lib'))) { // the page reloads itself once, isolated
+  await page.waitForFunction(() => self.crossOriginIsolated && window.term, null, { timeout: 15000 });
+  await until(AT_PROMPT, 'the first prompt of the isolated page');
+}
 const ready = Date.now() - t0;
 await page.click('#term');
 
@@ -133,7 +138,7 @@ const speed = await page.evaluate(() => document.getElementById('speed')?.textCo
 // program's as it first runs.
 const PRINT_42 = {
   python3: "python3 -c 'print(6 * 7)'",
-  node: `node -e 'require("http").createServer((q, r) => r.end("42")).listen(8080, async () => { console.log(await (await fetch("http://127.0.0.1:8080")).text()); process.exit(); })'`,
+  node: `WEBLINUX_NODE=guest node -e 'require("http").createServer((q, r) => r.end("42")).listen(8080, async () => { console.log(await (await fetch("http://127.0.0.1:8080")).text()); process.exit(); })'`,
   go: `printf 'package main\\nimport "fmt"\\nfunc main() { fmt.Println(6 * 7) }\\n' > /tmp/a.go; go run /tmp/a.go`,
   gcc: `printf '#include <stdio.h>\\nint main(void) { printf("%%d\\\\n", 6 * 7); }\\n' > /tmp/a.c; gcc -o /tmp/a /tmp/a.c && /tmp/a`,
   make: `printf '#include <iostream>\\nint main() { std::cout << 6 * 7 << std::endl; }\\n' > /tmp/b.cpp; make -sC /tmp b && /tmp/b`, // with g++
@@ -141,6 +146,12 @@ const PRINT_42 = {
   javac: `echo 'class A { public static void main(String[] a) { System.out.println(6 * 7); } }' > /tmp/A.java; javac /tmp/A.java && java -cp /tmp A`,
   php: `php -r 'echo 6 * 7, "\\n";'`,
 };
+const HOSTED = [
+  ['a hosted node', `node -p '[6 * 7, process.version.split(".")[0]].join()'`, /^42,v\d+$/m],
+  ['its files, pipes, children and modules', `cd /tmp; echo 'import { execSync } from "node:child_process"; import fs from "node:fs"; fs.writeFileSync("out", "a b"); console.log(execSync("cat out | tr a-z A-Z").toString() + (await import("node:path")).join("x", "y"))' > h.mjs; node h.mjs | cat; cd`, /^A Bx\/y$/m],
+  ['its HTTP server and fetch', `node -e 'require("http").createServer((q, r) => r.end("4" + "3")).listen(8081, async () => { console.log(await (await fetch("http://127.0.0.1:8081")).text()); process.exit(); })'`, /^43$/m],
+  ['npm --version', 'npm --version', /^\d+\.\d+\.\d+$/m],
+];
 let cache = '';
 if (!crossOrigin) {
   const stats = () => page.evaluate(() => window.stats);
@@ -156,6 +167,16 @@ if (!crossOrigin) {
     let n;
     while ((n = (await stats()).prebuilt) <= had) { if (Date.now() > end) await fail(`no translations for ${program} (${had} before)`); await page.waitForTimeout(100); }
     cache += `; ${program}'s first run fetched ${n - had} translations`;
+  }
+  // Node on the browser's own engine (src/node/), if the image has its library.
+  if (!url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'node-lib'))) {
+    for (const [what, command, expect] of HOSTED) {
+      const t = Date.now();
+      if (!expect.test(await run(command, 60000))) await fail(`${what} on the browser's engine`);
+      cache += `; ${what} in ${Date.now() - t} ms`;
+    }
+    await page.waitForTimeout(600); // the counts come every half second
+    if (!((await stats()).hosted >= HOSTED.length)) await fail('node did not run on the browser\'s engine');
   }
   const was = (await stats()).stored;
   await run('mkdir /root/kept && echo kept > /root/kept/file && mv /etc/motd /root/kept && rm /etc/shells && chmod 600 /etc/profile');

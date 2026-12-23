@@ -94,6 +94,8 @@ export class NodeHost {
     this.doorbell = new Int32Array(new SharedArrayBuffer(4));
     this.seen = 0;
     this.live = 0;
+    /** Programs started here, in all. */
+    this.started = 0;
     this.calls = 0;
     this.spare = null;
     this.prepare();
@@ -123,6 +125,7 @@ export class NodeHost {
     const { sab, worker } = this.spare;
     const w = this.spare;
     this.live++;
+    this.started++;
     const proc = task.proc;
     const mem = new SharedMemory(sab, () => { this.live--; worker.terminate(); });
     const started = () => {

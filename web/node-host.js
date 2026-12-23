@@ -3,17 +3,21 @@
 
 import { NodeHost } from '../src/node/host.js';
 
-/** The host for an image, or null if it has none or the page is not isolated. */
-export async function openNodeHost(image) {
-  if (!self.crossOriginIsolated) return null;
-  const lib = new URL('node-lib/', new URL(image.endsWith('/') ? image : `${image}/`, self.location.href)).href;
-  const r = await fetch(`${lib}index.json`);
-  if (!r.ok) return null;
-  const { binaries } = await r.json();
+/**
+ * The host for an image, or null without node's library or shared memory.
+ * @param {string} image the image's URL
+ * @param {object} manifest the image's (src/linux/imagefs.js)
+ * @param {() => void} needsIsolation called if shared memory is all that is missing
+ */
+export function openNodeHost(image, { nodeLib }, needsIsolation) {
+  // A page that embeds the shell from another origin cannot start its workers.
+  if (!nodeLib || new URL(import.meta.url).origin !== self.location.origin) return null;
+  if (!self.crossOriginIsolated) { needsIsolation(); return null; }
+  const lib = new URL('node-lib/', image.endsWith('/') ? image : `${image}/`).href;
   return new NodeHost({
-    binaries, start: { lib },
+    binaries: nodeLib.binaries, start: { lib },
     createWorker: (onMessage) => {
-      const w = new Worker(new URL('../src/node/worker.js', import.meta.url));
+      const w = new Worker(new URL('./node-worker.js', import.meta.url));
       w.onmessage = (e) => onMessage(e.data);
       w.onerror = (e) => console.error(`node worker: ${e.message} ${e.filename}:${e.lineno}`);
       return w;

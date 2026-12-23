@@ -1525,6 +1525,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.19 Rust, Java and PHP images | `test/images/rust.Dockerfile`, `java.Dockerfile` and `php.Dockerfile`, each with translations of its language's programs | CI builds and runs a program in each in Chromium | done (see the notes) |
 | 8.20 More saved translations | An image's translations take in code that ran 10 times while they were made, not 100. A compiler's cold code was left to the interpreter: 40% of a second `rustc` | The same commands in Chromium with both, taking turns; every image's browser check | done (see the notes) |
 | 8.21 System calls against Linux | The corner cases of files, paths, locks and limits compared with Linux, and what differed fixed; the page's random numbers from the browser | `test/programs/files.c` and a shell test | done (see the notes) |
+| 8.22 Node on the browser's engine | `node` in the guest is a JavaScript engine translated to WebAssembly inside a JavaScript engine. A hosted process (`src/node/`) leaves the inner one out: a worker runs node's own library, taken from the image's binary, over bindings that make system calls to this kernel. Programs that need what is missing start again with the guest's node | `tools/browser-node.js`: programs in the page against the machine's node; npm and popular packages by hand | done (npm commands 23 to 37 times faster; see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1936,6 +1937,48 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
   `copy_file_range`, `pwrite` on a file opened to append (Linux appends),
   `fsync` of a pipe, and times finer than a microsecond.
 
+### Notes from step 8.22 (2026-12-23)
+
+| In Chromium | Translated | Hosted |
+| --- | --- | --- |
+| `node -e`, first, then again | 3.8, 1.1 s | 0.05 s |
+| `npm --version` | 6.4 s | 0.26 s |
+| `npm install is-odd` | 19.5 s | 0.6 s |
+| `npm install express` | 64.7 s | 1.75 s |
+| `npm ls` | 13.4 s | 0.57 s |
+
+The registry was a mirror on the same machine in both columns.
+
+- Everything above the bindings is node's own code, so what is left to be
+  wrong is what the bindings do. Rewriting node's modules, as browser
+  bundles of them do, would have been less work at first and never done.
+- The process's memory, as the kernel sees it, is a 2 MB shared buffer that
+  system calls' pointers point into. A call the program waits for blocks the
+  worker with `Atomics.wait`; a second channel holds `epoll_wait`.
+- JavaScript cannot run its own microtasks, which node does between
+  callbacks. Each callback is a task of the worker, and where node's library
+  runs several timers in a loop, an exception ends the loop early and it
+  goes on in the next task. The order matches node's in
+  `test/node/event-order.js`.
+- ES modules are turned into generator functions, as the browser's own can
+  neither be linked by hand nor loaded synchronously.
+- The page cannot open TCP connections, but the registry lets any origin
+  read it. Names outside the guest get made-up addresses, and connections to
+  them reach a small HTTP server in the worker that answers with `fetch()`.
+  TLS inside the guest is therefore not encrypted.
+- What is missing calls `unsupported`, and if the program has not printed,
+  read input, listened or started a child, it is started again with the guest's
+  own node. Vite 8 builds that way, by its native bundler; it takes 24 s.
+- The programs are no longer inside the emulator but in the page's origin.
+  What a worker has of the browser is hidden from them, which keeps programs
+  from tripping over it, but is no wall against one that looks for a way
+  out: it could reach what the origin stores. A page that runs packages nobody
+  has vetted should be on an origin of its own.
+- `AsyncLocalStorage` loses its value across an `await`, there being no
+  promise hooks. Stacks name files of node's library by URL.
+- Prettier, ESLint, Mocha, TypeScript 5, React's server renderer, axios,
+  Express and esbuild ran as they should; Jest and Vite 8 do on the guest's node.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -2038,3 +2081,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-23 | 8.19 | 66 | Rust, Java and PHP images for the page; Java set to compile less of its own code, which takes `javac` from 26 to 15 s |
 | 2026-12-23 | 8.20 | 67 | Images save translations of code that runs seldom too: a second `gcc` takes a quarter less, a third `rustc` 30% less |
 | 2026-12-23 | 8.21 | 68 | System calls compared with Linux: `sendfile` into a full pipe no longer loses data, the page's random numbers come from the browser, and paths, locks and limits follow Linux |
+| 2026-12-23 | 8.22 | 69 | Node and npm in the page run on the browser's own JavaScript engine, with node's own library over this kernel's system calls: `npm install express` 65 s to 1.75 s, `node -e` 1.1 s to 0.05 s |

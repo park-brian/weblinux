@@ -66,7 +66,7 @@ export function cryptoBinding({ facts, fipsNames = digestNames }) {
     SecureContext: secureContext(),
     getBundledRootCertificates: () => [], getSystemCACertificates: () => [], getExtraCACertificates: () => [], getUserRootCertificates: () => [], startLoadingCertificatesOffThread() {}, resetRootCertStore() {},
     getFipsCrypto: () => 0, setFipsCrypto() {}, testFipsCrypto: () => false, setEngine: () => true, getOpenSSLSecLevelCrypto: () => 1,
-    secureHeapUsed: () => undefined, secureBuffer: (n) => new ArrayBuffer(n),
+    secureHeapUsed: () => undefined, secureBuffer: (n) => new Uint8Array(n),
   });
 }
 

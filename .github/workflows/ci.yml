@@ -151,3 +151,9 @@ jobs:
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
           node tools/browser-shell.js --image build/${{ matrix.language }}
+      - name: Node on the browser's own engine, against the runner's node; the shell again, with it
+        if: matrix.language == 'node'
+        run: |
+          node tools/build-node-lib.js build/node
+          node tools/browser-node.js
+          node tools/browser-shell.js --image build/node

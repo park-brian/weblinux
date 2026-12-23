@@ -389,14 +389,13 @@ export function streamBindings({ facts, hooksLater }) {
     for (const s of o.stdio ?? []) {
       if (s.type === 'ignore') { if (fds.length < 3) { putString(DATA, '/dev/null'); const fd = sys(257, -100, DATA, 2 | CLOEXEC, 0); theirs.push(fd); fds.push(fd); } else fds.push(-1); ends.push(-1); } else if (s.type === 'pipe' || s.type === 'overlapped') {
         const p = pair();
-        if (typeof p === 'number') return p;
+        if (typeof p === 'number') { for (const fd of [...theirs, ...ends]) if (fd >= 0) sys(3, fd); ends.length = 0; return p; }
         ends.push(p[0]); theirs.push(p[1]); fds.push(p[1]);
       } else { fds.push(s.type === 'wrap' ? s.handle.fd : s.type === 'inherit' ? s.fd ?? fds.length : s.fd); ends.push(-1); }
     }
     const json = enc.encode(JSON.stringify({ file: o.file, args: o.args ?? [o.file], env: o.envPairs ?? [], cwd: o.cwd || undefined, fds, detached: !!o.detached, uid: o.uid, gid: o.gid }));
     let pid = json.length > (1 << 20) ? -7 : (u8.set(json, BUF), sys(C.HOST_SPAWN, BUF, json.length));
     for (const fd of theirs) sys(3, fd);
-    if (pid < 0) for (const fd of ends) if (fd >= 0) sys(3, fd);
     return pid;
   };
   class Process extends HandleWrap {
@@ -404,8 +403,9 @@ export function streamBindings({ facts, hooksLater }) {
     spawn(o) {
       if (!children.size) action(SIGCHLD, true);
       const ends = [], pid = start(o, ends);
-      if (pid < 0) return pid;
+      // Even if the program did not start: node reads the end of its output.
       ends.forEach((fd, i) => { if (fd >= 0) o.stdio[i].handle.attach(fd); });
+      if (pid < 0) return pid;
       this.pid = pid;
       children.set(pid, this);
       this.setActive(true);
@@ -415,7 +415,7 @@ export function streamBindings({ facts, hooksLater }) {
   }
   const spawnSync = (o) => {
     const ends = [], pid = start(o, ends), t0 = performance.now();
-    if (pid < 0) return { error: pid, status: null, signal: null, output: null, pid: 0 };
+    if (pid < 0) { for (const fd of ends) if (fd >= 0) sys(3, fd); return { error: pid, status: null, signal: null, output: null, pid: 0 }; }
     const input = [], output = ends.map(() => []);
     let open = 0, error = 0, killed = false, total = 0;
     ends.forEach((fd, i) => { if (fd < 0) return; const b = o.stdio[i].input; if (o.stdio[i].readable) input.push({ fd, i, bytes: b ? view(b) : new Uint8Array(0), at: 0 }); if (o.stdio[i].writable || i > 0) open++; else ends[i] = -1; });

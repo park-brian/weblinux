@@ -425,6 +425,16 @@ export function fromShape(name, shape) {
   return b;
 }
 
+const FLUSH = 1, FATAL = 2, IGNORE_BOM = 4; // internal/encoding.js
+/** Decoding of text in other encodings than UTF-8, by the browser's decoders. */
+const converters = {
+  getConverter: (name, flags) => { try { return { decoder: new TextDecoder(name, { fatal: !!(flags & FATAL), ignoreBOM: !!(flags & IGNORE_BOM) }) }; } catch { return undefined; } },
+  decode({ decoder }, input, flags, encoding) {
+    try { return decoder.decode(copyOf(input), { stream: !(flags & FLUSH) }); } catch { throw Object.assign(new TypeError(`The encoded data was not valid for encoding ${encoding}`), { code: 'ERR_ENCODING_INVALID_ENCODED_DATA' }); }
+  },
+};
+const copyOf = (x) => (ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x)).slice();
+
 export function smallBindings({ facts, state, guest, symbols, load, external }) {
   const nop = () => {};
   const P = facts.b_performance, W = facts.b_worker, V = facts.b_v8;
@@ -484,7 +494,7 @@ export function smallBindings({ facts, state, guest, symbols, load, external }) 
     builtins: null,
     block_list: blockList(facts),
     messaging: messaging({ symbols, load }),
-    icu: { icuErrName: () => 'U_ILLEGAL_ARGUMENT_ERROR', transcode: (src, from, to) => { const B = load('buffer').Buffer; return B.from(B.from(src.buffer, src.byteOffset, src.byteLength).toString(from), to); }, getStringWidth: width, hasConverter: (n) => { try { return !!new TextDecoder(n); } catch { return false; } }, decode: null, getConverter: (n, flags) => ({ n, flags }) },
+    icu: { icuErrName: () => 'U_ILLEGAL_ARGUMENT_ERROR', transcode: (src, from, to) => { const B = load('buffer').Buffer; return B.from(B.from(src.buffer, src.byteOffset, src.byteLength).toString(from), to); }, getStringWidth: width, hasConverter: (n) => { try { return !!new TextDecoder(n); } catch { return false; } }, ...converters },
     profiler: { setCoverageDirectory: nop, setSourceMapCacheGetter: nop, takeCoverage: nop, stopCoverage: nop },
     internal_only_v8: { queryObjects: () => [] }, watchdog: {}, stream_pipe: {}, webstorage: {}, quic: {}, wasi: { WASI: class { constructor() { unsupported('WASI'); } } }, sqlite: {},
     http2: null,
