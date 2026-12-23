@@ -1,0 +1,5 @@
+echo hello; ls -la /bin /etc | wc -l; head -2 /etc/os-release
+seq 3000 | sort -r | uniq | wc -l; seq 3000 | awk '{ s += $1 } END { print s }'; seq 20000 | gzip | gunzip | md5sum
+find / -xdev -type f 2>/dev/null | wc -l; i=0; while [ $i -lt 300 ]; do i=$((i+1)); done; echo $i
+cd /tmp; printf 'use std::collections::HashMap;\nfn main() { let mut m = HashMap::new(); m.insert("a".to_string(), 6 * 7); for (k, n) in &m { println!("{k} {n}"); } }\n' > a.rs; rustc a.rs && ./a
+cd /tmp; echo 'fn main() { x; }' > b.rs; rustc b.rs; cargo new -q p && cd p && cargo run -q

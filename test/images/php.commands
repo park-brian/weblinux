@@ -1,0 +1,6 @@
+echo hello; ls -la /bin /etc | wc -l; head -2 /etc/os-release
+seq 3000 | sort -r | uniq | wc -l; seq 3000 | awk '{ s += $1 } END { print s }'; seq 20000 | gzip | gunzip | md5sum
+find / -xdev -type f 2>/dev/null | wc -l; i=0; while [ $i -lt 300 ]; do i=$((i+1)); done; echo $i
+php -r '$w = array_count_values(["b", "a", "b"]); ksort($w); echo json_encode($w), hash("sha256", "x"), preg_replace("/a(.)/", "$1", "abab"), "\n"; try { intdiv(1, 0); } catch (Error $e) { echo $e->getMessage(), "\n"; }'
+cd /tmp; printf '<?php\nclass A { function __construct(private int $n) {} function f(): int { return $this->n * 7; } }\nfor ($i = 0; $i < 1000; $i++) $s = (new A($i))->f();\necho $s, "\\n";\n' > a.php; php a.php; php -v
+php -r '$d = new PDO("sqlite::memory:"); $d->exec("create table t(a)"); $d->exec("insert into t values (42)"); echo $d->query("select a from t")->fetchColumn(), "\n";'
