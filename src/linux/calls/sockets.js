@@ -383,6 +383,7 @@ export class SocketCalls {
   }
 
   sysGetcwd(buf, len) {
+    if (!this.fs.stat(this.proc.cwd)) throw errno(E.ENOENT); // removed
     const b = encoder.encode(this.proc.cwd + '\0');
     if (b.length > len) throw errno(E.ERANGE);
     this.copyOut(buf, b);

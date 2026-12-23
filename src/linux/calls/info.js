@@ -44,13 +44,19 @@ export class InfoCalls {
   }
 
   sysPrlimit(resource, newp, oldp) {
+    const RLIMIT_STACK = 3, RLIMIT_NOFILE = 7;
     if (resource < 0 || resource > 15) throw errno(E.EINVAL);
     if (oldp > 0) {
-      const RLIMIT_STACK = 3, RLIMIT_NOFILE = 7;
       let cur = M64, max = M64;
       if (resource === RLIMIT_STACK) cur = 8n << 20n;
-      if (resource === RLIMIT_NOFILE) { cur = 1024n; max = 4096n; }
+      if (resource === RLIMIT_NOFILE) [cur, max] = this.proc.maxFds.map(BigInt);
       this.copyOut(oldp, concat(u64le(cur), u64le(max)));
+    }
+    if (newp > 0 && resource === RLIMIT_NOFILE) { // the others are taken and not enforced
+      const cur = this.readU64(newp), max = this.readU64(newp + 8);
+      if (cur > max) throw errno(E.EINVAL);
+      if (max > BigInt(this.proc.maxFds[1])) throw errno(E.EPERM);
+      this.proc.maxFds = [Number(cur), Number(max)];
     }
     return 0;
   }

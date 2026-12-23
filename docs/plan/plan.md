@@ -1524,6 +1524,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.18 A C and C++ image | `test/images/gcc.Dockerfile`: gcc, g++ and make on Alpine, with translations of the compilers, assembler and linker | CI builds and runs a C program with gcc and a C++ one with make in Chromium | done (see the notes) |
 | 8.19 Rust, Java and PHP images | `test/images/rust.Dockerfile`, `java.Dockerfile` and `php.Dockerfile`, each with translations of its language's programs | CI builds and runs a program in each in Chromium | done (see the notes) |
 | 8.20 More saved translations | An image's translations take in code that ran 10 times while they were made, not 100. A compiler's cold code was left to the interpreter: 40% of a second `rustc` | The same commands in Chromium with both, taking turns; every image's browser check | done (see the notes) |
+| 8.21 System calls against Linux | The corner cases of files, paths, locks and limits compared with Linux, and what differed fixed; the page's random numbers from the browser | `test/programs/files.c` and a shell test | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1916,6 +1917,25 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - Java's options for its heap, its counters and when it compiles made no
   difference beyond that between runs.
 
+### Notes from step 8.21 (2026-12-23)
+
+- A Python script of 95 calls, mostly errors, was run on Linux and here.
+- `sendfile` into a full pipe lost data: it moved the input's position
+  before the write, which could then block or take only part.
+- The guest's random numbers were the same on every visit to the page, and
+  so were keys made from them. They now come from the browser. Elsewhere
+  runs stay repeatable: `Kernel`'s `random` option is off by default.
+- `rmdir d/.` removed `d`; `a/..` went to `a`'s parent even when `a` is a
+  link; a trailing slash was ignored on files; a file could not be created
+  through a dangling link.
+- `F_GETLK` said that another process had the lock. Raising the limit on
+  open files was accepted and did nothing. `/dev/fd/3` shared the position
+  of descriptor 3 where Linux opens the file anew.
+- A `getrandom` of a huge length, or renaming `/`, stopped the engine.
+- Left as they are, as programs manage without: `O_TMPFILE`, `splice`,
+  `copy_file_range`, `pwrite` on a file opened to append (Linux appends),
+  `fsync` of a pipe, and times finer than a microsecond.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -2017,3 +2037,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-23 | 8.18 | 65 | A C and C++ image for the page: a small program compiles in 2 to 3 s |
 | 2026-12-23 | 8.19 | 66 | Rust, Java and PHP images for the page; Java set to compile less of its own code, which takes `javac` from 26 to 15 s |
 | 2026-12-23 | 8.20 | 67 | Images save translations of code that runs seldom too: a second `gcc` takes a quarter less, a third `rustc` 30% less |
+| 2026-12-23 | 8.21 | 68 | System calls compared with Linux: `sendfile` into a full pipe no longer loses data, the page's random numbers come from the browser, and paths, locks and limits follow Linux |

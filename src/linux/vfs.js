@@ -185,9 +185,8 @@ export class Vfs {
     return r.node;
   }
 
-  /** Create an entry; throws EEXIST. */
-  add(path, node) {
-    const r = this.walk(path, false);
+  /** Create an entry at `path`, or where a walk to it ended; throws EEXIST. */
+  add(path, node, r = this.walk(path, false)) {
     if (r.node) throw errno(E.EEXIST);
     if (!r.parent) throw errno(E.ENOENT);
     r.parent.dir().set(r.name, node);
@@ -196,7 +195,7 @@ export class Vfs {
     return node;
   }
 
-  create(path, mode) { return this.add(path, new Inode(this, S_IFREG | (mode & 0o7777))); }
+  create(path, mode, at) { return this.add(path, new Inode(this, S_IFREG | (mode & 0o7777)), at); }
 
   mkdir(path, mode) {
     const n = new Inode(this, S_IFDIR | (mode & 0o7777));
@@ -238,7 +237,6 @@ export class Vfs {
     if (!r.node) throw errno(E.ENOENT);
     if (!r.node.isDir) throw errno(E.ENOTDIR);
     if (r.node === this.root) throw errno(E.EBUSY);
-    if (r.name === '.') throw errno(E.EINVAL);
     const entries = r.node.dir();
     for (const name of [...entries.keys()]) if (r.node.child(name)) throw errno(E.ENOTEMPTY);
     r.parent.dir().delete(r.name);
@@ -251,7 +249,7 @@ export class Vfs {
     const a = this.walk(oldPath, false);
     if (!a.node) throw errno(E.ENOENT);
     const b = this.walk(newPath, false);
-    if (!b.parent) throw errno(E.EBUSY);
+    if (!a.parent || !b.parent) throw errno(E.EBUSY);
     if (a.node === b.node) return;
     if (a.node.isDir) {
       // A directory cannot move inside itself.

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startShell } from '../src/shell.js';
+import { Kernel } from '../src/linux/kernel.js';
 import { ImageFS } from '../src/linux/imagefs.js';
 import { Screen } from '../web/screen.js';
 
@@ -19,6 +20,8 @@ test('the image boots to a prompt on a terminal and runs a pipeline', { skip: !e
     assert.match(screen.text().join('\n'), re);
   };
   await until(/^~ [$#]$/m);
+  // Keys made in the guest cannot be foretold: its random numbers are the host's, not a kernel's repeatable ones.
+  assert.notDeepEqual(shell.kernel.randomBytes(16), new Kernel({ fs }).randomBytes(16));
   shell.input(new TextEncoder().encode('echo hi | tr a-z A-Z; stty size\r'));
   await until(/^HI\n24 80$/m);
   shell.resize(30, 100);
