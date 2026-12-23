@@ -43,7 +43,9 @@ export function serve({ port = 8080, host = '127.0.0.1', root = ROOT, quiet = fa
     if (!st) { res.writeHead(404); res.end('not found'); if (!quiet) console.log(404, url.pathname); return; }
     // Any origin may load it, as from a CDN (tools/browser-shell.js --cross-origin).
     res.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'content-length': st.size, 'cache-control': 'no-cache',
-      'access-control-allow-origin': '*' });
+      'access-control-allow-origin': '*',
+      // Pages of this server share memory with their workers (web/node-host.js).
+      'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp', 'cross-origin-resource-policy': 'cross-origin' });
     createReadStream(path).pipe(res);
   });
   if (relay) server.on('upgrade', (req, socket) => {

@@ -108,6 +108,7 @@ export class Task {
     this.dead = false;
     this.futexWoken = false;
     this.insns = 0;
+    this.hosted = null;  // the channel of a thread that runs outside the kernel (node/host.js)
   }
 }
 
@@ -129,8 +130,10 @@ export class Kernel {
    * @param {(address: {family: number, ip: string, port: number}, events: {data(b: Uint8Array): void, end(): void, close(): void}) =>
    *   Promise<{write(b: Uint8Array): void, end(): void, close(): void}>} [opts.connect] TCP connections that leave the guest
    *   (sockets.js, connectOut): resolves to the connection once it is made, or rejects with an errno; without it they fail with ENETUNREACH
+   * @param {import('../node/host.js').NodeHost} [opts.host] runs node programs outside the guest's processor
    */
-  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null, connect = null }) {
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null, connect = null, host = null }) {
+    this.host = host;
     this.recordRoundTrip = recordRoundTrip;
     this.translator = translate === true ? new Translator() : translate || null;
     this.wallClock = now;
@@ -268,6 +271,13 @@ export class Kernel {
     if (!st) throw errno(E.ENOENT);
     if ((st.mode & S_IFMT) === S_IFDIR) throw errno(E.EACCES);
     if (!(st.mode & 0o111)) throw errno(E.EACCES);
+    const hostedExe = this.host && this.realpath(abs);
+    if (hostedExe && this.host.accepts(hostedExe, st.size, argv, env)) {
+      const { mem, cpu, started } = this.host.load(this, task, hostedExe, argv, env);
+      this.replaceImage(task, { mem, cpu, brk: 0, abs, exe: hostedExe, argv, env });
+      started();
+      return;
+    }
     const bytes = this.fs.readFile(abs);
     if (bytes[0] === 0x23 && bytes[1] === 0x21) { // #!
       if (depth > 4) throw errno(E.ELOOP);
@@ -306,12 +316,19 @@ export class Kernel {
     }
     this.onExecutable?.(exe);
     if (image.interp) this.onExecutable?.(this.realpath(image.interp));
+    this.replaceImage(task, { mem, cpu, brk: image.brk, abs, exe, argv, env });
+  }
+
+  /** The end of exec: the process goes on with a new memory and registers. */
+  replaceImage(task, { mem, cpu, brk, abs, exe, argv, env }) {
+    const proc = task.proc;
     // Point of no return: other threads end, the old memory goes.
     for (const t of proc.tasks) if (t !== task) this.endTask(t);
     this.dropMemory(proc.mem);
     proc.mem = mem;
     task.cpu = cpu;
-    proc.brkStart = proc.brk = image.brk;
+    proc.brkStart = proc.brk = brk;
+    task.hosted = proc.hosted = null;
     proc.exePath = exe;
     proc.comm = abs.slice(abs.lastIndexOf('/') + 1).slice(0, 15);
     proc.argv = argv;
@@ -492,13 +509,21 @@ export class Kernel {
           if (b.events === this.events && !(b.deadline <= this.now())) continue;
           task.blocked = null;
         }
-        ran = true;
-        this.runSlice(task, slice);
+        if (task.hosted) {
+          if (!task.hosted.requested) continue;
+          ran = true;
+          this.task = task;
+          this.host.serve(this, task);
+        } else {
+          ran = true;
+          this.runSlice(task, slice);
+        }
         if (this.insns >= maxInstructions) return { timedOut: true, deadlock: false };
         if (yieldAt !== Infinity && performance.now() >= yieldAt) return { timedOut: false, deadlock: false, yielded: true };
       }
       if (!ran && this.events === events) {
         const next = this.nextDeadline();
+        if (this.host?.spin(Math.min(0.3, Math.max(0, next - this.now())))) continue;
         // Everything waits. With a real clock, or while the host works on
         // something a task waits for (a fetch, a name), the host calls again
         // at the deadline or on a change; otherwise time jumps to the deadline.
@@ -640,6 +665,7 @@ export class Kernel {
     const proc = task.proc;
     const act = this.action(proc, sig);
     if (act.handler === S.SIG_IGN) return;
+    if (proc.hosted && act.handler !== S.SIG_DFL) { proc.hosted.worker.postMessage({ type: 'signal', signal: sig }); return; }
     if (act.handler === S.SIG_DFL) {
       const kind = S.defaultAction(sig);
       if (kind === 'ignore') return;
@@ -1061,6 +1087,7 @@ export class Kernel {
       case 318: { const n = this.argNum(1); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
       case 332: case 334: case 434: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, pidfd_open, clone3, openat2, fchmodat2: callers fall back
     }
+    if (nr >= 5000 && this.proc.hosted) return this.host.dispatch(this, nr);
     this.unknown.set(nr, (this.unknown.get(nr) ?? 0) + 1);
     return -E.ENOSYS;
   }

@@ -19,6 +19,7 @@ import { Overlay } from '../src/linux/overlay.js';
 import { Translator } from '../src/translate.js';
 import { translatorVersion, openTranslationCache, openPrebuilt } from './translation-cache.js';
 import { openOverlayStore } from './overlay-store.js';
+import { openNodeHost } from './node-host.js';
 
 let shell = null;
 const enc = new TextEncoder();
@@ -48,8 +49,9 @@ self.onmessage = async ({ data: m }) => {
       const store = await openOverlayStore(m.image).catch(warn);
       overlay = store && new Overlay(store);
       if (m.reset) await overlay?.clear();
+      const host = await openNodeHost(m.image).catch(warn);
       // Names resolve through DNS over HTTPS (src/linux/dns.js); connections go out through the relay, if there is one.
-      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), connect: m.relay ? relayConnector(m.relay) : null, overlay, onExecutable: prebuilt && onExecutable, output: (b) => self.postMessage({ type: 'output', data: b }) });
+      shell = await startShell({ fs, rows: m.rows, cols: m.cols, translate, resolve: dohResolver(), connect: m.relay ? relayConnector(m.relay) : null, overlay, host, onExecutable: prebuilt && onExecutable, output: (b) => self.postMessage({ type: 'output', data: b }) });
     } catch (e) {
       self.postMessage({ type: 'status', text: `cannot load ${m.image}: ${e.message}` });
       return;
