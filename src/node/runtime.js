@@ -49,41 +49,42 @@ async function prepare({ lib }) {
   const symbols = { __proto__: null }, privateSymbols = core.privateSymbols(facts.priv, facts.b_util.privateSymbols);
   for (const s of facts.sym) symbols[s] = Symbol(s);
   settleWebAssembly();
+  functionImports(() => mods);
   hideBrowser();
 
   // process, before node's library fills it in.
   const processPrototype = Object.create(Object.prototype, { constructor: { value: function process() {}, writable: true, configurable: true, enumerable: false } }); // eslint-disable-line
-  const process = Object.create(processPrototype);
+  const guest = Object.create(processPrototype);
   const exitInfo = new Int32Array(3);
-  Object.assign(process, { version: `v${facts.versions.node}`, versions: facts.versions, arch: 'x64', platform: 'linux', release: facts.release });
-  process[privateSymbols.exit_info_private_symbol] = exitInfo;
+  Object.assign(guest, { version: `v${facts.versions.node}`, versions: facts.versions, arch: 'x64', platform: 'linux', release: facts.release });
+  guest[privateSymbols.exit_info_private_symbol] = exitInfo;
 
   const primordials = {};
   const compiled = (id) => { if (!modules[id] && lazy[id]) { importLazy(`${lib}${lazy[id]}`, modules); } return modules[id]; };
   for (const id of ['primordials', 'domexception', 'messageport']) modules[`internal/per_context/${id}`](core.perContext[id] ?? {}, primordials, privateSymbols, symbols);
 
   let internals = null;
-  const require = (id) => internals.require(id);
+  const load = (id) => internals.load(id);
   const fatal = { trigger: (e, fromPromise) => onFatal(e, fromPromise) };
   const buffers = bufferBindings({ facts });
-  const files = fsBinding({ Buffer: () => require('buffer').Buffer, facts });
+  const files = fsBinding({ Buffer: () => load('buffer').Buffer, facts });
   symbols.fs_use_promises_symbol = files.fs.kUsePromises;
-  const mods = moduleBindings({ facts, require, symbols: { ...symbols, ...privateSymbols }, process });
+  const mods = moduleBindings({ facts, load, symbols: { ...symbols, ...privateSymbols } });
   const types = core.typeBindings({ isNamespace: mods.isNamespace, proxies, external });
   const asyncs = core.asyncBindings({ facts });
   hooks.onclose = symbols.handle_onclose;
   streams = streamBindings({ facts });
-  const small = core.smallBindings({ facts, state, process, symbols, require, external });
+  const small = core.smallBindings({ facts, state, guest, symbols, load, external });
   const ids = facts.natives.filter((id) => modules[id] || lazy[id]);
   const bindings = {
     __proto__: null,
-    ...small, ...asyncs, ...core.loopBindings({ facts }), ...core.processBindings({ facts, state, process, fatal }),
+    ...small, ...asyncs, ...core.loopBindings({ facts }), ...core.processBindings({ facts, state, guest, fatal }),
     ...streams, ...buffers, url: urlBinding(),
     fs: files.fs, fs_dir: files.fs_dir, fs_event_wrap: files.fs_event_wrap,
     modules: { ...files.modules }, contextify: mods.contextify, module_wrap: mods.module_wrap,
-    types, util: core.utilBinding({ facts, types, symbols: privateSymbols, proxies, require }), errors: core.errorsBinding({ facts, fatal }),
+    types, util: core.utilBinding({ facts, types, symbols: privateSymbols, proxies, load }), errors: core.errorsBinding({ facts, fatal }),
     http_parser: httpParserBinding({ facts }),
-    builtins: { builtinIds: ids, config: facts.builtinsConfig, natives: {}, builtinCategories: { canBeRequired: ids, cannotBeRequired: [] }, hasCachedBuiltins: () => true, setInternalLoaders(binding, req) { internals = { require: req, internalBinding: binding }; }, compileFunction: compiled },
+    builtins: { builtinIds: ids, config: facts.builtinsConfig, natives: {}, builtinCategories: { canBeRequired: ids, cannotBeRequired: [] }, hasCachedBuiltins: () => true, setInternalLoaders(binding, req) { internals = { load: req, internalBinding: binding }; }, compileFunction: compiled },
     serdes: serdes(facts),
   };
   // What is rarely used is made when it is.
@@ -96,25 +97,25 @@ async function prepare({ lib }) {
   };
   const optionsBefore = core.parseOptions(facts, ['node'], '');
   state.options = optionsBefore.values;
-  process.env = {};
-  process.argv = ['node']; process.execArgv = [];
+  guest.env = {};
+  guest.argv = ['node']; guest.execArgv = [];
 
-  modules['internal/bootstrap/realm'](process, () => { throw new Error('No such binding'); }, getInternalBinding, primordials);
-  const run = (id) => compiled(id)(process, internals.require, internals.internalBinding, primordials);
+  modules['internal/bootstrap/realm'](guest, () => { throw new Error('No such binding'); }, getInternalBinding, primordials);
+  const run = (id) => compiled(id)(guest, internals.load, internals.internalBinding, primordials);
   run('internal/bootstrap/node');
   run('internal/bootstrap/web/exposed-wildcard');
   run('internal/bootstrap/web/exposed-window-or-worker');
   run('internal/bootstrap/switches/is_main_thread');
   run('internal/bootstrap/switches/does_own_process_state');
   callSites();
-  hooks.module = internals.require('internal/async_hooks');
-  const { Buffer } = internals.require('buffer');
-  streams.setBuffer((u) => Buffer.from(u.buffer, u.byteOffset, u.byteLength));
-  node = { process, exitInfo, run, require: internals.require, facts, fatal };
+  hooks.module = internals.load('internal/async_hooks');
+  const { Buffer } = internals.load('buffer');
+  streams.setBuffer((u) => Buffer['from'](u.buffer, u.byteOffset, u.byteLength));
+  node = { guest, exitInfo, run, load: internals.load, facts, fatal };
   // Modules most programs use, so that they are there when one starts.
-  for (const id of ['internal/modules/run_main', 'net', 'stream', 'child_process', 'internal/fs/streams']) internals.require(id);
+  for (const id of ['internal/modules/run_main', 'net', 'stream', 'child_process', 'internal/fs/streams']) internals.load(id);
 
-  env.process = process;
+  env.process = guest;
   env.onFatal = onFatal;
   env.onEmpty = onEmpty;
   on('unhandledrejection', (e) => { e.preventDefault(); core.settled.set(e.promise, [2, e.reason]); reject(0, e.promise, e.reason); });
@@ -128,14 +129,15 @@ function importLazy(url, modules) { host.nodeLib = { modules }; Object.definePro
 // ---- the program ----
 
 function start({ argv, env: vars, exe, pid, cwd }) {
-  const { process, facts, run } = node;
+  const { guest, facts, run } = node;
   Object.assign(state, { exe, pid, cwd });
-  process.env = core.environment(vars);
-  const o = core.parseOptions(facts, argv, process.env.NODE_OPTIONS);
+  Object.assign(core.program, { exe, argv, env: vars });
+  guest.env = core.environment(vars);
+  const o = core.parseOptions(facts, argv, guest.env.NODE_OPTIONS);
   Object.assign(state, { options: o.values, execArgv: o.execArgv, argv: [argv[0], ...o.rest], title: argv[0] });
   if (o.errors.length) { for (const e of o.errors) core.writeAll(2, `${argv[0]}: ${e}\n`); sys(231, 9); }
   const v = o.values;
-  if (v['--version']) { core.writeAll(1, `${process.version}\n`); sys(231, 0); }
+  if (v['--version']) { core.writeAll(1, `${guest.version}\n`); sys(231, 0); }
   loop.start(() => {
     // As node::LoadEnvironment chooses.
     const first = o.rest[0];
@@ -159,20 +161,18 @@ function onEmpty(alive) {
   // A rejection nobody handled is reported in a task after this one.
   if (!last) { last = true; hostTimeout(() => { loop.wake(); }, 0); return; }
   last = false;
-  const { process, exitInfo } = node;
-  if (!node.idle) { node.idle = true; loop.enter(() => process.emit('beforeExit', exitInfo[2] ? exitInfo[1] : 0)); if (alive()) { node.idle = false; } loop.wake(); return; }
+  const { guest, exitInfo } = node;
+  if (!node.idle) { node.idle = true; loop.enter(() => guest.emit('beforeExit', exitInfo[2] ? exitInfo[1] : 0)); if (alive()) { node.idle = false; } loop.wake(); return; }
   node.idle = false;
   if (alive()) return;
   leave();
 }
 function leave() {
-  const { process, exitInfo } = node;
+  const { guest, exitInfo } = node;
   let code = exitInfo[2] ? exitInfo[1] : 0;
-  if (!process._exiting) {
-    const unsettled = !exitInfo[2] && node.require('internal/modules/run_main').getUnsettled?.();
-    void unsettled;
-    process._exiting = true;
-    loop.enter(() => process.emit('exit', code));
+  if (!guest._exiting) {
+    guest._exiting = true;
+    loop.enter(() => guest.emit('exit', code));
     code = exitInfo[2] ? exitInfo[1] : code;
   }
   exit(code);
@@ -180,15 +180,15 @@ function leave() {
 
 let failing = false;
 function onFatal(e, fromPromise) {
-  const { process, exitInfo } = node ?? {};
+  const { guest, exitInfo } = node ?? {};
   if (!node || failing) { core.writeAll(2, `${e?.stack ?? e}\n`); exit(7); }
   failing = true;
   let handled = false;
   const shown = describe(e);
-  try { handled = process._fatalException(e, fromPromise) !== false; } catch (again) { core.writeAll(2, `${describe(again)}\n\nNode.js ${process.version}\n`); exit(7); }
+  try { handled = guest._fatalException(e, fromPromise) !== false; } catch (again) { core.writeAll(2, `${describe(again)}\n\nNode.js ${guest.version}\n`); exit(7); }
   failing = false;
   if (handled) return;
-  core.writeAll(2, `${shown}\n\nNode.js ${process.version}\n`);
+  core.writeAll(2, `${shown}\n\nNode.js ${guest.version}\n`);
   exit(exitInfo[2] && exitInfo[1] ? exitInfo[1] : 1);
 }
 
@@ -198,7 +198,7 @@ function describe(e) {
   const isError = typeof e === 'object' && e !== null && (e instanceof Error || Object.prototype.toString.call(e) === '[object Error]');
   let text;
   try {
-    if (isError) { fatal.before?.(e); text = fatal.after?.(e) ?? e.stack; } else text = `Uncaught:\n${node.require('internal/util/inspect').inspect(e)}`;
+    if (isError) { fatal.before?.(e); text = fatal.after?.(e) ?? e.stack; } else text = `Uncaught:\n${node.load('internal/util/inspect').inspect(e)}`;
   } catch { text = String(e?.stack ?? e); }
   if (typeof text !== 'string') text = String(e?.stack ?? e);
   let where = '';
@@ -259,6 +259,24 @@ function callSites() {
   Object.defineProperty(Error, 'prepareStackTrace', { configurable: true, enumerable: false, get: () => current, set(fn) { current = wrap(fn); } });
 }
 
+/** `new Function` with an import() in it: the browser's would take it. */
+function functionImports(mods) {
+  const HostFunction = Function;
+  const F = function Function(...args) { // eslint-disable-line
+    const body = args.length ? `${args[args.length - 1]}` : '';
+    if (/\bimport\s*\(/.test(body)) {
+      // It imports as the script that made it would.
+      const from = core.callSites(1, 1)[0]?.getScriptNameOrSourceURL();
+      return mods().functionWithImport(args.slice(0, -1).map(String), body, from?.startsWith('/') || from?.startsWith('file:') ? from : undefined);
+    }
+    return Reflect.construct(HostFunction, args, new.target && new.target !== F ? new.target : HostFunction);
+  };
+  F.prototype = HostFunction.prototype;
+  Object.defineProperty(F, 'length', { value: 1 });
+  Object.defineProperty(HostFunction.prototype, 'constructor', { value: F, writable: true, configurable: true, enumerable: false });
+  Object.defineProperty(globalThis, 'Function', { value: F, writable: true, configurable: true, enumerable: false });
+}
+
 /** Take away what only browsers have: programs look for it to tell where they are. */
 function hideBrowser() {
   const keep = new Set(['Object', 'Function', 'Array', 'Number', 'parseFloat', 'parseInt', 'Infinity', 'NaN', 'undefined', 'Boolean', 'String', 'Symbol', 'Date', 'Promise', 'RegExp', 'Error', 'AggregateError', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'SuppressedError', 'DisposableStack', 'AsyncDisposableStack', 'globalThis', 'JSON', 'Math', 'Intl', 'ArrayBuffer', 'Atomics', 'Uint8Array', 'Int8Array', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'Uint8ClampedArray', 'BigUint64Array', 'BigInt64Array', 'DataView', 'Map', 'BigInt', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'Proxy', 'Reflect', 'FinalizationRegistry', 'Iterator', 'SharedArrayBuffer', 'Temporal', 'decodeURI', 'decodeURIComponent', 'encodeURI', 'encodeURIComponent', 'escape', 'unescape', 'eval', 'isFinite', 'isNaN', 'console', 'WebAssembly']);
@@ -269,4 +287,4 @@ function hideBrowser() {
   Object.defineProperty(globalThis, 'console', { value: c, writable: true, configurable: true, enumerable: false });
 }
 
-function serdes(facts) { void facts; const no = () => { throw new Error('v8.serialize is not supported yet by this node'); }; return { Serializer: class { constructor() { no(); } }, Deserializer: class { constructor() { no(); } } }; }
+function serdes(facts) { void facts; const no = () => core.unsupported('v8.serialize'); return { Serializer: class { constructor() { no(); } }, Deserializer: class { constructor() { no(); } } }; }

@@ -7,9 +7,10 @@ const globalEval = self.eval;
 const URL_COMMENT = /\/\/[#@]\s*sourceMappingURL=(\S+)\s*$/;
 const named = (source, filename) => `${source}\n//# sourceURL=${String(filename).replace(/[\r\n]/g, ' ')}`;
 
-export function moduleBindings({ facts, require, symbols, process }) {
+export function moduleBindings({ facts, load, symbols }) {
   let acornModule;
-  const acorn = () => (acornModule ??= require('internal/deps/acorn/acorn/dist/acorn'));
+  const emptyBuffer = () => { const { Buffer } = load('buffer'); return Buffer['alloc'](0); };
+  const acorn = () => (acornModule ??= load('internal/deps/acorn/acorn/dist/acorn'));
   let importDynamically, initImportMeta;
   const importer = (symbol, referrer) => (specifier, options) => {
     let s;
@@ -18,7 +19,7 @@ export function moduleBindings({ facts, require, symbols, process }) {
   };
   const USES_IMPORT = /\bimport\s*(?:\(|\/\*)/;
 
-  /** The text of a script, with import() made to work; `needs` says whether it takes $import. */
+  /** The text of a script, with import() made to work; `needs` says whether it takes $wl_import. */
   const prepare = (source) => {
     if (source.startsWith('#!')) source = `//${source.slice(2)}`;
     if (!USES_IMPORT.test(source)) return { source, needs: false };
@@ -31,10 +32,15 @@ export function moduleBindings({ facts, require, symbols, process }) {
     const p = prepare(source);
     // On one line with the source's first, so that lines keep their numbers.
     if (!p.needs) return globalEval(named(`(function (${params.join(', ')}) { ${p.source}\n})`, filename));
-    return globalEval(named(`(function ($import) { return (function (${params.join(', ')}) { ${p.source}\n}) })`, filename))(importer(symbol, filename));
+    return globalEval(named(`(function ($wl_import) { return (function (${params.join(', ')}) { ${p.source}\n}) })`, filename))(importer(symbol, filename));
   };
   const ESM_ERRORS = /Cannot use import statement outside a module|Unexpected token 'export'|Cannot use 'import\.meta' outside a module|import\.meta|await is only valid/;
   const parsesAsModule = (source) => { try { acorn().parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true }); return true; } catch { return false; } };
+
+  const functionWithImport = (params, body, from) => {
+    const text = prepare(body).source;
+    return globalEval(`(function ($wl_import) { return function anonymous(${params.join(',')}\n) {\n${text}\n} })`)(importer(symbols.vm_dynamic_import_default_internal, from));
+  };
 
   // ---- contexts: objects that serve as globals ----
 
@@ -45,7 +51,7 @@ export function moduleBindings({ facts, require, symbols, process }) {
     const target = typeof sandbox === 'symbol' ? {} : sandbox;
     const lexical = Object.create(null); // let, const and class at the top of scripts
     const proxy = new Proxy(target, {
-      has: (t, k) => typeof k === 'string' && k !== '$import' && k !== '$code',
+      has: (t, k) => typeof k === 'string' && k !== '$wl_import' && k !== '$wl_code',
       get(t, k, r) {
         if (k === Symbol.unscopables) return undefined;
         if (k in lexical) return lexical[k];
@@ -84,7 +90,7 @@ export function moduleBindings({ facts, require, symbols, process }) {
     const was = state.probing;
     state.probing = /\btypeof\b/.test(source);
     try {
-      return globalEval('(function ($scope, $import, $code) { with ($scope) { return eval($code); } })').call(state.target, state.proxy, importer(script.symbol, script.filename), named(code, script.filename));
+      return globalEval('(function ($wl_scope, $wl_import, $wl_code) { with ($wl_scope) { return eval($wl_code); } })').call(state.target, state.proxy, importer(script.symbol, script.filename), named(code, script.filename));
     } finally { state.probing = was; }
   };
 
@@ -100,16 +106,16 @@ export function moduleBindings({ facts, require, symbols, process }) {
       this.sourceMapURL = URL_COMMENT.exec(code)?.[1];
       if (cachedData) this.cachedDataRejected = true;
       // Syntax errors come when a script is made, not when it runs.
-      try { new HostFunction('$import', p.source); } catch (e) { if (e instanceof SyntaxError && !/^Illegal return/.test(e.message)) throw fixError(e, filename); }
+      try { new HostFunction('$wl_import', p.source); } catch (e) { if (e instanceof SyntaxError && !/^Illegal return/.test(e.message)) throw fixError(e, filename); }
     }
     runInContext(sandbox) {
       if (sandbox === null) {
-        if (this.needs) return globalEval(`(function ($import, $code) { return eval($code); })`)(importer(this.symbol, this.filename), named(this.source, this.filename));
+        if (this.needs) return globalEval(`(function ($wl_import, $wl_code) { return eval($wl_code); })`)(importer(this.symbol, this.filename), named(this.source, this.filename));
         return globalEval(named(this.source, this.filename));
       }
       return runIn(contexts.get(sandbox) ?? (makeContext(sandbox), contexts.get(sandbox)), this);
     }
-    createCachedData() { return require('buffer').Buffer.alloc(0); }
+    createCachedData() { return emptyBuffer(); }
   }
   const HostFunction = Function;
 
@@ -120,7 +126,7 @@ export function moduleBindings({ facts, require, symbols, process }) {
       try {
         if (parsingContext) {
           const state = contexts.get(parsingContext);
-          fn = globalEval(named(`(function ($scope, $import) { with ($scope) { return (function (${(params ?? []).join(', ')}) { ${prepare(code).source}\n}); } })`, filename))(state.proxy, importer(symbol, filename));
+          fn = globalEval(named(`(function ($wl_scope, $wl_import) { with ($wl_scope) { return (function (${(params ?? []).join(', ')}) { ${prepare(code).source}\n}); } })`, filename))(state.proxy, importer(symbol, filename));
         } else fn = compile(code, filename, params ?? [], symbol);
       } catch (e) { throw fixError(e, filename); }
       return { __proto__: null, function: fn, sourceMapURL: URL_COMMENT.exec(code)?.[1], sourceURL: undefined };
@@ -310,12 +316,12 @@ export function moduleBindings({ facts, require, symbols, process }) {
     }
     evaluate() { return this.#runAsync(); }
     evaluateSync(filename, parent) {
-      if (this.isGraphAsync()) throw Object.assign(new Error(`require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.`), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
+      if (this.isGraphAsync()) throw Object.assign(new Error(`${'require'}() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.`), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
       this.#runSync();
       this.#done ??= Promise.resolve();
       return this.getNamespace();
     }
-    createCachedData() { return require('buffer').Buffer.alloc(0); }
+    createCachedData() { return emptyBuffer(); }
   }
 
   const module_wrap = {
@@ -333,5 +339,5 @@ export function moduleBindings({ facts, require, symbols, process }) {
     },
     throwIfPromiseRejected() {},
   };
-  return { contextify, module_wrap, isNamespace: (x) => namespaces.has(x) };
+  return { contextify, module_wrap, functionWithImport, isNamespace: (x) => namespaces.has(x) };
 }

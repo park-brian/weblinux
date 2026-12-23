@@ -28,3 +28,4 @@ export const HOST_SPAWN = 5002;      // (json, len) -> pid
 export const HOST_READ = 5003;       // (fd, buf, len): read, never waiting (EAGAIN)
 export const HOST_WRITE = 5004;      // (fd, buf, len): write, never waiting
 export const HOST_WRITE_FILE = 5005; // (path, flags, mode, buf, len) -> 0: open, write, close
+export const HOST_GUEST = 5006;      // () -> 0: this process's next execve of node is to run the guest's own

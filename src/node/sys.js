@@ -16,11 +16,12 @@ export function attach(memory, doorbell) {
   bell = new Int32Array(doorbell);
 }
 
-export let calls = 0;
+/** Whether this process has done what cannot be done twice: said something, taken input, started a program or listened (runtime.js, `useGuestNode`). */
+export let committed = false;
 
 /** Make a call and wait for it. Returns the kernel's result: negative for an errno. */
 export function sys(nr, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0) {
-  calls++;
+  if ((nr === 1 || nr === C.HOST_WRITE || nr === 20) ? a === 1 || a === 2 : (nr === 0 || nr === C.HOST_READ) ? a === 0 : nr === C.HOST_SPAWN || nr === 50) committed = true;
   i32[C.NR] = nr;
   f64[1] = a; f64[2] = b; f64[3] = c; f64[4] = d; f64[5] = e; f64[6] = f;
   Atomics.store(i32, 0, C.REQUEST);

@@ -113,8 +113,8 @@ export class NodeHost {
    * process with `argv` and `env`. Its contents are not read: they need
    * not even be fetched.
    */
-  accepts(exe, size, argv, env) {
-    if (this.binaries[exe] !== size || env.includes('WEBLINUX_NODE=guest')) return false;
+  accepts(exe, size, argv, env, proc) {
+    if (this.binaries[exe] !== size || proc.guestNode || env.includes('WEBLINUX_NODE=guest')) return false;
     return !argv.some((a) => /^--(inspect|prof|cpu-prof|heap-prof|build-snapshot)/.test(a));
   }
 
@@ -212,6 +212,7 @@ export class NodeHost {
           return nr === C.HOST_READ ? k.sysRead(k.argInt(0), k.argPtr(1), k.argNum(2)) : k.sysWrite(k.argInt(0), k.argPtr(1), k.argNum(2));
         } finally { f.flags = (f.flags & ~O_NONBLOCK) | (was & O_NONBLOCK); }
       }
+      case C.HOST_GUEST: k.proc.guestNode = true; return 0;
       case C.HOST_SPAWN: return this.spawn(k, JSON.parse(utf8(k.copyIn(k.argPtr(0), k.argNum(1)))));
     }
     return -E.ENOSYS;

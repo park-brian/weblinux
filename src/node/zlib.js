@@ -2,6 +2,7 @@
 // at a time, and can stop anywhere.
 
 import { enc } from './sys.js';
+import { unsupported } from './core.js';
 import { AsyncWrap } from './wrap.js';
 import { complete, ref, unref } from './loop.js';
 
@@ -453,7 +454,7 @@ export function zlibBinding({ facts }) {
     reset() { this.#s.reset(); } close() { this.#closed = true; } getAsyncIdOf() { return this.getAsyncId(); }
   }
   class Zlib extends ZlibBase { constructor(mode) { super(); this.setup_ = mode; Object.defineProperty(this, 'setup_', { enumerable: false }); } init(windowBits, level, memLevel, strategy, state, cb, dictionary) { this.setup(new Stream(this.setup_, level, dictionary && new Uint8Array(dictionary.buffer, dictionary.byteOffset, dictionary.byteLength)), state, cb); } }
-  const none = (what) => class extends ZlibBase { constructor() { super(); throw Object.assign(new Error(`${what} is not supported yet by this node`), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' }); } };
+  const none = (what) => class extends ZlibBase { constructor() { super(); unsupported(what); } };
   return { Zlib, BrotliEncoder: none('Brotli'), BrotliDecoder: none('Brotli'), ZstdCompress: none('Zstandard'), ZstdDecompress: none('Zstandard'), crc32: (d, v) => crc32(typeof d === 'string' ? enc.encode(d) : new Uint8Array(d.buffer, d.byteOffset, d.byteLength), v), ZLIB_VERSION: facts.b_zlib.ZLIB_VERSION };
 }
 export { Stream, DEFLATE, INFLATE, GZIP, GUNZIP, DEFLATERAW, INFLATERAW, UNZIP };

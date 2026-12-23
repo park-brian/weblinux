@@ -1,10 +1,13 @@
 // The event loop of a hosted process, on the worker's.
 //
 // Node's phases are kept: timers, completed operations, polling, immediates,
-// closing handles; and between any two callbacks, every process.nextTick
+// closing handles; and between any two callbacks, every guest.nextTick
 // callback and then every microtask. JavaScript cannot run its microtasks
 // itself, only return to the engine, which then does. So each callback runs
-// in a task of its own, posted to a message channel.
+// in a task of its own, posted to a message channel. Where node's library runs
+// many timers or immediates in one go, it asks for microtasks between them
+// (`runMicrotasks`): that ends the run, as an error in one would, and the next
+// task takes up the rest.
 //
 // What waits on descriptors goes through an epoll instance that the reactor
 // thread waits on (sys.js), as libuv's does.
@@ -45,7 +48,7 @@ export function unref() { refs--; if (!refs) wake(); }
 
 const t0 = performance.now();
 export const now = () => Math.floor(performance.now() - t0);
-let timerAt = -1, timerRef = true, hostTimer = 0;
+let timerAt = -1, timerRef = false, hostTimer = 0;
 export function scheduleTimer(ms) {
   const at = now() + Math.max(1, ms);
   timerAt = at;
@@ -59,16 +62,23 @@ export function toggleTimerRef(on) { timerRef = on; if (!on) wake(); }
 
 // ---- calling the program ----
 
-/** Run a callback from the loop, then the ticks it leaves; microtasks follow once this returns. */
+/** Run a callback from the loop, then the ticks it leaves; microtasks follow once this returns. Returns whether it ran to its end. */
 export function enter(fn, asyncId = 0, triggerId = 0) {
   running = true;
   const ids = env.asyncIdFields;
   if (ids) { ids[0] = asyncId; ids[1] = triggerId; }
-  try { fn(); } catch (e) { env.onFatal(e, false); }
+  let whole = true;
+  try { fn(); } catch (e) { whole = false; if (e !== CUT) env.onFatal(e, false); }
+  batch = false;
   if (ids) { ids[0] = 0; ids[1] = 0; env.asyncHookFields[7] = 0; }
   if (env.tickInfo[0]) runTicks();
   running = false;
+  return whole;
 }
+const CUT = Symbol('microtasks');
+let batch = false;
+/** Called by node's library in the middle of a turn, where nothing can run them, unless it ends. */
+export function runMicrotasks() { if (batch) { batch = false; throw CUT; } }
 function runTicks() {
   for (;;) {
     try { env.tickCallback.call(env.process); return; } catch (e) { env.onFatal(e, false); if (!env.tickInfo[0]) return; }
@@ -105,7 +115,7 @@ function turn() {
       }
       phase = 2;
       poll();
-    } else if (p === 2) { phase = 3; if (env.immediateInfo[0] || env.immediateInfo[2]) { enter(env.processImmediate); if (env.immediateInfo[2]) phase = 2; wake(); return; } }
+    } else if (p === 2) { phase = 3; if (env.immediateInfo[0] || env.immediateInfo[2]) { batch = true; enter(env.processImmediate); if (env.immediateInfo[2]) phase = 2; wake(); return; } }
     else { phase = 0; if (closing.length) { enter(closing.shift()); if (closing.length) phase = 3; wake(); return; } }
   }
   poll();
@@ -115,8 +125,9 @@ function turn() {
 function timers() {
   timerAt = -1;
   let next = 0;
-  enter(() => { next = env.processTimers(now()); });
-  if (next) {
+  batch = true;
+  const whole = enter(() => { next = env.processTimers(now()); });
+  if (!whole) { timerAt = 0; timerRef = true; phase = 0; } else if (next) {
     timerRef = next > 0;
     timerAt = Math.abs(next);
     arm();

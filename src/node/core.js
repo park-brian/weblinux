@@ -1,6 +1,7 @@
 // node's bindings that need no more than JavaScript and a system call or two.
 
-import { sys, u8, dv, DATA, BUF, getString, getCString, putString, enc, dec } from './sys.js';
+import { sys, committed, u8, dv, DATA, BUF, getString, getCString, putString, enc, dec } from './sys.js';
+import { HOST_GUEST } from './channel.js';
 import * as browser from './browser.js';
 import { performance, TextDecoder } from './browser.js';
 import * as loop from './loop.js';
@@ -67,16 +68,17 @@ export function privateSymbols(names, shown) {
 }
 
 const rawFrames = (_, f) => f;
-export function utilBinding({ facts, types, symbols, proxies, require }) {
-  const callSites = (skip, n) => {
-    const was = [hostError.prepareStackTrace, hostError.stackTraceLimit];
-    let frames;
-    hostError.stackTraceLimit = n + skip + 1;
-    hostError.prepareStackTrace = rawFrames;
-    const o = {};
-    try { hostError.captureStackTrace(o, callSites); frames = o.stack; } finally { [hostError.prepareStackTrace, hostError.stackTraceLimit] = was; }
-    return Array.isArray(frames) ? frames.slice(skip) : [];
-  };
+/** The engine's frames of the stack here, `n` of them after the first `skip`. */
+export const callSites = (skip, n) => {
+  const was = [hostError.prepareStackTrace, hostError.stackTraceLimit];
+  let frames;
+  hostError.stackTraceLimit = n + skip + 1;
+  hostError.prepareStackTrace = rawFrames;
+  const o = {};
+  try { hostError.captureStackTrace(o, callSites); frames = o.stack; } finally { [hostError.prepareStackTrace, hostError.stackTraceLimit] = was; }
+  return Array.isArray(frames) ? frames.slice(skip) : [];
+};
+export function utilBinding({ facts, types, symbols, proxies, load }) {
   const HANDLE = { TCP: 0, TTY: 1, UDP: 2, FILE: 3, PIPE: 4, UNKNOWN: 5 };
   const S = Symbol.toStringTag;
   return {
@@ -86,7 +88,7 @@ export function utilBinding({ facts, types, symbols, proxies, require }) {
     defineLazyProperties(target, id, keys, enumerable = true) {
       for (const key of keys) {
         const set = (value) => Object.defineProperty(target, key, { __proto__: null, value, writable: true, configurable: true, enumerable });
-        const get = { [key]() { const v = require(id)[key]; set(v); return v; } }[key];
+        const get = { [key]() { const v = load(id)[key]; set(v); return v; } }[key];
         Object.defineProperty(target, key, { __proto__: null, configurable: true, enumerable, get, set: { [key](v) { set(v); } }[key] });
       }
     },
@@ -203,8 +205,7 @@ export function loopBindings({ facts }) {
   return {
     task_queue: {
       tickInfo: env.tickInfo, promiseRejectEvents: facts.b_task_queue.promiseRejectEvents,
-      // The engine runs microtasks when this turn of the loop returns (loop.js).
-      runMicrotasks() {},
+      runMicrotasks: loop.runMicrotasks,
       enqueueMicrotask(fn) { queue(() => { try { fn(); } catch (e) { env.onFatal(e, false); } }); wake(); },
       setTickCallback(fn) { env.tickCallback = fn; }, setPromiseRejectCallback(fn) { env.onReject = fn; },
     },
@@ -216,7 +217,7 @@ export function loopBindings({ facts }) {
   };
 }
 
-/** process.env: a string for every value, and assignments that make them so. */
+/** guest.env: a string for every value, and assignments that make them so. */
 export function environment(list) {
   const vars = {};
   for (const e of list) { const i = e.indexOf('=', 1); if (i > 0 && !Object.hasOwn(vars, e.slice(0, i))) vars[e.slice(0, i)] = e.slice(i + 1); }
@@ -224,10 +225,10 @@ export function environment(list) {
     set(t, k, v) { if (typeof k === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); t[k] = `${v}`; if (k === 'TZ') env.onTimezone?.(t[k]); return true; },
     defineProperty(t, k, d) {
       if ('value' in d) {
-        if (!d.configurable || !d.writable || !d.enumerable) throw Object.assign(new TypeError('\'process.env\' only accepts a configurable, writable, and enumerable data descriptor'), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
+        if (!d.configurable || !d.writable || !d.enumerable) throw Object.assign(new TypeError(`'${'process'}.env' only accepts a configurable, writable, and enumerable data descriptor`), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
         return Reflect.defineProperty(t, k, { ...d, value: `${d.value}` });
       }
-      if (d.get || d.set) throw Object.assign(new TypeError('\'process.env\' does not accept an accessor(getter/setter) descriptor'), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
+      if (d.get || d.set) throw Object.assign(new TypeError(`'${'process'}.env' does not accept an accessor(getter/setter) descriptor`), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
       return Reflect.defineProperty(t, k, d);
     },
   });
@@ -245,7 +246,7 @@ export function readSmall(path) {
   return s;
 }
 
-export function processBindings({ facts, state, process, fatal }) {
+export function processBindings({ facts, state, guest, fatal }) {
   const hr = new Uint32Array(3), hrBig = new BigInt64Array(hr.buffer, 0, 1);
   const origin = performance.timeOrigin, p = performance;
   const nanos = () => BigInt(Math.round((origin + p.now()) * 1000)) * 1000n;
@@ -279,15 +280,9 @@ export function processBindings({ facts, state, process, fatal }) {
     _getActiveRequests: () => [], _getActiveHandles: () => [], getActiveResourcesInfo: () => [],
     _kill(pid, sig) { return sys(62, pid, sig); },
     _rawDebug(s) { writeAll(2, `${s}\n`); },
-    dlopen(module, filename) { throw Object.assign(new hostError(`${filename}: native addons are not supported yet by this node`), { code: 'ERR_DLOPEN_FAILED' }); },
+    dlopen(module, filename) { unsupported(`The native addon ${filename}`); },
     reallyExit(code) { sys(231, code | 0); for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); },
-    execve(file, args, envp) {
-      let at = DATA + 4096;
-      const list = (l) => { const ps = l.map((s) => { const was = at; at = putString(at, s); return was; }); const table = (at + 7) & ~7; ps.forEach((x, i) => dv.setBigUint64(table + 8 * i, BigInt(x), true)); dv.setBigUint64(table + 8 * ps.length, 0n, true); at = table + 8 * ps.length + 8; return table; };
-      putString(DATA, file);
-      const a = list(args), e = list(envp);
-      throw uvError(sys(59, DATA, a, e), 'execve', undefined, file);
-    },
+    execve(file, args, envp) { throw uvError(execve(file, args, envp), 'execve', undefined, file); },
     uptime: () => p.now() / 1000,
     patchProcessObject(proc) {
       const def = (k, value, writable = true) => Object.defineProperty(proc, k, { value, writable, enumerable: true, configurable: true });
@@ -297,11 +292,11 @@ export function processBindings({ facts, state, process, fatal }) {
       def('execPath', state.exe); def('debugPort', 9229);
       // Read by its C++ code from the process object, and by programs.
     },
-    loadEnvFile(path) { const t = readSmall(path); if (t === null) throw uvError(-2, 'open', undefined, path); for (const [k, v] of Object.entries(parseEnv(t))) if (process.env[k] === undefined) process.env[k] = v; },
+    loadEnvFile(path) { const t = readSmall(path); if (t === null) throw uvError(-2, 'open', undefined, path); for (const [k, v] of Object.entries(parseEnv(t))) if (guest.env[k] === undefined) guest.env[k] = v; },
     setEmitWarningSync(fn) { fatal.warn = fn; },
   };
   const credentials = {
-    safeGetenv: (k) => process.env[k], getTempDir: () => process.env.TMPDIR ?? '/tmp', implementsPosixCredentials: true,
+    safeGetenv: (k) => guest.env[k], getTempDir: () => guest.env.TMPDIR ?? '/tmp', implementsPosixCredentials: true,
     getuid: ids(102), geteuid: ids(107), getgid: ids(104), getegid: ids(108),
     getgroups() { const n = sys(115, 1024, DATA), out = []; for (let i = 0; i < n; i++) out.push(dv.getUint32(DATA + 4 * i, true)); return out; },
     initgroups: () => 0, setgroups: () => 0,
@@ -315,7 +310,7 @@ export function processBindings({ facts, state, process, fatal }) {
     getLoadAvg(a) { a.set(sysinfo().loads); }, getUptime: () => sysinfo().uptime, getTotalMem: () => sysinfo().total, getFreeMem: () => sysinfo().free,
     getCPUs: () => Array.from({ length: cpus }, () => ['weblinux', 2000, 1e6, 0, 1e6, 1e7, 0]).flat(),
     getInterfaceAddresses: () => ['lo', '127.0.0.1', '255.0.0.0', 'IPv4', '00:00:00:00:00:00', true, -1],
-    getHomeDirectory: () => process.env.HOME ?? os.getUserInfo({}).homedir,
+    getHomeDirectory: () => guest.env.HOME ?? os.getUserInfo({}).homedir,
     getUserInfo() {
       const uid = sys(102), l = readSmall('/etc/passwd')?.split('\n').map((x) => x.split(':')).find((x) => +x[2] === uid);
       return { __proto__: null, uid, gid: sys(104), username: l?.[0] ?? 'root', homedir: l?.[5] ?? '/root', shell: l?.[6] ?? '/bin/sh' };
@@ -324,6 +319,33 @@ export function processBindings({ facts, state, process, fatal }) {
   };
   return { process_methods, credentials, os };
 }
+
+/** The system call: returns only if it failed. */
+export function execve(file, args, envp) {
+  let at = DATA + 4096;
+  const list = (l) => {
+    const ps = l.map((s) => { const was = at; at = putString(at, s); return was; }), table = at;
+    ps.forEach((x, i) => dv.setBigUint64(table + 8 * i, BigInt(x), true));
+    dv.setBigUint64(table + 8 * ps.length, 0n, true);
+    at = table + 8 * ps.length + 8;
+    return table;
+  };
+  putString(DATA, file);
+  const a = list(args), e = list(envp);
+  return sys(59, DATA, a, e);
+}
+
+/**
+ * The program needs something this node lacks. The guest's own node, which is
+ * translated and slow, lacks nothing: if the program has done nothing yet that
+ * cannot be done twice, it starts over there. Otherwise this is an error.
+ */
+export function unsupported(what) {
+  if (!committed) { sys(HOST_GUEST); execve(program.exe, program.argv, program.env); }
+  throw Object.assign(new hostError(`${what} is not supported yet by this node. To run the guest's own: WEBLINUX_NODE=guest`), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' });
+}
+/** What this process was started with. */
+export const program = { exe: '', argv: [], env: [] };
 
 /** Write a string to a descriptor, all of it. */
 export function writeAll(fd, s) {
@@ -397,13 +419,13 @@ export function fromShape(name, shape) {
   const b = {};
   for (const [k, v] of Object.entries(shape)) {
     const array = typeof v === 'string' && /^((?:Big)?(?:Uint|Int|Float)\d+Array)\((\d+)\)/.exec(v);
-    const no = () => { throw Object.assign(new hostError(`${name}: ${k} is not supported yet by this node`), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' }); };
+    const no = () => unsupported(`${name}: ${k}`);
     b[k] = array ? new globalThis[array[1]](+array[2]) : typeof v !== 'string' || !v.startsWith('fn') ? v : v.startsWith('fn:') ? class { constructor() { no(); } } : no;
   }
   return b;
 }
 
-export function smallBindings({ facts, state, process, symbols, require, external }) {
+export function smallBindings({ facts, state, guest, symbols, load, external }) {
   const nop = () => {};
   const P = facts.b_performance, W = facts.b_worker, V = facts.b_v8;
   const numbers = (b) => Object.fromEntries(Object.entries(b).filter(([, v]) => typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'object' && v !== null) || (typeof v === 'string' && !/^(fn|Uint|Int|Float|Big|Symbol)/.test(v))));
@@ -442,7 +464,7 @@ export function smallBindings({ facts, state, process, symbols, require, externa
       createELDHistogram: () => new Histogram(), markBootstrapComplete() { milestones[7] = performance.now() * 1e6; }, uvMetricsInfo: () => [0, 0, 0], now: () => performance.now(),
       observerCounts: new Uint32Array(5), milestones, constants: P.constants,
     },
-    worker: { ...numbers(W), Worker: class { constructor() { throw Object.assign(new hostError('worker_threads are not supported yet by this node'), { code: 'ERR_WORKER_UNSUPPORTED_OPERATION' }); } }, getEnvMessagePort: nop, threadId: 0, threadName: '', isMainThread: true, isInternalThread: false, ownsProcessState: true, resourceLimits: new Float64Array(4) },
+    worker: { ...numbers(W), Worker: class { constructor() { unsupported('worker_threads'); } }, getEnvMessagePort: nop, threadId: 0, threadName: '', isMainThread: true, isInternalThread: false, ownsProcessState: true, resourceLimits: new Float64Array(4) },
     blob: {
       createBlob: (parts) => new BlobHandle(joined(parts)), concat: (parts) => joined(parts).buffer, createBlobFromFilePath: nop,
       storeDataObject(id, handle, size, type) { objects.set(id, [handle, size, type]); }, getDataObject: (id) => objects.get(id), revokeObjectURL(u) { objects.delete(String(u).split(':').pop()); },
@@ -461,10 +483,10 @@ export function smallBindings({ facts, state, process, symbols, require, externa
     wasm_web_api: { setImplementation: nop },
     builtins: null,
     block_list: blockList(facts),
-    messaging: messaging({ symbols, require }),
-    icu: { icuErrName: () => 'U_ILLEGAL_ARGUMENT_ERROR', transcode: (src, from, to) => { const B = require('buffer').Buffer; return B.from(B.from(src.buffer, src.byteOffset, src.byteLength).toString(from), to); }, getStringWidth: width, hasConverter: (n) => { try { return !!new TextDecoder(n); } catch { return false; } }, decode: null, getConverter: (n, flags) => ({ n, flags }) },
+    messaging: messaging({ symbols, load }),
+    icu: { icuErrName: () => 'U_ILLEGAL_ARGUMENT_ERROR', transcode: (src, from, to) => { const B = load('buffer').Buffer; return B.from(B.from(src.buffer, src.byteOffset, src.byteLength).toString(from), to); }, getStringWidth: width, hasConverter: (n) => { try { return !!new TextDecoder(n); } catch { return false; } }, decode: null, getConverter: (n, flags) => ({ n, flags }) },
     profiler: { setCoverageDirectory: nop, setSourceMapCacheGetter: nop, takeCoverage: nop, stopCoverage: nop },
-    internal_only_v8: { queryObjects: () => [] }, watchdog: {}, stream_pipe: {}, webstorage: {}, quic: {}, wasi: { WASI: class { constructor() { throw new hostError('WASI is not supported yet by this node'); } } }, sqlite: {},
+    internal_only_v8: { queryObjects: () => [] }, watchdog: {}, stream_pipe: {}, webstorage: {}, quic: {}, wasi: { WASI: class { constructor() { unsupported('WASI'); } } }, sqlite: {},
     http2: null,
   };
 }
@@ -507,7 +529,7 @@ function blockList(facts) {
   return { BlockList, SocketAddress, AF_INET: facts.b_block_list.AF_INET, AF_INET6: facts.b_block_list.AF_INET6 };
 }
 
-function messaging({ symbols, require }) {
+function messaging({ symbols, load }) {
   let create = null;
   const box = (x, transfer) => { // objects of node's own classes say how to be cloned
     const clone = symbols.messaging_clone_symbol, xfer = symbols.messaging_transfer_symbol;
@@ -523,7 +545,7 @@ function messaging({ symbols, require }) {
     const b = box(x, transfer);
     if (b) return b.own;
     try { return hostStructuredClone(x, transfer?.length ? { transfer } : undefined); } catch (e) {
-      const { DOMException } = require('internal/util').lazyDOMExceptionClass ? { DOMException: require('internal/util').lazyDOMExceptionClass() } : {};
+      const { DOMException } = load('internal/util').lazyDOMExceptionClass ? { DOMException: load('internal/util').lazyDOMExceptionClass() } : {};
       throw DOMException ? new DOMException(e.message.replace(/^.*?: /, ''), 'DataCloneError') : e;
     }
   };

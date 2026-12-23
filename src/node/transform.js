@@ -2,16 +2,16 @@
 //
 // The browser's own `import` cannot be used for the guest's files: it knows
 // only URLs, never waits for node's resolution, and cannot be run from
-// require(). So a module's text becomes a function: its imports become
+// load(). So a module's text becomes a function: its imports become
 // variables that the modules imported set, its exports calls that pass values
 // on, and the rest stays as it was, on the same lines, so that it runs as fast
 // as any code and errors point at the right place.
 //
 //   import a, { b as c } from 'x'; export let n = 1; n++;      becomes
-//   let a, c; ... let n = 1; $e('n', n); $w(n++, 'n', n);
+//   let a, c; ... let n = 1; $wl_e('n', n); $wl_w(n++, 'n', n);
 //
-// It is a generator that first exports the functions it declares, which
-// exist before the module runs, then waits at `yield` to be run: modules that
+// It is a generator that first exports the functions and `var`s it declares,
+// which exist before the module runs, then waits at `yield` to be run: modules that
 // import each other rely on that order.
 
 /** Every binding name in a pattern. */
@@ -48,9 +48,11 @@ function declared(node, out = new Set()) {
 /** Text edits, applied in one go. */
 class Edits {
   constructor(source) { this.source = source; this.list = []; }
-  put(at, text, end = at) { this.list.push({ at, end, text, n: this.list.length }); }
+  put(at, text, end = at) { this.list.push({ at, end, text, order: end > at ? Infinity : this.list.length }); }
+  /** What closes something, after all it was put around: the innermost comes first. */
+  close(at, text) { this.list.push({ at, end: at, text, order: -this.list.length - 1 }); }
   toString() {
-    this.list.sort((a, b) => a.at - b.at || a.n - b.n);
+    this.list.sort((a, b) => a.at - b.at || (a.order === b.order ? 0 : a.order - b.order));
     let out = '', at = 0;
     for (const e of this.list) { if (e.at < at) continue; out += this.source.slice(at, e.at) + e.text; at = e.end; }
     return out + this.source.slice(at);
@@ -69,8 +71,8 @@ function walkInner(ast, edits, assign, meta) {
   const wrap = (n, target) => {
     const hit = [...new Set(target)].filter((x) => assign.has(x) && free(x));
     if (!hit.length) return;
-    edits.put(n.start, '$w(');
-    edits.put(n.end, `${hit.map((x) => assign.get(x).map((as) => `, ${q(as)}, ${x}`).join('')).join('')})`);
+    edits.put(n.start, '$wl_w(');
+    edits.close(n.end, `${hit.map((x) => assign.get(x).map((as) => `, ${q(as)}, ${x}`).join('')).join('')})`);
   };
   const visit = (n, parent) => {
     if (Array.isArray(n)) { for (const x of n) if (x) visit(x, parent); return; }
@@ -78,9 +80,14 @@ function walkInner(ast, edits, assign, meta) {
     let scoped = false;
     if (assign?.size && isFunction(n)) { scopes.push(declared(n)); scoped = true; }
     switch (n.type) {
-      case 'ImportExpression': edits.put(n.start, '$import', n.start + 6); break;
-      case 'MetaProperty': if (meta && n.meta.name === 'import') edits.put(n.start, '$meta', n.end); break;
+      case 'ImportExpression': edits.put(n.start, '$wl_import', n.start + 6); break;
+      case 'MetaProperty': if (meta && n.meta.name === 'import') edits.put(n.start, '$wl_meta', n.end); break;
       case 'AssignmentExpression': if (assign?.size) wrap(n, assigned(n.left)); break;
+      case 'ForOfStatement': case 'ForInStatement': {
+        const hit = assign?.size && n.left.type !== 'VariableDeclaration' ? assigned(n.left).filter((x) => assign.has(x) && free(x)) : [];
+        if (hit.length) { edits.put(n.body.start, `{ ${hit.map((x) => assign.get(x).map((as) => `$wl_e(${q(as)}, ${x}); `).join('')).join('')}`); edits.close(n.body.end, ' }'); }
+        break;
+      }
       case 'UpdateExpression': if (assign?.size) wrap(n, assigned(n.argument)); break;
     }
     for (const k in n) if (k !== 'type' && k !== 'start' && k !== 'end') { const v = n[k]; if (v && typeof v === 'object') visit(v, n); }
@@ -109,7 +116,7 @@ const strip = (s) => (s.startsWith('#!') ? `//${s.slice(2)}` : s); // the same l
  * @param {object} acorn
  * @param {string} source
  * @returns {{code: string, requests: {specifier: string, attributes: object}[], imports: object[], exports: string[], reexports: object[], stars: number[], async: boolean}}
- *   `code` is a generator function expression (async if it awaits) of ($e, $w, $meta, $import, $set): `$set[i](v)` sets import i
+ *   `code` is a generator function expression (async if it awaits) of ($wl_e, $wl_w, $wl_meta, $wl_import, $wl_set): `$wl_set[i](v)` sets import i
  */
 export function transformModule(acorn, source) {
   source = strip(source);
@@ -164,7 +171,9 @@ export function transformModule(acorn, source) {
       local.delete(name);
     } else if (functions.has(name)) for (const a of as) hoisted.push([a, name]);
   }
-  const say = (name) => local.get(name).map((as) => `$e(${q(as)}, ${name});`).join('');
+  // A `var` is there from the start, undefined.
+  for (const d of vars) if (d.kind === 'var') for (const x of d.declarations.flatMap((y) => names(y.id))) for (const a of local.get(x) ?? []) hoisted.push([a, x]);
+  const say = (name) => local.get(name).map((as) => `$wl_e(${q(as)}, ${name});`).join('');
   // Values are passed on after the declaration that makes them.
   for (const d of vars) {
     const mine = (d.type === 'ClassDeclaration' ? [d.id.name] : d.declarations.flatMap((x) => names(x.id))).filter((x) => local.has(x));
@@ -177,11 +186,11 @@ export function transformModule(acorn, source) {
       if (d.id) { edits.put(n.start, '', d.start); hoisted.push(['default', d.id.name]); (local.get(d.id.name) ?? local.set(d.id.name, []).get(d.id.name)).push('default'); } else {
         const open = source.indexOf('(', d.start);
         edits.put(n.start, '', d.start);
-        edits.put(open, ' $default');
-        hoisted.push(['default', '$name($default)']);
+        edits.put(open, ' $wl_default');
+        hoisted.push(['default', '$wl_name($wl_default)']);
       }
-    } else if (d.type === 'ClassDeclaration' && d.id) { edits.put(n.start, '', d.start); edits.put(d.end, `;$e("default", ${d.id.name});`); (local.get(d.id.name) ?? local.set(d.id.name, []).get(d.id.name)).push('default'); } else {
-      edits.put(n.start, '$e("default", {default: ', d.start);
+    } else if (d.type === 'ClassDeclaration' && d.id) { edits.put(n.start, '', d.start); edits.put(d.end, `;$wl_e("default", ${d.id.name});`); (local.get(d.id.name) ?? local.set(d.id.name, []).get(d.id.name)).push('default'); } else {
+      edits.put(n.start, '$wl_e("default", {default: ', d.start);
       edits.put(d.end, '}.default);', n.end);
     }
   }
@@ -192,11 +201,11 @@ export function transformModule(acorn, source) {
     if (again.size || NEEDS_WALK.test(source)) walkInner(ast, edits, again, true);
   }
   const isAsync = /\bawait\b/.test(source) && awaits(ast);
-  const head = `${imports.length ? `let ${imports.map((i) => i.local).join(', ')}; ` : ''}$set.push(${imports.map((i) => `($v) => { ${i.local} = $v; }`).join(', ')}); ${hoisted.map(([as, name]) => `$e(${q(as)}, ${name}); `).join('')}yield; `;
-  return { code: `(${isAsync ? 'async ' : ''}function* ($e, $w, $name, $meta, $import, $set) {"use strict"; ${head}${edits}\n})`, requests, imports, exports: [...new Set(exports)], reexports, stars, async: isAsync };
+  const head = `${imports.length ? `let ${imports.map((i) => i.local).join(', ')}; ` : ''}$wl_set.push(${imports.map((i) => `($wl_v) => { ${i.local} = $wl_v; }`).join(', ')}); ${hoisted.map(([as, name]) => `$wl_e(${q(as)}, ${name}); `).join('')}yield; `;
+  return { code: `(${isAsync ? 'async ' : ''}function* ($wl_e, $wl_w, $wl_name, $wl_meta, $wl_import, $wl_set) {"use strict"; ${head}${edits}\n})`, requests, imports, exports: [...new Set(exports)], reexports, stars, async: isAsync };
 }
 
-/** A script with its import() calls turned into `$import`'s. */
+/** A script with its import() calls turned into `$wl_import`'s. */
 export function transformScript(acorn, source, options = {}) {
   if (!NEEDS_WALK.test(source)) return source;
   let ast;

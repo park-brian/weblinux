@@ -2,7 +2,7 @@
 // Ciphers and key pairs are still to come, and say so when used.
 
 import { crypto as webCrypto } from './browser.js';
-import { fromShape } from './core.js';
+import { fromShape, unsupported } from './core.js';
 import { AsyncWrap } from './wrap.js';
 import { complete, ref, unref } from './loop.js';
 import { Digest, Hmac, digestNames, isDigest, pbkdf2, hkdf, scrypt } from './hash.js';
@@ -30,7 +30,7 @@ export function cryptoBinding({ facts, fipsNames = digestNames }) {
     digest(encoding) { const d = this.h ? this.h.digest() : new Uint8Array(0); this.h = null; return out(d, encoding); }
   }
   class KeyObjectHandle {
-    init(type, data) { if (type !== F.kKeyTypeSecret) throw Object.assign(new Error('Asymmetric keys are not supported yet by this node'), { code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' }); this.data = bytesOf(data).slice(); }
+    init(type, data) { if (type !== F.kKeyTypeSecret) unsupported('Asymmetric keys'); this.data = bytesOf(data).slice(); }
     getSymmetricKeySize() { return this.data.length; } export() { return toBuffer(this.data.slice()); }
     exportJwk(o) { return Object.assign(o, { kty: 'oct', k: decodeBytes(this.data, 'base64url') }); }
     equals(o) { return this.data.length === o.data.length && this.data.every((x, i) => x === o.data[i]); }

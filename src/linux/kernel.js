@@ -272,7 +272,7 @@ export class Kernel {
     if ((st.mode & S_IFMT) === S_IFDIR) throw errno(E.EACCES);
     if (!(st.mode & 0o111)) throw errno(E.EACCES);
     const hostedExe = this.host && this.realpath(abs);
-    if (hostedExe && this.host.accepts(hostedExe, st.size, argv, env)) {
+    if (hostedExe && this.host.accepts(hostedExe, st.size, argv, env, task.proc)) {
       const { mem, cpu, started } = this.host.load(this, task, hostedExe, argv, env);
       this.replaceImage(task, { mem, cpu, brk: 0, abs, exe: hostedExe, argv, env });
       started();
