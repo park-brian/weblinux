@@ -60,7 +60,7 @@ export class Engine {
   /** Whether the host can still unblock a task that waits forever: a terminal, an open standard input, or a fetch. */
   hostCanWake() {
     const k = this.kernel;
-    return !!k.ttys?.length || k.console[0].open || k.pending > 0 || k.host?.live > 0;
+    return !!k.ttys?.some((t) => t && !t.master) || k.console[0].open || k.pending > 0 || k.host?.live > 0;
   }
 
   /**

@@ -36,7 +36,10 @@ export class OpenFile {
   seek() { throw errno(E.ESPIPE); }
   stat() { return { mode: S_IFCHR | 0o666, size: 0 }; }
   poll() { return POLLIN | POLLOUT; }
-  release() {}
+  release(k) {
+    if (this.node?.flocks?.delete(this)) k.changed();
+    if (this.node?.locks) k.dropLocks(this.node, this);
+  }
 }
 
 /** A regular file: an inode of the filesystem (see vfs.js). */
@@ -115,7 +118,7 @@ export class Device extends OpenFile {
   seek() { return 0; }
   stat() { return { mode: S_IFCHR | 0o666, size: 0, rdev: DEVICES[this.name], ino: DEVICES[this.name] }; }
 }
-export const DEVICES = { null: 0x103, zero: 0x105, full: 0x107, random: 0x108, urandom: 0x109 };
+export const DEVICES = { null: 0x103, zero: 0x105, full: 0x107, random: 0x108, urandom: 0x109, tty: 0x500, ptmx: 0x502 };
 
 /** Fixed input bytes, as the host's standard input. */
 export class Source extends OpenFile {
@@ -177,18 +180,22 @@ export class Pipe {
     this.size = 0;
     this.readers = 0;
     this.writers = 0;
+    this.opened = { readers: 0, writers: 0 }; // how often, for a named pipe's open to see an end come and go
   }
 }
 
+/** One end of a pipe, or with O_RDWR both ends of a named one, whose inode is `node`. */
 export class PipeEnd extends OpenFile {
-  constructor(pipe, write, flags) {
-    super((flags & ~O_ACCMODE) | (write ? O_WRONLY : 0));
+  constructor(pipe, flags, path, node = null) {
+    super(flags);
     this.pipe = pipe;
-    this.isWrite = write;
-    if (write) pipe.writers++; else pipe.readers++;
+    this.path = path;
+    this.node = node;
+    if (this.readable) { pipe.readers++; pipe.opened.readers++; }
+    if (this.writable) { pipe.writers++; pipe.opened.writers++; }
   }
   read(k, len) {
-    if (this.isWrite) throw errno(E.EBADF);
+    if (!this.readable) throw errno(E.EBADF);
     const p = this.pipe;
     if (!p.size) {
       if (!p.writers || len === 0) return new Uint8Array(0);
@@ -210,7 +217,7 @@ export class PipeEnd extends OpenFile {
     return out;
   }
   write(k, bytes) {
-    if (!this.isWrite) throw errno(E.EBADF);
+    if (!this.writable) throw errno(E.EBADF);
     return k.transfer(bytes.length, (done) => this.put(k, bytes.subarray(done)));
   }
   put(k, bytes) {
@@ -226,14 +233,17 @@ export class PipeEnd extends OpenFile {
     if (n) { p.chunks.push(bytes.slice(0, n)); p.size += n; k.changed(); }
     return n;
   }
-  stat() { return { mode: S_IFIFO | 0o600, size: this.pipe.size, ino: this.pipe.ino, dev: 12 }; }
+  stat() { return this.node?.stat() ?? { mode: S_IFIFO | 0o600, size: this.pipe.size, ino: this.pipe.ino, dev: 12 }; }
   poll() {
     const p = this.pipe;
-    if (this.isWrite) return (p.readers ? 0 : POLLERR) | (PIPE_SIZE - p.size >= PIPE_BUF || !p.readers ? POLLOUT : 0);
-    return (p.size ? POLLIN : 0) | (p.writers ? 0 : POLLHUP);
+    return (this.writable ? (p.readers ? 0 : POLLERR) | (PIPE_SIZE - p.size >= PIPE_BUF || !p.readers ? POLLOUT : 0) : 0) |
+      (this.readable ? (p.size ? POLLIN : 0) | (p.writers ? 0 : POLLHUP) : 0);
   }
   release(k) {
-    if (this.isWrite) this.pipe.writers--; else this.pipe.readers--;
+    const p = this.pipe;
+    if (this.readable) p.readers--;
+    if (this.writable) p.writers--;
+    if (!p.readers && !p.writers) { p.chunks = []; p.size = 0; } // a named pipe starts empty again
     k.changed();
   }
 }

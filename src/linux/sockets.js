@@ -90,6 +90,7 @@ export class Socket extends OpenFile {
     if (!this.stream && data.length > QUEUE_BYTES) throw errno(E.EMSGSIZE);
     const from = this.family === AF_UNIX || !this.name ? this.name : sourceFor(this.name); // a wildcard sends from loopback
     if (this.type === SOCK_DGRAM && from?.port && target.remote && target.remote.port !== from.port) return data.length; // connected to another: dropped
+    if (this.stream && !data.length) return 0; // nothing for the reader, who would take it for the end
     // A stream takes what fits; other sockets a whole message or nothing.
     const room = this.stream ? QUEUE_BYTES - target.queued : data.length;
     if ((this.stream && room <= 0) || !target.deliver({ data: this.stream ? data.slice(0, room) : data.slice(), fds, from })) this.wait(flags, this.sendTimeout);

@@ -29,7 +29,7 @@ import { Ports } from './sockets.js';
 import { Memory, PROT_WRITE, Fault } from '../memory.js';
 import { CPU, RAX, RDI, RSI, RDX, RSP } from '../x86/cpu.js';
 import * as E from './errno.js';
-import { BLOCK, Pending, Errno, errno, RegularFile, Directory, Source, Sink, S_IFMT, S_IFDIR, S_IFREG, S_IFLNK } from './files.js';
+import { BLOCK, Pending, Errno, errno, RegularFile, Directory, Source, Sink, S_IFMT, S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR } from './files.js';
 import * as S from './signals.js';
 import { loadProgram } from './loader.js';
 import { Vfs, Inode, normalize } from './vfs.js';
@@ -74,6 +74,7 @@ export class Process {
     this.fds = new Map();
     this.cwd = '/';
     this.umask = 0o022;
+    this.nice = 0;
     this.maxFds = [1024, 4096]; // RLIMIT_NOFILE: the limit in force, and how far it can be raised
     this.creds = parent ? parent.creds.copy() : new Creds();
     /** Shared by CLONE_SIGHAND: signal -> { handler, flags, restorer, mask } (BigInt fields). */
@@ -146,6 +147,10 @@ export class Kernel {
     this.fs.root.dir().set('proc', procRoot(this)); // over any /proc of the lower filesystem
     // shm_open and sem_open (POSIX shared memory and semaphores) make files in /dev/shm.
     for (const [path, mode] of [['/dev', 0o755], ['/dev/shm', 0o1777]]) if (!this.fs.walk(path, false).node) this.fs.mkdir(path, mode);
+    // /dev/pts lists the guest's terminals, not the host's.
+    const pts = new Inode(this.fs, S_IFDIR | 0o755);
+    this.pts = pts.entries = new Map();
+    this.fs.get('/dev').dir().set('pts', pts);
     this.cwd = cwd;
     this.rng = 1; // random32()'s state
     if (random) this.randomBytes = random;
@@ -225,9 +230,26 @@ export class Kernel {
   /** A terminal whose output goes to the host. Feed it keystrokes with `input`. */
   createTty(output) {
     this.ttys ??= [];
-    const tty = new Tty(this, output, this.ttys.length);
-    this.ttys.push(tty);
+    const free = this.ttys.indexOf(null);
+    const tty = new Tty(this, output, free < 0 ? this.ttys.length : free);
+    this.ttys[tty.index] = tty;
+    tty.node = new Inode(this.fs, S_IFCHR | 0o620);
+    tty.node.rdev = 0x8800 + tty.index;
+    this.pts.set(String(tty.index), tty.node);
     return tty;
+  }
+
+  removeTty(tty) {
+    this.ttys[tty.index] = null;
+    this.pts.delete(String(tty.index));
+  }
+
+  /** Open a terminal; a session leader without one acquires it. */
+  openTty(tty, flags) {
+    const { proc } = this;
+    if (!(flags & 0o400 /* O_NOCTTY */) && proc.sid === proc.pid && !proc.tty && !tty.sid) { tty.sid = proc.sid; tty.fg = proc.pgid; proc.tty = tty; }
+    if (tty.master) tty.master.opened = true;
+    return new TtyFile(tty, flags & ~O_CLOEXEC);
   }
 
   allocPid() {
@@ -375,6 +397,7 @@ export class Kernel {
       proc.mem = mem;
       proc.cwd = pp.cwd;
       proc.umask = pp.umask;
+      proc.nice = pp.nice;
       proc.maxFds = [...pp.maxFds];
       proc.creds = pp.creds.copy(); // the caller's, with CLONE_PARENT too
       proc.exePath = pp.exePath;
@@ -411,6 +434,7 @@ export class Kernel {
   endTask(task) {
     if (task.dead) return;
     task.dead = true;
+    this.giveUp(task);
     this.futexUnwait(task);
     task.proc.tasks.delete(task);
     this.tasks = this.tasks.filter((t) => t !== task);
@@ -507,7 +531,8 @@ export class Kernel {
       this.fireTimers();
       for (const task of [...this.tasks]) {
         if (task.dead || task.vforkChild || task.proc.stopped) continue;
-        if (this.deliverable(task)) this.deliverSignal(task);
+        // A call whose wait is over finishes before a signal, as a named pipe's writer may have come and gone.
+        if (this.deliverable(task) && !(task.blocked && task.call?.met?.())) this.deliverSignal(task);
         if (task.dead || task.proc.stopped) continue;
         if (task.blocked) {
           const b = task.blocked;
@@ -595,6 +620,12 @@ export class Kernel {
       p.alarm = a.interval ? { at: a.at + a.interval, interval: a.interval } : null;
       this.sendProcess(p, S.SIGALRM, S.siginfo(S.SIGALRM, S.SI_KERNEL));
     }
+  }
+
+  /** A blocked call is not going to be run again. */
+  giveUp(task) {
+    task.call?.end?.release(this); // a named pipe's, waiting for its other end
+    task.call = null;
   }
 
   /** Block the current call until something changes or `deadline` passes. */
@@ -716,7 +747,7 @@ export class Kernel {
         const rem = task.call?.rem;
         if (rem) { try { task.proc.mem.writeBytes(rem, this.timespec(Math.max(0, task.call.deadline - this.now()))); } catch { /* unwritable: ignore */ } }
       }
-      task.call = null;
+      this.giveUp(task);
     }
     try {
       S.pushFrame(task, sig, act, info, saved);
@@ -874,6 +905,7 @@ export class Kernel {
     const slot = proc.fds.get(fd);
     if (!slot) return false;
     proc.fds.delete(fd);
+    if (slot.d.node?.locks) this.dropLocks(slot.d.node, proc);
     if (--slot.d.refs === 0) slot.d.release(this);
     return true;
   }
@@ -979,7 +1011,8 @@ export class Kernel {
       case 24: this.resched = true; return 0;
       case 25: return this.roomy(() => this.sysMremap(this.argNum(0), this.argNum(1), this.argNum(2), this.argInt(3), this.argNum(4)));
       case 26: this.mem.saveShared(this.argNum(0), this.argNum(0) + this.argNum(1)); return 0; // msync
-      case 74: case 75: case 73: case 221: case 162: case 277: return 0; // fsync, fdatasync, flock, fadvise64, sync, sync_file_range
+      case 73: return this.sysFlock(this.argInt(0), this.argInt(1));
+      case 74: case 75: case 221: case 162: case 277: return 0; // fsync, fdatasync, fadvise64, sync, sync_file_range
       case 76: return this.sysTruncate(this.lookup(this.resolve(this.str(this.argPtr(0)))), this.argNum(1));
       case 77: { const f = this.fd(this.argInt(0)); if (!(f instanceof RegularFile) || !f.writable) throw errno(E.EINVAL); return this.sysTruncate(f.node, this.argNum(1)); }
       case 82: return this.sysRename(AT_FDCWD, this.argPtr(0), AT_FDCWD, this.argPtr(1), 0);
@@ -1091,8 +1124,10 @@ export class Kernel {
       case 131: return this.sysSigaltstack(this.argPtr(0), this.argPtr(1));
       case 137: this.statPath(this.str(this.argPtr(0)), true); return this.sysStatfs(this.argPtr(1));
       case 138: this.fd(this.argInt(0)); return this.sysStatfs(this.argPtr(1));
-      case 140: return 20; // getpriority: nice 0, as the kernel encodes it
-      case 141: case 144: case 203: return 0;
+      case 140: return 20 - this.priorityOf(this.argInt(0), this.argInt(1)).nice; // getpriority, as the kernel encodes it
+      case 141: this.priorityOf(this.argInt(0), this.argInt(1)).nice = Math.max(-20, Math.min(19, this.argInt(2))); return 0; // kept, though every task has the same turn
+      case 144: case 203: return 0;
+      case 149: case 150: case 151: case 152: return 0; // mlock and its kin: nothing is ever swapped out
       case 160: return this.sysPrlimit(this.argInt(0), this.argPtr(1), 0);
       case 143: this.copyOut(this.argPtr(1), u32le(0)); return 0;
       case 145: case 146: case 147: return 0;

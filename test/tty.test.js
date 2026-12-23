@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { Kernel } from '../src/linux/kernel.js';
+import { TtyFile } from '../src/linux/tty.js';
 import { HostFS } from '../tools/lib/hostfs.js';
 import { Memory } from '../src/memory.js';
 import { WasmMemory } from '../src/wasm-memory.js';
@@ -43,6 +44,7 @@ for (const [name, Back] of [['sparse', Memory], ['wasm', WasmMemory]]) test(`an 
   const s = session(Back);
   s.settle();
   assert.match(s.take(), /\$ $/);
+  assert.equal(new TtyFile(s.tty, 2).write(s.k, new Uint8Array(0)), 0); // does not wait, as npm found
 
   s.type('echo hello | tr a-z A-Z\r');
   assert.match(s.take(), /echo hello \| tr a-z A-Z\r\nHELLO\r\n\$ $/);
