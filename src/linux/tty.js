@@ -5,9 +5,13 @@
 // processing, through `output(bytes)`. Programs see it through TtyFile
 // descriptors: as their controlling terminal, as /dev/tty, and as fds 0 to 2
 // of a session the host starts on it.
+//
+// A program can hold the host's end instead, as tmux and script do: opening
+// /dev/ptmx makes a Tty whose keystrokes are what is written to the PtyMaster
+// and whose output is what is read from it.
 
 import * as E from './errno.js';
-import { BLOCK, errno, OpenFile, S_IFCHR, O_NONBLOCK, POLLIN, POLLOUT } from './files.js';
+import { BLOCK, errno, OpenFile, S_IFCHR, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP } from './files.js';
 import * as S from './signals.js';
 
 // c_iflag
@@ -22,7 +26,10 @@ const VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6
 
 const TCGETS = 0x5401, TCSETS = 0x5402, TCSETSW = 0x5403, TCSETSF = 0x5404, TCSBRK = 0x5409, TCXONC = 0x540a,
   TCFLSH = 0x540b, TIOCSCTTY = 0x540e, TIOCGPGRP = 0x540f, TIOCSPGRP = 0x5410, TIOCOUTQ = 0x5411, TIOCGWINSZ = 0x5413,
-  TIOCSWINSZ = 0x5414, FIONREAD = 0x541b, TIOCNOTTY = 0x5422, TIOCGSID = 0x5429, TIOCVHANGUP = 0x5437;
+  TIOCSWINSZ = 0x5414, FIONREAD = 0x541b, TIOCNOTTY = 0x5422, TIOCGSID = 0x5429, TIOCVHANGUP = 0x5437,
+  TIOCGPTPEER = 0x5441, TIOCGPTN = 0x80045430, TIOCSPTLCK = 0x40045431;
+
+const OUTPUT_BYTES = 65536; // output a pseudo-terminal holds until its master reads it
 
 export class Tty {
   /**
@@ -47,7 +54,24 @@ export class Tty {
     this.eofs = 0;       // pending end-of-file marks (^D on an empty line)
     this.fg = 0;         // foreground process group
     this.sid = 0;        // session that has this as its controlling terminal
-    this.ino = 0x500 + index;
+    this.node = null;    // /dev/pts/N, set by the kernel
+    this.master = null;  // a pseudo-terminal's PtyMaster
+    this.users = 0;      // descriptions programs have open, but for a master
+    this.dead = false;   // its master is closed
+  }
+
+  /** The other end is gone: end what runs here, and give every reader the end of the input. */
+  hangUp() {
+    this.dead = true;
+    for (const p of this.k.procs.values()) {
+      if (p.state !== 'live' || !this.sid || p.sid !== this.sid) continue;
+      p.tty = null;
+      if (p.pid !== this.sid && p.pgid !== this.fg) continue;
+      this.k.sendProcess(p, S.SIGHUP, S.siginfo(S.SIGHUP, S.SI_KERNEL));
+      this.k.sendProcess(p, S.SIGCONT, S.siginfo(S.SIGCONT, S.SI_KERNEL));
+    }
+    this.sid = this.fg = 0;
+    this.k.changed();
   }
 
   /** Bytes typed by the user. */
@@ -165,6 +189,11 @@ export class TtyFile extends OpenFile {
     super(flags);
     this.tty = tty;
     this.path = `/dev/pts/${tty.index}`;
+    tty.users++;
+  }
+
+  release(k) {
+    if (--this.tty.users === 0) k.changed(); // a master reads the end
   }
 
   /** Job control: a background process group touching its terminal gets a signal. */
@@ -182,6 +211,7 @@ export class TtyFile extends OpenFile {
 
   read(k, len) {
     const t = this.tty;
+    if (t.dead) return new Uint8Array(0);
     this.checkJob(k, S.SIGTTIN);
     if (t.lflag & ICANON) {
       if (!t.ready.length) {
@@ -209,16 +239,27 @@ export class TtyFile extends OpenFile {
 
   write(k, bytes) {
     if (this.tty.lflag & TOSTOP) this.checkJob(k, S.SIGTTOU);
-    this.tty.write(bytes);
-    return bytes.length;
+    const { master } = this.tty;
+    return k.transfer(bytes.length, (done) => {
+      if (this.tty.dead) throw errno(E.EIO);
+      const room = master ? OUTPUT_BYTES - master.queued : bytes.length;
+      if (room <= 0) {
+        if (this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
+        throw BLOCK;
+      }
+      const some = bytes.subarray(done, done + room);
+      this.tty.write(some);
+      return some.length;
+    });
   }
 
-  stat() { return { mode: S_IFCHR | 0o620, size: 0, rdev: 0x8800 + this.tty.index, ino: this.tty.ino, dev: 0x16 }; }
+  stat() { return this.tty.node.stat(); }
 
   poll() {
     const t = this.tty;
+    if (t.dead) return POLLIN | POLLOUT | POLLERR | POLLHUP;
     const readable = t.lflag & ICANON ? t.ready.length > 0 || t.eofs > 0 : t.ready.length > 0;
-    return (readable ? POLLIN : 0) | POLLOUT;
+    return (readable ? POLLIN : 0) | (t.master?.queued >= OUTPUT_BYTES ? 0 : POLLOUT);
   }
 
   ioctl(k, req, arg) {
@@ -277,5 +318,61 @@ export class TtyFile extends OpenFile {
       case TCSBRK: case TCXONC: case TIOCVHANGUP: return 0;
       default: throw errno(E.ENOTTY);
     }
+  }
+}
+
+/** What opening /dev/ptmx gives: the end of a new pseudo-terminal where a terminal emulator sits. */
+export class PtyMaster extends TtyFile {
+  constructor(k, flags) {
+    super(k.createTty((bytes) => { this.chunks.push(bytes); this.queued += bytes.length; k.changed(); }), flags);
+    this.path = '/dev/ptmx';
+    this.chunks = [];
+    this.queued = 0;
+    this.opened = false; // a program has opened /dev/pts/N
+    this.tty.master = this;
+    this.tty.users = 0;
+  }
+
+  /** Every program that had the terminal open has closed it. */
+  get ended() { return this.opened && !this.tty.users; }
+
+  checkJob() {} // job control is for the other end
+
+  read(k, len) {
+    if (!this.queued && len) {
+      if (this.ended) throw errno(E.EIO);
+      if (this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
+      throw BLOCK;
+    }
+    const chunk = this.chunks[0] ?? new Uint8Array(0), out = chunk.subarray(0, len);
+    if (out.length === chunk.length) this.chunks.shift(); else this.chunks[0] = chunk.subarray(len);
+    this.queued -= out.length;
+    k.changed();
+    return out;
+  }
+
+  write(k, bytes) {
+    this.tty.input(bytes);
+    return bytes.length;
+  }
+
+  poll() { return (this.queued ? POLLIN : 0) | POLLOUT | (this.ended ? POLLHUP : 0); }
+
+  stat() { return { mode: S_IFCHR | 0o666, size: 0, rdev: 0x502, ino: 0x502 }; }
+
+  ioctl(k, req, arg) {
+    const u32 = (v) => new Uint8Array(Uint32Array.of(v).buffer);
+    switch (req) {
+      case TIOCGPTN: k.copyOut(arg, u32(this.tty.index)); return 0;
+      case TIOCSPTLCK: return 0; // never locked
+      case TIOCGPTPEER: return k.allocFd(k.openTty(this.tty, arg), 0, (arg & 0o2000000 /* O_CLOEXEC */) !== 0);
+      case TIOCGPGRP: k.copyOut(arg, u32(this.tty.fg)); return 0;
+      default: return super.ioctl(k, req, arg);
+    }
+  }
+
+  release(k) {
+    this.tty.hangUp();
+    k.removeTty(this.tty);
   }
 }

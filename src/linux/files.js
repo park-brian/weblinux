@@ -115,7 +115,7 @@ export class Device extends OpenFile {
   seek() { return 0; }
   stat() { return { mode: S_IFCHR | 0o666, size: 0, rdev: DEVICES[this.name], ino: DEVICES[this.name] }; }
 }
-export const DEVICES = { null: 0x103, zero: 0x105, full: 0x107, random: 0x108, urandom: 0x109 };
+export const DEVICES = { null: 0x103, zero: 0x105, full: 0x107, random: 0x108, urandom: 0x109, tty: 0x500, ptmx: 0x502 };
 
 /** Fixed input bytes, as the host's standard input. */
 export class Source extends OpenFile {

@@ -1526,6 +1526,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.20 More saved translations | An image's translations take in code that ran 10 times while they were made, not 100. A compiler's cold code was left to the interpreter: 40% of a second `rustc` | The same commands in Chromium with both, taking turns; every image's browser check | done (see the notes) |
 | 8.21 System calls against Linux | The corner cases of files, paths, locks and limits compared with Linux, and what differed fixed; the page's random numbers from the browser | `test/programs/files.c` and a shell test | done (see the notes) |
 | 8.23 Pipes and sockets against Linux | Socket, process, signal and event calls compared with Linux; writes finish, timeouts and `MSG_WAITALL` work | `test/programs/transfers.c` | done (see the notes) |
+| 8.24 Pseudo-terminals | `/dev/ptmx` and `/dev/pts`, for `tmux`, `script` and `expect` | `test/programs/pty.c` | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1950,8 +1951,18 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - A connected UDP socket took datagrams from any sender.
 - Left as they are: closing a socket with unread data does not reset the
   connection, and a non-blocking connect fails at once, not through
-  `SO_ERROR`. There are no pseudo-terminals (`/dev/ptmx`) yet, which
-  `tmux`, `script` and `expect` need.
+  `SO_ERROR`.
+
+### Notes from step 8.24 (2026-12-23)
+
+- Opening `/dev/ptmx` makes a `Tty` whose host is the descriptor,
+  `PtyMaster`, in place of the page. A program that writes faster than the
+  master reads waits at 64 KB, and closing the master hangs the session up.
+- `/dev/pts/N` are nodes in the filesystem, so `tty` and `ttyname` find a
+  terminal's name, which they could not before.
+- Tried with the host's programs: `script` records a session, and `tmux`
+  splits a window, detaches and attaches again. Packet mode (`TIOCPKT`),
+  which `rlogind` and `telnetd` use, is left out.
 
 ### Review of the milestone 8 plan (2026-12-21)
 
@@ -2056,3 +2067,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-23 | 8.20 | 67 | Images save translations of code that runs seldom too: a second `gcc` takes a quarter less, a third `rustc` 30% less |
 | 2026-12-23 | 8.21 | 68 | System calls compared with Linux: `sendfile` into a full pipe no longer loses data, the page's random numbers come from the browser, and paths, locks and limits follow Linux |
 | 2026-12-23 | 8.23 | 70 | Pipes and sockets compared with Linux: a large blocking write finishes, and socket timeouts, `MSG_WAITALL` and options work |
+| 2026-12-23 | 8.24 | PRNUM | Pseudo-terminals: `tmux` and `script` work |
