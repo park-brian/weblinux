@@ -216,7 +216,7 @@ function worker() {
       const env = Object.fromEntries(ENV.map((e) => e.split(/=(.*)/s).slice(0, 2)));
       const n = docker
         ? spawnSync('docker', ['run', '--rm', '-i', '-w', cwd, ...ENV.flatMap((e) => ['-e', e]), docker, ...c.argv], { input: stdin, timeout: 60000, maxBuffer: 16 << 20 })
-        : spawnSync(c.argv[0], c.argv.slice(1), { input: stdin, cwd, timeout: 10000, maxBuffer: 16 << 20, env });
+        : spawnSync(c.argv[0], c.argv.slice(1), { input: stdin, cwd, timeout: 60000, maxBuffer: 16 << 20, env });
       native = { status: n.status, signal: n.signal, stdout: latin1(n.stdout), stderr: latin1(n.stderr) };
     }
     if (tmpdir) rmSync(cwd, { recursive: true, force: true });
