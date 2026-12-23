@@ -11,6 +11,7 @@ import { WasmMemory, MemoryPool } from '../src/wasm-memory.js';
 import { CPU } from '../src/x86/cpu.js';
 import { Translator } from '../src/translate.js';
 import { liftRegion } from '../src/x86/lift.js';
+import { R, EXIT } from '../src/x86/record.js';
 
 const CODE = 0x400000, DATA = 0x500000, STACK = 0x700000;
 const RBX = DATA + 0x100, RSI = DATA + 0x200, RSP = STACK + 0x8000;
@@ -869,6 +870,20 @@ test('past maxRegions every region is dropped, in every address space, and hot c
   assert.deepEqual([enter(b), enter(b), enter(a)], [0, 1, 1]);
   assert.equal(b.cpu.r[0], 2n);
   assert.deepEqual([tr.stats.compiled, tr.stats.reused], [2, 2]);
+});
+
+test('a chain of regions that runs out of stack between two goes on from there', () => {
+  // inc rax; int3, at an address no other test uses.
+  const at = CODE + 0x7800, mem = setup(), cpu = new CPU(mem), tr = new Translator({ threshold: 1 });
+  mem.writeBytes(at, Uint8Array.of(0x48, 0xff, 0xc0, 0xcc));
+  const enter = () => { cpu.rip = at; return tr.enter(cpu, mem, 10); };
+  assert.equal(enter(), 1);
+  const r = mem.regions.run.get(at), run = r.fn;
+  let status = EXIT.NEXT;
+  r.fn = (rec, ...rest) => { run(rec, ...rest); new DataView(mem.space.wasm.buffer).setUint32(rec + R.STATUS, status, true); throw new RangeError('Maximum call stack size exceeded'); };
+  assert.deepEqual([enter(), cpu.r[0], cpu.rip], [10, 2n, at + 3]);
+  status = EXIT.RUNNING; // in the middle of a region
+  assert.throws(enter, RangeError);
 });
 
 test('a thousand regions lifted one by one come to share a module, wherever they run', () => {
