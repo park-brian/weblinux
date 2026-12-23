@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run the programs in test/node/ in Chromium, by the shell of an image with
+// Run the programs in tools/node-programs/ in Chromium, by the shell of an image with
 // node on the browser's own engine (src/node/), and compare what they print,
 // and their exit status, with this node's.
 //
@@ -20,7 +20,7 @@ import { serve } from './serve.js';
 const args = process.argv.slice(2);
 const opt = (name, def) => (args.includes(name) ? args[args.indexOf(name) + 1] : def);
 const image = opt('--image', 'build/node'), filter = new RegExp(opt('--filter', ''));
-const DIR = new URL('../test/node/', import.meta.url).pathname;
+const DIR = new URL('./node-programs/', import.meta.url).pathname;
 const programs = readdirSync(DIR).filter((f) => filter.test(f));
 
 // Both write to pipes, so that what is printed does not depend on the terminal.
@@ -56,7 +56,7 @@ if (args.includes('--guest')) await type('export WEBLINUX_NODE=guest');
 let failed = 0;
 for (const [i, f] of programs.entries()) {
   const t = Date.now();
-  await type(`clear; mkdir /tmp/${i}; cd /tmp/${i}; wget -q http://10.0.2.2:${port}/test/node/${f}; { node ${f} 2>&1; echo "status $?"; } | ${NORMAL} > out; echo "=${i}=$(sha256sum < out)"`);
+  await type(`clear; mkdir /tmp/${i}; cd /tmp/${i}; wget -q http://10.0.2.2:${port}/tools/node-programs/${f}; { node ${f} 2>&1; echo "status $?"; } | ${NORMAL} > out; echo "=${i}=$(sha256sum < out)"`);
   const m = await until(new RegExp(`^=${i}=([0-9a-f]{64})`, 'm'), 60000);
   if (m?.[1] === createHash('sha256').update(native[i]).digest('hex')) { console.log(`ok ${f} (${Date.now() - t} ms)`); continue; }
   failed++;

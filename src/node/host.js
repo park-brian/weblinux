@@ -70,13 +70,112 @@ class Registers {
 
 /** One thread's slot for system calls. */
 class Channel {
-  constructor(proc, sab, index) {
+  constructor(proc, { mem, worker, sab }, index) {
     this.proc = proc;
+    /** Where this thread's calls point: threads of a hosted process have memory of their own. */
+    this.mem = mem;
+    this.worker = worker;
     this.index = index;
     this.i32 = new Int32Array(sab, C.channelAt(index), 2);
     this.f64 = new Float64Array(sab, C.channelAt(index), 8);
   }
   get requested() { return Atomics.load(this.i32, 0) === C.REQUEST; }
+}
+
+/** What a hosted process has beyond the kernel's: its threads, and the messages between them. */
+class Hosted {
+  constructor(host, kernel, proc, main) {
+    this.host = host;
+    this.kernel = kernel;
+    this.proc = proc;
+    this.main = main;
+    /** number -> {parent, sab, mem, worker, tasks}: the worker threads, from when they start. */
+    this.threads = new Map();
+    this.nextThread = 1;
+    /** number -> {queue, parts, watcher, closed, group}: ends of message channels between threads. */
+    this.ports = new Map();
+    this.nextPort = 2;
+    /** Memory and modules that messages share: key -> objects, or the worker that waits for them. */
+    this.shared = new Map();
+    this.wanted = new Map();
+    this.listenTo(main);
+  }
+
+  listenTo(w) {
+    w.onMessage = (m) => {
+      if (m.type === 'log') this.kernel.onHostedLog?.(m.text);
+      else if (m.type === 'share') {
+        const to = this.wanted.get(m.key);
+        this.wanted.delete(m.key);
+        if (to) to(m.objects); else this.shared.set(m.key, m.objects);
+      } else if (m.type === 'want') {
+        const give = (objects) => w.worker.postMessage({ type: 'shared', key: m.key, port: m.port, objects });
+        const objects = this.shared.get(m.key);
+        this.shared.delete(m.key);
+        if (objects) give(objects); else this.wanted.set(m.key, give);
+      }
+    };
+  }
+  /** A child's end may be any thread's to hear of; every other signal is the main one's. */
+  signal(sig) {
+    const m = { type: 'signal', signal: sig };
+    this.main.worker.postMessage(m);
+    if (sig === S.SIGCHLD) for (const t of this.threads.values()) t.worker.postMessage(m);
+  }
+  addTask(w, channel) {
+    const t = new Task(this.kernel.allocPid(), this.proc, new Registers(w.mem));
+    t.hosted = new Channel(this.proc, w, channel);
+    t.sigmask = ~0n & 0xffffffffffffffffn; // signals go to the main thread
+    this.proc.tasks.add(t);
+    this.kernel.tasks.push(t);
+    return t;
+  }
+
+  startThread(id, { thread, ...start }, parent) {
+    const w = this.host.worker(thread);
+    w.mem = new SharedMemory(w.sab, () => {});
+    w.parent = parent;
+    this.listenTo(w);
+    w.tasks = [this.addTask(w, C.MAIN), this.addTask(w, C.REACTOR)];
+    this.threads.set(id, w);
+    w.worker.postMessage({ type: 'start', ...start, pid: this.proc.pid, ppid: this.proc.parent?.pid ?? 1, cwd: this.proc.cwd });
+    return 0;
+  }
+  endThread(id, code) {
+    const w = this.threads.get(id);
+    if (!w) return;
+    this.threads.delete(id);
+    for (const [n, t] of [...this.threads]) if (t.parent === w.worker) this.endThread(n, 1);
+    w.worker.terminate();
+    for (const t of w.tasks) this.kernel.endTask(t);
+    for (const [n, p] of [...this.ports]) if (p.watcher === w.worker) this.closePort(n);
+    w.parent.postMessage({ type: 'ended', id, code });
+  }
+  threadOf(worker) { for (const [id, t] of this.threads) if (t.worker === worker) return id; return 0; }
+  end() {
+    this.main.worker.terminate();
+    for (const t of this.threads.values()) t.worker.terminate();
+  }
+
+  addPort(id, group = null) { this.ports.set(id, { queue: [], parts: [], watcher: null, closed: false, group }); }
+  tell(id) { this.ports.get(id)?.watcher?.postMessage({ type: 'port', id }); }
+  sendPart(id, bytes, last) {
+    const from = this.ports.get(id);
+    if (!from) return;
+    from.parts.push(bytes);
+    if (!last) return;
+    const message = concat(...from.parts);
+    from.parts = [];
+    for (const n of from.group ? [...this.ports].filter(([k, p]) => p.group === from.group && k !== id).map(([k]) => k) : [id ^ 1]) {
+      this.ports.get(n)?.queue.push(message);
+      this.tell(n);
+    }
+  }
+  closePort(id) {
+    const p = this.ports.get(id);
+    this.ports.delete(id);
+    if (p && !p.group && this.ports.has(id ^ 1)) { this.ports.get(id ^ 1).closed = true; this.tell(id ^ 1); }
+  }
 }
 
 export class NodeHost {
@@ -101,14 +200,16 @@ export class NodeHost {
     this.prepare();
   }
 
-  /** Have a worker with node's library loaded, for the next process to start in. */
-  prepare() {
+  /** A worker that has started to load node's library, as a thread of a process or for one to come. */
+  worker(thread) {
     const sab = new SharedArrayBuffer(C.MEMORY_SIZE);
     const w = { sab, onMessage: null };
     w.worker = this.createWorker((m) => w.onMessage?.(m));
-    w.worker.postMessage({ type: 'prepare', memory: sab, doorbell: this.doorbell.buffer, ...this.start });
-    this.spare = w;
+    w.worker.postMessage({ type: 'prepare', memory: sab, doorbell: this.doorbell.buffer, thread, ...this.start });
+    return w;
   }
+  /** Have one ready for the next process. */
+  prepare() { this.spare = this.worker(null); }
 
   /**
    * Whether this host runs the program at `exe`, known by its size, for a
@@ -122,24 +223,18 @@ export class NodeHost {
 
   /** Make `task`'s process a hosted one. Returns its memory and registers, as the loader would. */
   load(kernel, task, exe, argv, env) {
-    const { sab, worker } = this.spare;
     const w = this.spare;
     this.live++;
     this.started++;
-    const proc = task.proc;
-    const mem = new SharedMemory(sab, () => { this.live--; worker.terminate(); });
+    const proc = task.proc, state = new Hosted(this, kernel, proc, w);
+    const mem = w.mem = new SharedMemory(w.sab, () => { this.live--; state.end(); });
     const started = () => {
-      task.hosted = new Channel(proc, sab, C.MAIN);
-      const reactor = new Task(kernel.allocPid(), proc, new Registers(mem));
-      reactor.hosted = new Channel(proc, sab, C.REACTOR);
-      reactor.sigmask = ~0n & 0xffffffffffffffffn; // signals go to the main thread
-      proc.tasks.add(reactor);
-      kernel.tasks.push(reactor);
-      proc.hosted = { worker };
-      worker.postMessage({ type: 'start', argv, env, exe, pid: proc.pid, ppid: proc.parent?.pid ?? 1, cwd: proc.cwd });
+      task.hosted = new Channel(proc, w, C.MAIN);
+      state.addTask(w, C.REACTOR);
+      proc.hosted = state;
+      w.worker.postMessage({ type: 'start', argv, env, exe, pid: proc.pid, ppid: proc.parent?.pid ?? 1, cwd: proc.cwd });
       this.prepare();
     };
-    w.onMessage = (m) => { if (m.type === 'log') kernel.onHostedLog?.(m.text); };
     return { mem, cpu: new Registers(mem), started };
   }
 
@@ -155,7 +250,7 @@ export class NodeHost {
     ch.f64[C.RET] = Number(BigInt.asIntN(64, cpu.r[RAX]));
     Atomics.store(ch.i32, 0, C.DONE);
     if (ch.index === C.MAIN) Atomics.notify(ch.i32, 0);
-    else ch.proc.hosted.worker.postMessage({ type: 'events' });
+    else ch.worker.postMessage({ type: 'events' });
   }
 
   /**
@@ -187,6 +282,7 @@ export class NodeHost {
   // ---- calls beyond Linux's (channel.js), with `k` the kernel ----
 
   dispatch(k, nr) {
+    const h = k.proc.hosted, me = k.task.hosted.worker;
     switch (nr) {
       case C.HOST_STAT_KIND: {
         const st = k.fs.stat(k.resolve(k.str(k.argPtr(0))), true);
@@ -216,6 +312,27 @@ export class NodeHost {
         } finally { f.flags = (f.flags & ~O_NONBLOCK) | (was & O_NONBLOCK); }
       }
       case C.HOST_GUEST: k.proc.guestNode = true; return 0;
+      case C.HOST_THREAD_NEW: return h.nextThread++;
+      case C.HOST_THREAD_START: return h.startThread(k.argInt(0), JSON.parse(utf8(k.copyIn(k.argPtr(1), k.argNum(2)))), me);
+      case C.HOST_THREAD_STOP: h.endThread(k.argInt(0), 1); return 0;
+      case C.HOST_THREAD_EXIT: h.endThread(h.threadOf(me), k.argInt(0)); return 0;
+      case C.HOST_PORT_NEW: { const id = h.nextPort; h.nextPort += 2; h.addPort(id); h.addPort(id + 1); return id; }
+      case C.HOST_PORT_JOIN: { const id = h.nextPort; h.nextPort += 2; h.addPort(id, utf8(k.copyIn(k.argPtr(0), k.argNum(1)))); return id; }
+      case C.HOST_PORT_SEND: h.sendPart(k.argInt(0), k.copyIn(k.argPtr(1), k.argNum(2)), k.argInt(3)); return 0;
+      case C.HOST_PORT_TAKE: {
+        const p = h.ports.get(k.argInt(0)), m = p?.queue[0];
+        if (!m) return p && !p.closed ? -E.EAGAIN : -E.EPIPE;
+        const end = k.argNum(3) + k.argNum(2);
+        k.copyOut(k.argPtr(1), m.subarray(k.argNum(3), end));
+        if (end >= m.length) p.queue.shift();
+        return m.length;
+      }
+      case C.HOST_PORT_WATCH: {
+        const p = h.ports.get(k.argInt(0));
+        if (p) { p.watcher = k.argInt(1) ? me : null; if (p.queue.length || p.closed) h.tell(k.argInt(0)); }
+        return 0;
+      }
+      case C.HOST_PORT_CLOSE: h.closePort(k.argInt(0)); return 0;
       case C.HOST_SPAWN: return this.spawn(k, JSON.parse(utf8(k.copyIn(k.argPtr(0), k.argNum(1)))));
     }
     return -E.ENOSYS;

@@ -12,6 +12,8 @@ import * as core from './core.js';
 import { fsBinding } from './fs.js';
 import { bufferBindings } from './buffer.js';
 import { urlBinding } from './url.js';
+import { HOST_THREAD_EXIT } from './channel.js';
+import { threadBindings } from './threads.js';
 import { describeNamespaces, moduleBindings } from './modules.js';
 import { streamBindings } from './streams.js';
 import { httpParserBinding } from './http.js';
@@ -25,7 +27,7 @@ const hostConsole = self.console;
 
 /** What the program asked for; filled in when it starts. */
 const state = { argv: ['node'], execArgv: [], options: null, title: 'node', exe: '/usr/local/bin/node', pid: 0, cwd: null };
-let node = null, streams = null, ready = null;
+let node = null, streams = null, threads = null, ready = null;
 
 export function receive(m) {
   switch (m.type) {
@@ -33,11 +35,13 @@ export function receive(m) {
     case 'start': ready.then(() => start(m)).catch((e) => { log(`node: ${e?.stack ?? e}`); core.writeAll(2, `node: ${e?.stack ?? e}\n`); sys(231, 70); }); break;
     case 'signal': streams?.onSignal(m.signal); loop.wake(); break;
     case 'events': loop.onEvents(); break;
+    default: threads?.onHost(m);
   }
 }
 
 /** Load node's library, and run what of it does not depend on the program. */
-async function prepare({ lib }) {
+async function prepare({ lib, thread }) {
+  state.thread = thread ?? null;
   importScript(`${lib}lib.js`);
   const { modules, lazy, facts } = self.nodeLib;
   delete self.nodeLib;
@@ -75,18 +79,21 @@ async function prepare({ lib }) {
   const asyncs = core.asyncBindings({ facts });
   hooks.onclose = symbols.handle_onclose;
   streams = streamBindings({ facts });
+  threads = threadBindings({
+    facts, symbols, load, post, thread, env: () => Object.entries(guest.env).map(([k, v]) => `${k}=${v}`),
+    options: { parse: (args) => core.parseOptions(facts, ['node', ...args], ''), execArgv: () => state.execArgv },
+  });
   const small = core.smallBindings({ facts, state, guest, symbols, load, external });
   const ids = facts.natives.filter((id) => modules[id] || lazy[id]);
   const bindings = {
     __proto__: null,
-    ...small, ...asyncs, ...core.loopBindings({ facts }), ...core.processBindings({ facts, state, guest, fatal }),
+    ...small, messaging: threads.messaging, worker: threads.worker, serdes: threads.serdes, ...asyncs, ...core.loopBindings({ facts }), ...core.processBindings({ facts, state, guest, fatal }),
     ...streams, ...buffers, url: urlBinding(),
     fs: files.fs, fs_dir: files.fs_dir, fs_event_wrap: files.fs_event_wrap,
     modules: { ...files.modules }, contextify: mods.contextify, module_wrap: mods.module_wrap,
     types, util: core.utilBinding({ facts, types, symbols: privateSymbols, proxies, load }), errors: core.errorsBinding({ facts, fatal }),
     http_parser: httpParserBinding({ facts }),
     builtins: { builtinIds: ids, config: facts.builtinsConfig, natives: {}, builtinCategories: { canBeRequired: ids, cannotBeRequired: [] }, hasCachedBuiltins: () => true, setInternalLoaders(binding, req) { internals = { load: req, internalBinding: binding }; }, compileFunction: compiled },
-    serdes: serdes(facts),
   };
   // What is rarely used is made when it is.
   const lazily = { zlib: () => zlibBinding({ facts }), crypto: () => cryptoBinding({ facts }), http2: () => Object.assign(core.fromShape('http2', facts.b_http2), { refreshDefaultSettings() {}, setCallbackFunctions() {} }) };
@@ -106,8 +113,8 @@ async function prepare({ lib }) {
   run('internal/bootstrap/node');
   run('internal/bootstrap/web/exposed-wildcard');
   run('internal/bootstrap/web/exposed-window-or-worker');
-  run('internal/bootstrap/switches/is_main_thread');
-  run('internal/bootstrap/switches/does_own_process_state');
+  run(`internal/bootstrap/switches/${thread ? 'is_not_main_thread' : 'is_main_thread'}`);
+  run(`internal/bootstrap/switches/${thread ? 'does_not_own_process_state' : 'does_own_process_state'}`);
   callSites();
   hooks.module = internals.load('internal/async_hooks');
   const { Buffer } = internals.load('buffer');
@@ -129,13 +136,20 @@ function importLazy(url, modules) { host.nodeLib = { modules }; Object.definePro
 
 // ---- the program ----
 
-function start({ argv, env: vars, exe, pid, cwd }) {
+function start({ argv, env: vars, exe, pid, cwd, execArgv }) {
   const { guest, facts, run } = node;
   Object.assign(state, { exe, pid, cwd });
   Object.assign(core.program, { exe, argv, env: vars });
   guest.env = core.environment(vars);
   const o = core.parseOptions(facts, argv, guest.env.NODE_OPTIONS);
   Object.assign(state, { options: o.values, execArgv: o.execArgv, argv: [argv[0], ...o.rest], title: argv[0] });
+  if (state.thread) {
+    S.commit(); // a program with threads cannot start over
+    state.options = core.parseOptions(facts, [argv[0], ...execArgv], guest.env.NODE_OPTIONS).values;
+    state.execArgv = execArgv;
+    loop.start(() => run('internal/main/worker_thread'));
+    return;
+  }
   if (o.errors.length) { for (const e of o.errors) core.writeAll(2, `${argv[0]}: ${e}\n`); sys(231, 9); }
   const v = o.values;
   if (v['--version']) { core.writeAll(1, `${guest.version}\n`); sys(231, 0); }
@@ -154,7 +168,7 @@ function start({ argv, env: vars, exe, pid, cwd }) {
   });
 }
 
-const exit = (code) => { streams.restoreTerminal(); sys(231, code & 255); for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
+const exit = (code) => { if (state.thread) sys(HOST_THREAD_EXIT, code | 0); streams.restoreTerminal(); sys(231, code & 255); for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
 
 /** Nothing is left to do: tell the program, which may find more, and leave. */
 let last = false;
@@ -288,4 +302,3 @@ function hideBrowser() {
   Object.defineProperty(globalThis, 'console', { value: c, writable: true, configurable: true, enumerable: false });
 }
 
-function serdes(facts) { void facts; const no = () => core.unsupported('v8.serialize'); return { Serializer: class { constructor() { no(); } }, Deserializer: class { constructor() { no(); } } }; }

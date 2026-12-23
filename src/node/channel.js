@@ -29,3 +29,15 @@ export const HOST_READ = 5003;       // (fd, buf, len): read, never waiting (EAG
 export const HOST_WRITE = 5004;      // (fd, buf, len): write, never waiting
 export const HOST_WRITE_FILE = 5005; // (path, flags, mode, buf, len) -> 0: open, write, close
 export const HOST_GUEST = 5006;      // () -> 0: this process's next execve of node is to run the guest's own
+
+// Threads and the messages between them (threads.js). A port is a number; the other end of its pair is that number ^ 1.
+export const HOST_THREAD_NEW = 5010;   // () -> its number
+export const HOST_THREAD_START = 5011; // (number, json, len) -> 0
+export const HOST_THREAD_STOP = 5012;  // (number) -> 0
+export const HOST_THREAD_EXIT = 5013;  // (code): this thread ends
+export const HOST_PORT_NEW = 5020;     // () -> the first number of a pair
+export const HOST_PORT_SEND = 5021;    // (port, buf, len, last): a part of a message to the other end, or its group
+export const HOST_PORT_TAKE = 5022;    // (port, buf, len, offset) -> the next message's size, taken once read to its end; -EAGAIN, or -EPIPE if there will be none
+export const HOST_PORT_WATCH = 5023;   // (port, on): tell this thread when a message comes
+export const HOST_PORT_CLOSE = 5024;   // (port)
+export const HOST_PORT_JOIN = 5025;    // (name, len) -> a port that hears all others with the name

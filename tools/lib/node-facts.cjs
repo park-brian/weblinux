@@ -32,6 +32,8 @@ const opts = values instanceof Map ? Object.fromEntries(values) : { ...values };
 opts['--expose-internals'] = false; opts['--no-expose-internals'] = true;
 
 const facts = {
+  // Packages tell musl from glibc by the report's header.
+  report: { header: Object.fromEntries(Object.entries(process.report.getReport().header).filter(([k]) => /^(glibc|nodejsVersion|wordSize|arch|platform|componentVersions|release)/.test(k))) },
   versions: process.versions, release: process.release,
   constants: internalBinding('constants'), config: internalBinding('config'),
   natives: builtins.builtinIds, builtinsConfig: builtins.config,

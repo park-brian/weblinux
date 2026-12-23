@@ -1959,7 +1959,7 @@ The registry was a mirror on the same machine in both columns.
   callbacks. Each callback is a task of the worker, and where node's library
   runs several timers in a loop, an exception ends the loop early and it
   goes on in the next task. The order matches node's in
-  `test/node/event-order.js`.
+  `tools/node-programs/event-order.js`.
 - ES modules are turned into generator functions, as the browser's own can
   neither be linked by hand nor loaded synchronously.
 - The page cannot open TCP connections, but the registry lets any origin

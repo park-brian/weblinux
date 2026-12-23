@@ -186,7 +186,7 @@ export class Kernel {
   }
 
   get proc() { return this.task.proc; }
-  get mem() { return this.task.proc.mem; }
+  get mem() { return this.task.hosted?.mem ?? this.task.proc.mem; }
   get cpu() { return this.task.cpu; }
   get fds() { return this.task.proc.fds; }
 
@@ -669,7 +669,7 @@ export class Kernel {
     const proc = task.proc;
     const act = this.action(proc, sig);
     if (act.handler === S.SIG_IGN) return;
-    if (proc.hosted && act.handler !== S.SIG_DFL) { proc.hosted.worker.postMessage({ type: 'signal', signal: sig }); return; }
+    if (proc.hosted && act.handler !== S.SIG_DFL) { proc.hosted.signal(sig); return; }
     if (act.handler === S.SIG_DFL) {
       const kind = S.defaultAction(sig);
       if (kind === 'ignore') return;

@@ -1,13 +1,13 @@
 // node's bindings that need no more than JavaScript and a system call or two.
 
 import { sys, committed, u8, dv, DATA, BUF, getString, getCString, putString, enc, dec } from './sys.js';
-import { HOST_GUEST } from './channel.js';
+import { HOST_GUEST, HOST_THREAD_EXIT } from './channel.js';
 import * as browser from './browser.js';
 import { performance, TextDecoder } from './browser.js';
 import * as loop from './loop.js';
 import { env, ref, unref, complete, wake } from './loop.js';
 import { errorMap, uvError, uvName } from './errors.js';
-import { hooks, queueDestroy, AsyncWrap, HandleWrap, inContext } from './wrap.js';
+import { hooks, queueDestroy, AsyncWrap, inContext } from './wrap.js';
 import { toBuffer } from './buffer.js';
 
 const str = Object.prototype.toString;
@@ -19,7 +19,6 @@ const TypedArray = Object.getPrototypeOf(Uint8Array);
 const typedTag = getter(TypedArray.prototype, Symbol.toStringTag);
 const AsyncFunctionProto = Object.getPrototypeOf(async () => {}), GeneratorProto = Object.getPrototypeOf(function* () {}), AsyncGeneratorProto = Object.getPrototypeOf(async function* () {});
 const fnText = Function.prototype.toString;
-const hostStructuredClone = browser.structuredClone;
 const hostError = Error;
 
 export function typeBindings({ isNamespace, proxies, external }) {
@@ -269,7 +268,7 @@ export function processBindings({ facts, state, guest, fatal }) {
     _debugProcess() {}, _debugEnd() {}, abort() { sys(62, state.pid, 6); process_methods.reallyExit(134); }, causeSegfault() { process_methods.reallyExit(139); },
     chdir(dir) { putString(DATA, dir); const r = sys(80, DATA); if (r < 0) { const e = uvError(r, 'chdir', undefined, state.cwd, dir); throw e; } state.cwd = null; },
     cwd() {
-      if (state.cwd === null) { const r = sys(79, DATA, 4096); if (r < 0) throw uvError(r, 'uv_cwd'); state.cwd = getCString(DATA); }
+      if (state.cwd === null || state.thread) { const r = sys(79, DATA, 4096); if (r < 0) throw uvError(r, 'uv_cwd'); state.cwd = getCString(DATA); }
       return state.cwd;
     },
     umask(m) { if (m === undefined) { const old = sys(95, 0); sys(95, old); return old; } return sys(95, m); },
@@ -281,7 +280,7 @@ export function processBindings({ facts, state, guest, fatal }) {
     _kill(pid, sig) { return sys(62, pid, sig); },
     _rawDebug(s) { writeAll(2, `${s}\n`); },
     dlopen(module, filename) { unsupported(`The native addon ${filename}`); },
-    reallyExit(code) { sys(231, code | 0); for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); },
+    reallyExit(code) { sys(state.thread ? HOST_THREAD_EXIT : 231, code | 0); for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); },
     execve(file, args, envp) { throw uvError(execve(file, args, envp), 'execve', undefined, file); },
     uptime: () => p.now() / 1000,
     patchProcessObject(proc) {
@@ -437,7 +436,7 @@ const copyOf = (x) => (ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOf
 
 export function smallBindings({ facts, state, guest, symbols, load, external }) {
   const nop = () => {};
-  const P = facts.b_performance, W = facts.b_worker, V = facts.b_v8;
+  const P = facts.b_performance, V = facts.b_v8;
   const numbers = (b) => Object.fromEntries(Object.entries(b).filter(([, v]) => typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'object' && v !== null) || (typeof v === 'string' && !/^(fn|Uint|Int|Float|Big|Symbol)/.test(v))));
   const origin = performance.timeOrigin;
   class Histogram {
@@ -474,7 +473,6 @@ export function smallBindings({ facts, state, guest, symbols, load, external }) 
       createELDHistogram: () => new Histogram(), markBootstrapComplete() { milestones[7] = performance.now() * 1e6; }, uvMetricsInfo: () => [0, 0, 0], now: () => performance.now(),
       observerCounts: new Uint32Array(5), milestones, constants: P.constants,
     },
-    worker: { ...numbers(W), Worker: class { constructor() { unsupported('worker_threads'); } }, getEnvMessagePort: nop, threadId: 0, threadName: '', isMainThread: true, isInternalThread: false, ownsProcessState: true, resourceLimits: new Float64Array(4) },
     blob: {
       createBlob: (parts) => new BlobHandle(joined(parts)), concat: (parts) => joined(parts).buffer, createBlobFromFilePath: nop,
       storeDataObject(id, handle, size, type) { objects.set(id, [handle, size, type]); }, getDataObject: (id) => objects.get(id), revokeObjectURL(u) { objects.delete(String(u).split(':').pop()); },
@@ -482,7 +480,7 @@ export function smallBindings({ facts, state, guest, symbols, load, external }) 
     inspector: { ...numbers(facts.b_inspector), consoleCall(inspector, node, ...args) { return Reflect.apply(node, this, args); }, setConsoleExtensionInstaller: nop, console: {}, isEnabled: () => false, url: nop, registerAsyncHook: nop, emitProtocolEvent: nop, setupNetworkTracking: nop, open: nop, waitForDebugger: () => false, callAndPauseOnStart: (fn, t, ...a) => fn.apply(t, a), Connection: class {}, MainThreadConnection: class {} },
     mksnapshot: { ...numbers(facts.b_mksnapshot), setSerializeCallback: nop, setDeserializeCallback: nop, setDeserializeMainFunction: nop, isBuildingSnapshotBuffer: new Uint8Array(1), runEmbedderPreload: nop, compileSerializeMain: nop },
     permission: { has: () => true }, sea: { isSea: () => false, isExperimentalSeaWarningNeeded: () => false, getAsset: nop },
-    report: Object.fromEntries(Object.keys(facts.b_report).map((k) => [k, k.startsWith('get') ? () => (k === 'getSignal' ? 'SIGUSR2' : k === 'getReport' ? '{}' : '') : k.startsWith('should') ? () => false : nop])),
+    report: Object.fromEntries(Object.keys(facts.b_report).map((k) => [k, k.startsWith('get') ? () => (k === 'getSignal' ? 'SIGUSR2' : k === 'getReport' ? JSON.stringify({ sharedObjects: [], ...facts.report }) : '') : k.startsWith('should') ? () => false : nop])),
     v8: {
       ...numbers(V), heapStatisticsBuffer: heap, heapCodeStatisticsBuffer: new Float64Array(4), heapSpaceStatisticsBuffer: new Float64Array(4), cachedDataVersionTag: () => 1165837636, setHeapSnapshotNearHeapLimit: nop,
       updateHeapStatisticsBuffer() { const b = heap, m = performance.memory; b[0] = b[2] = m?.totalJSHeapSize ?? 5e7; b[4] = m?.usedJSHeapSize ?? 3e7; b[5] = b[3] = m?.jsHeapSizeLimit ?? 4e9; },
@@ -493,7 +491,6 @@ export function smallBindings({ facts, state, guest, symbols, load, external }) 
     wasm_web_api: { setImplementation: nop },
     builtins: null,
     block_list: blockList(facts),
-    messaging: messaging({ symbols, load }),
     icu: { icuErrName: () => 'U_ILLEGAL_ARGUMENT_ERROR', transcode: (src, from, to) => { const B = load('buffer').Buffer; return B.from(B.from(src.buffer, src.byteOffset, src.byteLength).toString(from), to); }, getStringWidth: width, hasConverter: (n) => { try { return !!new TextDecoder(n); } catch { return false; } }, ...converters },
     profiler: { setCoverageDirectory: nop, setSourceMapCacheGetter: nop, takeCoverage: nop, stopCoverage: nop },
     internal_only_v8: { queryObjects: () => [] }, watchdog: {}, stream_pipe: {}, webstorage: {}, quic: {}, wasi: { WASI: class { constructor() { unsupported('WASI'); } } }, sqlite: {},
@@ -539,56 +536,6 @@ function blockList(facts) {
   return { BlockList, SocketAddress, AF_INET: facts.b_block_list.AF_INET, AF_INET6: facts.b_block_list.AF_INET6 };
 }
 
-function messaging({ symbols, load }) {
-  let create = null;
-  const box = (x, transfer) => { // objects of node's own classes say how to be cloned
-    const clone = symbols.messaging_clone_symbol, xfer = symbols.messaging_transfer_symbol;
-    if (typeof x === 'object' && x !== null && (typeof x[clone] === 'function' || (transfer?.includes(x) && typeof x[xfer] === 'function'))) {
-      const { data, deserializeInfo } = transfer?.includes(x) && x[xfer] ? x[xfer]() : x[clone]();
-      const o = create(deserializeInfo);
-      o[symbols.messaging_deserialize_symbol](data);
-      return { own: o };
-    }
-    return null;
-  };
-  const cloneOf = (x, transfer) => {
-    const b = box(x, transfer);
-    if (b) return b.own;
-    try { return hostStructuredClone(x, transfer?.length ? { transfer } : undefined); } catch (e) {
-      const { DOMException } = load('internal/util').lazyDOMExceptionClass ? { DOMException: load('internal/util').lazyDOMExceptionClass() } : {};
-      throw DOMException ? new DOMException(e.message.replace(/^.*?: /, ''), 'DataCloneError') : e;
-    }
-  };
-  class MessagePort extends HandleWrap {
-    static provider = 'MESSAGEPORT';
-    constructor() { if (!making) throw Object.assign(new TypeError('Illegal constructor'), { code: 'ERR_CONSTRUCT_CALL_INVALID' }); super(); this.q = []; Object.defineProperty(this, 'q', { enumerable: false }); Object.defineProperty(this, 'other', { value: null, writable: true, enumerable: false }); Object.defineProperty(this, 'started', { value: false, writable: true, enumerable: false }); this[symbols.oninit]?.(); }
-    postMessage(data, transfer) {
-      const list = Array.isArray(transfer) ? transfer : transfer?.transfer;
-      const m = cloneOf(data, list?.filter((x) => !(x instanceof MessagePort)));
-      const o = this.other;
-      if (!o) return;
-      o.q.push({ m, ports: list?.filter((x) => x instanceof MessagePort) ?? [] });
-      o.deliver();
-    }
-    deliver() { if (this.started && this.q.length && !this.due) { this.due = true; ref(); complete(() => { unref(); this.due = false; const e = this.started && this.q.shift(); if (e) this.emit(emitMessage(), e.m, e.ports, 'message'); this.deliver(); }); } }
-    start() { this.started = true; this.setActive(true); this.deliver(); }
-    drain() { while (this.q.length) { const e = this.q.shift(); this.emit(emitMessage(), e.m, e.ports, 'message'); } }
-    onClose() { const o = this.other; this.other = null; if (o) { o.other = null; ref(); complete(() => { unref(); o.close(); }); } }
-  }
-  let making = false;
-  const make = () => { making = true; try { return new MessagePort(); } finally { making = false; } };
-  class MessageChannel { constructor() { this.port1 = make(); this.port2 = make(); this.port1.other = this.port2; this.port2.other = this.port1; } }
-  const emitMessage = () => perContext.messageport.emitMessage;
-  return {
-    MessageChannel, MessagePort, setDeserializerCreateObjectFunction(fn) { create = fn; },
-    stopMessagePort(p) { p.started = false; p.setActive(false); }, drainMessagePort(p) { p?.drain?.(); },
-    receiveMessageOnPort: (p) => (p?.q?.length ? p.q.shift().m : symbols.no_message_symbol),
-    moveMessagePortToContext: (p) => p, broadcastChannel: () => make(), checkMessagePort: (p) => p instanceof MessagePort,
-    structuredClone: (x, o) => cloneOf(x, o?.transfer),
-    exposeLazyDOMExceptionProperty(target) { Object.defineProperty(target, 'DOMException', { configurable: true, enumerable: false, writable: true, value: perContext.domexception.DOMException }); },
-    get DOMException() { return perContext.domexception.DOMException; },
-  };
-}
 /** What node's per-context scripts export. */
 export const perContext = { messageport: {}, domexception: {} };
 export { inContext, AsyncWrap, toBuffer, dec };

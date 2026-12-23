@@ -16,7 +16,8 @@ const setTimeoutSoon = (fn) => { loopRef(); whenClosed(() => { loopUnref(); fn()
 /** Something asynchronous: a request or a handle. */
 export class AsyncWrap {
   #id = 0; #trigger = 0;
-  constructor() { this.asyncReset(); }
+  // Not by way of `this`: node gives message ports another prototype.
+  constructor() { AsyncWrap.prototype.asyncReset.call(this); }
   asyncReset(resource) {
     const ids = env.asyncIdFields;
     this.#id = ++ids[2];
@@ -51,6 +52,7 @@ export class HandleWrap extends AsyncWrap {
   ref() { this.#update(this.#active, true); }
   unref() { this.#update(this.#active, false); }
   hasRef() { return this.#ref && !this.#closed; }
+  #asyncId() { return AsyncWrap.prototype.getAsyncId.call(this); }
   get closed() { return this.#closed; }
   close(cb) {
     if (this.#closed) return;
@@ -59,7 +61,7 @@ export class HandleWrap extends AsyncWrap {
     this.#update(false, this.#ref);
     if (cb) this[hooks.onclose] = cb;
     loopRef();
-    whenClosed(() => { loopUnref(); this.emit(hooks.onclose); queueDestroy(this.getAsyncId()); });
+    whenClosed(() => { loopUnref(); AsyncWrap.prototype.emit.call(this, hooks.onclose); queueDestroy(this.#asyncId()); });
   }
 }
 export { enter };

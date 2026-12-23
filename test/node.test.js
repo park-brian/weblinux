@@ -4,9 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import v8 from 'node:v8';
 import zlib from 'node:zlib';
+import { inspect } from 'node:util';
 import { Stream, crc32, INFLATE, GUNZIP, DEFLATE, GZIP, DEFLATERAW, INFLATERAW } from '../src/node/zlib.js';
 import { Digest, Hmac, digestNames, pbkdf2, hkdf, scrypt } from '../src/node/hash.js';
+import { Reader, Writer } from '../src/node/serialize.js';
 import { transformModule } from '../src/node/transform.js';
 import { nodeLibFiles } from '../tools/build-node-lib.js';
 
@@ -125,4 +128,30 @@ test('node-lib: each module becomes a function; large and rare ones a file of th
   assert.deepEqual(Object.keys(self.nodeLib.modules), ['fs', 'internal/bootstrap/realm']);
   assert.equal(self.nodeLib.modules['internal/bootstrap/realm']('p'), 'p');
   assert.deepEqual(self.nodeLib.lazy, { 'internal/http2/core': 'internal-http2-core.js', big: 'big.js' });
+});
+
+test('hosted node: values are written as V8 writes them, and read back', () => {
+  const cycle = { a: 1 };
+  cycle.self = cycle;
+  const shared = new Uint8Array([1, 2, 3, 4]).buffer;
+  const values = [undefined, null, true, 0, -0, -1, 2 ** 31 - 1, 2 ** 31, 1.5, NaN, 10n, -(2n ** 70n), 0n, '', 'abc', 'é', '日本', 'x日',
+    { a: 1, 2: 'b', c: { d: [] } }, [1, 'two', , 4], [1, 2], Object.assign([1], { extra: true }), new Date(5), /a+/gi, cycle, [cycle, cycle], // eslint-disable-line no-sparse-arrays
+    new Map([[1, { a: 2 }], ['k', new Set([1, 'x'])]]), Object(1), Object('s'), Object(false), Object(3n),
+    shared, new Uint8Array(shared, 1, 2), [new Uint16Array(shared), new DataView(shared, 2)], new Float64Array([1.5, 2]),
+    new TypeError('bad', { cause: { code: 1 } }), new class Point { constructor() { this.x = 1; } }()];
+  for (const v of values) {
+    const real = new v8.Serializer(), w = new Writer();
+    real.writeHeader(); real.writeValue(v);
+    w.header(); w.value(v);
+    const bytes = real.releaseBuffer();
+    if (!(v instanceof Error)) assert.equal(Buffer.from(w.bytes()).toString('hex'), bytes.toString('hex'), inspect(v)); // V8 versions differ in the order of an error's parts
+    const d = new v8.Deserializer(bytes), r = new Reader(bytes);
+    d.readHeader(); r.header();
+    assert.deepStrictEqual(r.value(), d.readValue());
+    const back = new Reader(w.bytes());
+    back.header();
+    const got = back.value();
+    if (v instanceof Error) assert.deepEqual([got.constructor, got.message, got.cause, got.stack], [TypeError, 'bad', { code: 1 }, v.stack]);
+  }
+  for (const v of [() => 1, Symbol('s'), { f() {} }, new WeakMap(), Promise.resolve()]) assert.throws(() => new Writer().value(v), /could not be cloned/);
 });
