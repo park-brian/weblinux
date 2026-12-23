@@ -610,6 +610,25 @@ export class Kernel {
     return c.deadline;
   }
 
+  /**
+   * Pass all of `len` bytes to or from a pipe or stream with `step(done)`,
+   * which passes some and returns how many: 0 at the end of the input. When
+   * it can pass none it blocks or throws EAGAIN. What is done is kept while
+   * the call blocks, to go on from there.
+   */
+  transfer(len, step) {
+    const c = (this.task.call ??= {});
+    c.done ??= 0;
+    try {
+      for (let n = 1; n && (c.done < len || !len); c.done += n) n = step(c.done);
+    } catch (e) {
+      if (!c.done || !(e instanceof Errno)) throw e;
+    }
+    const { done } = c;
+    c.done = 0; // sendmmsg goes on with another message
+    return done;
+  }
+
   // ---- signals ----
 
   action(proc, sig) {
@@ -687,7 +706,11 @@ export class Kernel {
       const nr = Number(cpu.r[RAX]);
       task.blocked = null;
       this.futexUnwait(task);
-      if (!(act.flags & S.SA_RESTART) || S.NEVER_RESTART.has(nr) || task.call?.savedMask !== undefined) {
+      const done = task.call?.done;
+      if (done) { // a transfer that got part of the way
+        cpu.r[RAX] = BigInt(done);
+        cpu.rip += SYSCALL_INSN;
+      } else if (!(act.flags & S.SA_RESTART) || S.NEVER_RESTART.has(nr) || task.call?.savedMask !== undefined) {
         cpu.r[RAX] = BigInt.asUintN(64, BigInt(-E.EINTR));
         cpu.rip += SYSCALL_INSN;
         const rem = task.call?.rem;

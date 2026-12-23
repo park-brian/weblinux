@@ -4,13 +4,15 @@
 import { wakeAt } from '../events.js';
 import {
   Socket, NOWHERE, connectOut, connectPair, encodeAddress, decodeAddress, isLocal, sourceFor, isSocketNode, S_IFSOCK, QUEUE_BYTES, AF_UNIX, AF_INET,
-  AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET,
+  AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, MSG_PEEK, MSG_WAITALL,
 } from '../sockets.js';
 import * as E from '../errno.js';
 import { BLOCK, Errno, errno, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL } from '../files.js';
 import * as S from '../signals.js';
 import { Inode } from '../vfs.js';
 import { O_CLOEXEC, u32le, concat, encoder, earliest } from '../abi.js';
+
+const SO_RCVTIMEO = 20, SO_SNDTIMEO = 21;
 
 export class SocketCalls {
   socket(fd) {
@@ -147,10 +149,7 @@ export class SocketCalls {
     const so = this.socket(fd);
     if (!so.backlog) throw errno(E.EINVAL);
     if (flags & ~(O_NONBLOCK | O_CLOEXEC)) throw errno(E.EINVAL);
-    if (!so.backlog.length) {
-      if (so.flags & O_NONBLOCK) throw errno(E.EAGAIN);
-      return this.block();
-    }
+    if (!so.backlog.length) so.wait(0, so.recvTimeout);
     const conn = so.backlog.shift();
     conn.flags |= flags & O_NONBLOCK;
     const nfd = this.allocFd(conn, 0, (flags & O_CLOEXEC) !== 0);
@@ -184,6 +183,11 @@ export class SocketCalls {
 
   sysRecvfrom(fd, buf, len, flags, addr, lenPtr) {
     const so = this.socket(fd);
+    if (so.stream && flags & MSG_WAITALL && !(flags & MSG_PEEK)) return this.transfer(len, (done) => {
+      const { data } = so.recv(len - done, flags);
+      this.copyOut(buf + done, data);
+      return data.length;
+    });
     const m = so.recv(len, flags);
     this.copyOut(buf, m.data);
     if (addr > 0) this.putAddress(so, m.from, addr, lenPtr);
@@ -278,8 +282,8 @@ export class SocketCalls {
 
   sysGetsockopt(fd, level, opt, val, lenPtr) {
     const so = this.socket(fd);
-    const SO_TYPE = 3, SO_ERROR = 4, SO_SNDBUF = 7, SO_RCVBUF = 8, SO_PEERCRED = 17, SO_ACCEPTCONN = 30, SO_PROTOCOL = 38, SO_DOMAIN = 39;
-    let out = u32le(0); // other options read as 0
+    const SO_TYPE = 3, SO_ERROR = 4, SO_SNDBUF = 7, SO_RCVBUF = 8, SO_LINGER = 13, SO_PEERCRED = 17, SO_ACCEPTCONN = 30, SO_PROTOCOL = 38, SO_DOMAIN = 39;
+    let out = so.options.get(`${level} ${opt}`) ?? (level === 1 && opt === SO_LINGER ? new Uint8Array(8) : u32le(0));
     if (level === 1 /* SOL_SOCKET */) {
       switch (opt) {
         case SO_TYPE: out = u32le(so.type); break;
@@ -306,6 +310,15 @@ export class SocketCalls {
       if (so.name) throw errno(E.EINVAL);
       so.v6only = len >= 4 && new DataView(this.copyIn(val, 4).buffer).getInt32(0, true) !== 0;
     }
+    // Options change nothing but the timeouts, and are read back as they were set.
+    if (len < 0 || len > 256) return 0;
+    const bytes = this.copyIn(val, len);
+    if (level === 1 && (opt === SO_RCVTIMEO || opt === SO_SNDTIMEO)) {
+      if (len < 16) throw errno(E.EINVAL);
+      const dv = new DataView(bytes.buffer), ms = Number(dv.getBigInt64(0, true)) * 1000 + Number(dv.getBigInt64(8, true)) / 1000;
+      so[opt === SO_RCVTIMEO ? 'recvTimeout' : 'sendTimeout'] = Math.max(0, ms);
+    }
+    so.options.set(`${level} ${opt}`, bytes);
     return 0;
   }
 
