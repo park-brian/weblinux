@@ -35,6 +35,7 @@ export function receive(m) {
     case 'start': ready.then(() => start(m)).catch((e) => { log(`node: ${e?.stack ?? e}`); core.writeAll(2, `node: ${e?.stack ?? e}\n`); sys(231, 70); }); break;
     case 'signal': streams?.onSignal(m.signal); loop.wake(); break;
     case 'events': loop.onEvents(); break;
+    case 'addon': state.addons?.onEvents(); loop.wake(); break;
     default: threads?.onHost(m);
   }
 }
@@ -87,7 +88,7 @@ async function prepare({ lib, thread }) {
   const ids = facts.natives.filter((id) => modules[id] || lazy[id]);
   const bindings = {
     __proto__: null,
-    ...small, messaging: threads.messaging, worker: threads.worker, serdes: threads.serdes, ...asyncs, ...core.loopBindings({ facts }), ...core.processBindings({ facts, state, guest, fatal }),
+    ...small, messaging: threads.messaging, worker: threads.worker, serdes: threads.serdes, ...asyncs, ...core.loopBindings({ facts }), ...core.processBindings({ facts, state, guest, fatal, load }),
     ...streams, ...buffers, url: urlBinding(),
     fs: files.fs, fs_dir: files.fs_dir, fs_event_wrap: files.fs_event_wrap,
     modules: { ...files.modules }, contextify: mods.contextify, module_wrap: mods.module_wrap,

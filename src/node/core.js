@@ -7,6 +7,7 @@ import { performance, TextDecoder } from './browser.js';
 import * as loop from './loop.js';
 import { env, ref, unref, complete, wake } from './loop.js';
 import { errorMap, uvError, uvName } from './errors.js';
+import { Guest } from './addon.js';
 import { hooks, queueDestroy, AsyncWrap, inContext } from './wrap.js';
 import { toBuffer } from './buffer.js';
 
@@ -245,7 +246,7 @@ export function readSmall(path) {
   return s;
 }
 
-export function processBindings({ facts, state, guest, fatal }) {
+export function processBindings({ facts, state, guest, fatal, load }) {
   const hr = new Uint32Array(3), hrBig = new BigInt64Array(hr.buffer, 0, 1);
   const origin = performance.timeOrigin, p = performance;
   const nanos = () => BigInt(Math.round((origin + p.now()) * 1000)) * 1000n;
@@ -279,7 +280,7 @@ export function processBindings({ facts, state, guest, fatal }) {
     _getActiveRequests: () => [], _getActiveHandles: () => [], getActiveResourcesInfo: () => [],
     _kill(pid, sig) { return sys(62, pid, sig); },
     _rawDebug(s) { writeAll(2, `${s}\n`); },
-    dlopen(module, filename) { unsupported(`The native addon ${filename}`); },
+    dlopen(module, filename, flags) { state.addons ??= new Guest((u) => load('buffer').Buffer['from'](u.buffer, u.byteOffset, u.byteLength)); state.addons.load(module, filename, flags); },
     reallyExit(code) { sys(state.thread ? HOST_THREAD_EXIT : 231, code | 0); for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); },
     execve(file, args, envp) { throw uvError(execve(file, args, envp), 'execve', undefined, file); },
     uptime: () => p.now() / 1000,
@@ -480,7 +481,7 @@ export function smallBindings({ facts, state, guest, symbols, load, external }) 
     inspector: { ...numbers(facts.b_inspector), consoleCall(inspector, node, ...args) { return Reflect.apply(node, this, args); }, setConsoleExtensionInstaller: nop, console: {}, isEnabled: () => false, url: nop, registerAsyncHook: nop, emitProtocolEvent: nop, setupNetworkTracking: nop, open: nop, waitForDebugger: () => false, callAndPauseOnStart: (fn, t, ...a) => fn.apply(t, a), Connection: class {}, MainThreadConnection: class {} },
     mksnapshot: { ...numbers(facts.b_mksnapshot), setSerializeCallback: nop, setDeserializeCallback: nop, setDeserializeMainFunction: nop, isBuildingSnapshotBuffer: new Uint8Array(1), runEmbedderPreload: nop, compileSerializeMain: nop },
     permission: { has: () => true }, sea: { isSea: () => false, isExperimentalSeaWarningNeeded: () => false, getAsset: nop },
-    report: Object.fromEntries(Object.keys(facts.b_report).map((k) => [k, k.startsWith('get') ? () => (k === 'getSignal' ? 'SIGUSR2' : k === 'getReport' ? JSON.stringify({ sharedObjects: [], ...facts.report }) : '') : k.startsWith('should') ? () => false : nop])),
+    report: Object.fromEntries(Object.keys(facts.b_report).map((k) => [k, k.startsWith('get') ? () => (/Compact|Exclude/.test(k) ? false : k === 'getSignal' ? 'SIGUSR2' : k === 'getReport' ? JSON.stringify({ sharedObjects: [], ...facts.report }) : '') : k.startsWith('should') ? () => false : nop])),
     v8: {
       ...numbers(V), heapStatisticsBuffer: heap, heapCodeStatisticsBuffer: new Float64Array(4), heapSpaceStatisticsBuffer: new Float64Array(4), cachedDataVersionTag: () => 1165837636, setHeapSnapshotNearHeapLimit: nop,
       updateHeapStatisticsBuffer() { const b = heap, m = performance.memory; b[0] = b[2] = m?.totalJSHeapSize ?? 5e7; b[4] = m?.usedJSHeapSize ?? 3e7; b[5] = b[3] = m?.jsHeapSizeLimit ?? 4e9; },

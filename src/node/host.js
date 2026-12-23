@@ -20,13 +20,14 @@
 // (web/isolate.js). Without it, or with WEBLINUX_NODE=guest in the
 // environment, the guest's own node runs, translated.
 
-import { Fault, Memory } from '../memory.js';
+import { Fault, Memory, PROT_READ, PROT_WRITE } from '../memory.js';
 import { Task } from '../linux/kernel.js';
 import * as E from '../linux/errno.js';
 import { errno, Pending, O_NONBLOCK, S_IFMT, S_IFDIR } from '../linux/files.js';
-import { utf8, concat, CLONE_VM } from '../linux/abi.js';
+import { utf8, concat, u64le, CLONE_VM } from '../linux/abi.js';
 import * as S from '../linux/signals.js';
 import * as C from './channel.js';
+import { TSFN_CALL, TSFN_ACQUIRE, TSFN_RELEASE, TSFN_CONTEXT } from './stub.js';
 
 const RAX = 0, RDI = 7, RSI = 6, RDX = 2, R10 = 10, R8 = 8, R9 = 9, RSP = 4;
 const ARG_REGS = [RDI, RSI, RDX, R10, R8, R9];
@@ -57,6 +58,7 @@ class SharedMemory {
   read8(addr) { this.check(addr, 1); return this.u8[addr]; }
   read32(addr) { this.check(addr, 4); return this.dv.getUint32(addr, true); }
   write32(addr, v) { this.check(addr, 4); this.dv.setUint32(addr, v, true); }
+  pageCount() { return this.u8.length / 4096; }
   saveShared() {}
   syncShared() {}
   release() { this.onRelease(); }
@@ -98,6 +100,8 @@ class Hosted {
     /** Memory and modules that messages share: key -> objects, or the worker that waits for them. */
     this.shared = new Map();
     this.wanted = new Map();
+    /** The guest processes with native addons: pid -> what they ask, and calls from their threads. */
+    this.addons = new Map();
     this.listenTo(main);
   }
 
@@ -152,7 +156,71 @@ class Hosted {
     w.parent.postMessage({ type: 'ended', id, code });
   }
   threadOf(worker) { for (const [id, t] of this.threads) if (t.worker === worker) return id; return 0; }
+  // ---- native addons (addon.js): the guest processes they run in ----
+
+  addon(pid) {
+    let a = this.addons.get(pid);
+    if (!a) this.addons.set(pid, a = { questions: [], tsfns: new Map(), events: [], asking: new Map(), worker: null });
+    return a;
+  }
+  /** The addon's system call: answered here if any thread may ask it, by the hosted process otherwise. */
+  addonAsks() {
+    const k = this.kernel, { task } = k, a = this.addon(k.proc.pid), index = k.argInt(0), block = k.argPtr(1);
+    if (index >= 0 && index <= TSFN_CONTEXT) {
+      const w = new DataView(k.copyIn(block, 16).buffer), arg = (i) => w.getBigUint64(8 * i, true);
+      const id = Number(arg(0)), f = a.tsfns.get(id);
+      let status = 0;
+      if (!f) status = 1;
+      else if (index === TSFN_CONTEXT) k.copyOut(Number(arg(1)), u64le(f.context));
+      else if (f.closing && index !== TSFN_RELEASE) status = 16; // napi_closing
+      else if (index === TSFN_CALL) this.addonEvent(a, BigInt(id), arg(1));
+      else if (index === TSFN_ACQUIRE) f.threads++;
+      else if (f.threads > 0 && (--f.threads === 0 || Number(arg(1) & 0xffffffffn)) && !f.closing) { f.closing = true; this.addonEvent(a, BigInt(id) | (1n << 32n), 0n); }
+      k.copyOut(block, u64le(status));
+      return 0;
+    }
+    const call = (task.call ??= {});
+    if (!call.asked) {
+      call.asked = true;
+      const words = k.copyIn(block, 64), stack = Number(new DataView(words.buffer).getBigUint64(56, true));
+      const more = index >= 0 && k.mem.isMapped(stack, 64) ? k.copyIn(stack, 64) : new Uint8Array(64);
+      a.questions.push({ task, index, words: concat(words, more) });
+      call.answer = null;
+      a.asking.set(task.tid, call);
+      k.changed();
+    }
+    if (!call.answer) return k.block();
+    const { status, words, writes } = call.answer;
+    for (const [at, b] of writes) k.copyOut(at, b);
+    k.copyOut(block, words);
+    return status;
+  }
+  addonEvent(a, word, data) { a.events.push(word, data); if (a.events.length === 2) a.worker?.postMessage({ type: 'addon' }); }
+  /** The hosted process's: give the answer, and wait for a question. */
+  addonRun(pid, buf, length, worker) {
+    const k = this.kernel, a = this.addon(pid), call = (k.task.call ??= {});
+    a.worker = worker;
+    if (length && !call.answered) {
+      call.answered = true;
+      const b = k.copyIn(buf, length), d = new DataView(b.buffer), count = d.getInt32(8, true), writes = [];
+      let p = 16 + 8 * count;
+      for (let i = d.getInt32(12, true); i-- > 0;) { const n = d.getInt32(p + 8, true); writes.push([d.getFloat64(p, true), b.slice(p + 12, p + 12 + n)]); p += 12 + n; }
+      const asked = a.asking.get(d.getInt32(0, true));
+      if (asked) { asked.answer = { status: d.getInt32(4, true), words: b.slice(16, 16 + 8 * count), writes }; a.asking.delete(d.getInt32(0, true)); k.changed(); }
+    }
+    const q = a.questions.shift();
+    if (q) {
+      const head = new Uint8Array(8);
+      new DataView(head.buffer).setInt32(0, q.task.tid, true); new DataView(head.buffer).setInt32(4, q.index, true);
+      k.copyOut(buf, concat(head, q.words));
+      return 0;
+    }
+    if (k.procs.get(pid)?.state !== 'live') return -E.ESRCH;
+    return k.block();
+  }
+
   end() {
+    for (const pid of this.addons.keys()) { const p = this.kernel.procs.get(pid); if (p) this.kernel.exitProcess(p, 9); }
     this.main.worker.terminate();
     for (const t of this.threads.values()) t.worker.terminate();
   }
@@ -333,6 +401,21 @@ export class NodeHost {
         return 0;
       }
       case C.HOST_PORT_CLOSE: h.closePort(k.argInt(0)); return 0;
+      case C.HOST_ADDON_RUN: return h.addonRun(k.argInt(0), k.argPtr(1), k.argNum(2), me);
+      case C.HOST_ADDON_PEEK: case C.HOST_ADDON_POKE: {
+        const mem = k.procs.get(k.argInt(0))?.mem, at = k.argPtr(1), buf = k.argPtr(2), n = k.argNum(3);
+        if (!mem || !n) return mem ? 0 : -E.ESRCH;
+        if (!mem.canAccess(at, n, nr === C.HOST_ADDON_PEEK ? PROT_READ : PROT_WRITE)) return -E.EFAULT;
+        if (nr === C.HOST_ADDON_PEEK) k.copyOut(buf, mem.readBytes(at, n)); else mem.writeBytes(at, k.copyIn(buf, n));
+        return 0;
+      }
+      case C.HOST_ADDON_TSFN: h.addon(k.argInt(0)).tsfns.set(k.argInt(1), { context: k.arg(2), threads: k.argInt(3), closing: false }); return 0;
+      case C.HOST_ADDON_EVENTS: {
+        const { events } = h.addon(k.argInt(0)), words = events.splice(0, 2 * Math.floor(k.argNum(2) / 16));
+        k.copyOut(k.argPtr(1), concat(...words.map(u64le)));
+        if (events.length) me.postMessage({ type: 'addon' });
+        return words.length / 2;
+      }
       case C.HOST_SPAWN: return this.spawn(k, JSON.parse(utf8(k.copyIn(k.argPtr(0), k.argNum(1)))));
     }
     return -E.ENOSYS;

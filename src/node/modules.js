@@ -74,7 +74,7 @@ export function moduleBindings({ facts, load, symbols }) {
         if (k in t) return t[k];
         if (k === 'globalThis') return global;
         if (Object.hasOwn(builtins, k)) return builtins[k];
-        if (typeof k === 'string' && !state.probing) throw new ReferenceError(`${k} is not defined`);
+        if (typeof k === 'string' && !state.asked.has(k)) throw new ReferenceError(`${k} is not defined`);
         return undefined;
       },
       set(t, k, v) { if (k in lexical) lexical[k] = v; else t[k] = v; return true; },
@@ -88,14 +88,15 @@ export function moduleBindings({ facts, load, symbols }) {
       ownKeys: (t) => [...new Set([...Reflect.ownKeys(t), ...BUILTINS, 'globalThis'])],
       getOwnPropertyDescriptor: (t, k) => (builtin(t, k) ? { value: k === 'globalThis' ? global : builtins[k], writable: true, enumerable: false, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k)),
     });
-    const state = { proxy, target, lexical, global, probing: false };
+    const state = { proxy, target, lexical, global, asked: new Set() };
     contexts.set(target, state);
     contexts.set(global, state);
     if (typeof sandbox === 'symbol') return global;
     sandbox[symbols.contextify_context_private_symbol] = sandbox;
     return sandbox;
   }
-  // `typeof x` of a name nobody has must not throw: scripts that use typeof run with probing.
+  // `typeof x` of a name nobody has must not throw, so such names read as undefined.
+  const noteTypeof = (state, source) => { for (const [, name] of source.matchAll(/\btypeof[\s(]+([\w$]+)/g)) state.asked.add(name); };
   const runIn = (state, script) => {
     const { source } = script;
     let decls = [], code = source;
@@ -113,11 +114,8 @@ export function moduleBindings({ facts, load, symbols }) {
       for (const [at, text, end = at] of edits.sort((a, b) => b[0] - a[0])) code = code.slice(0, at) + text + code.slice(end);
     } catch { /* the engine reports it */ }
     if (decls.length) code = `${decls.map((d) => `this.${d} = ${d};`).join(' ')} ${code}`;
-    const was = state.probing;
-    state.probing = /\btypeof\b/.test(source);
-    try {
-      return globalEval('(function ($wl_scope, $wl_import, $wl_code) { with ($wl_scope) { return eval($wl_code); } })').call(state.global, state.proxy, importer(script.symbol, script.filename), named(code, script.filename));
-    } finally { state.probing = was; }
+    noteTypeof(state, source);
+    return globalEval('(function ($wl_scope, $wl_import, $wl_code) { with ($wl_scope) { return eval($wl_code); } })').call(state.global, state.proxy, importer(script.symbol, script.filename), named(code, script.filename));
   };
 
   class ContextifyScript {
@@ -152,9 +150,11 @@ export function moduleBindings({ facts, load, symbols }) {
       try {
         if (parsingContext) {
           const state = contexts.get(parsingContext);
+          noteTypeof(state, code);
           fn = globalEval(named(`(function ($wl_scope, $wl_import) { with ($wl_scope) { return (function (${(params ?? []).join(', ')}) { ${prepare(code).source}\n}); } })`, filename))(state.proxy, importer(symbol, filename));
         } else fn = compile(code, filename, params ?? [], symbol);
       } catch (e) { throw fixError(e, filename); }
+      fn[symbols.host_defined_option_symbol] = symbol;
       return { __proto__: null, function: fn, sourceMapURL: URL_COMMENT.exec(code)?.[1], sourceURL: undefined };
     },
     compileFunctionForCJSLoader(code, filename, isSea, detect) {

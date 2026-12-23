@@ -6,15 +6,15 @@
 //   node tools/browser-node.js [--image DIR] [--filter REGEX] [--guest]
 //
 // Needs an image with node and node's library (tools/build-node-lib.js), of
-// the same major version as this node, and Playwright with Chromium. --guest
-// runs the image's own node instead, translated.
+// the same major version as this node, a C compiler, and Playwright with
+// Chromium. --guest runs the image's own node instead, translated.
 
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { serve } from './serve.js';
 
 const args = process.argv.slice(2);
@@ -22,6 +22,9 @@ const opt = (name, def) => (args.includes(name) ? args[args.indexOf(name) + 1] :
 const image = opt('--image', 'build/node'), filter = new RegExp(opt('--filter', ''));
 const DIR = new URL('./node-programs/', import.meta.url).pathname;
 const programs = readdirSync(DIR).filter((f) => filter.test(f));
+/** What a program needs beside it, from the repository. */
+const FILES = { 'addon.js': 'build/addon.node' };
+if (programs.includes('addon.js')) execFileSync('cc', ['-shared', '-fPIC', '-O2', '-nostdlib', '-o', 'build/addon.node', 'tools/native/addon.c'], { stdio: 'inherit' });
 
 // Both write to pipes, so that what is printed does not depend on the terminal.
 /** What a program prints that names a line of code, or a directory, differs; as does where in it. */
@@ -29,6 +32,7 @@ const NORMAL = String.raw`grep -vE '^ +at |^Node.js v|^[^ ]*:[0-9]+$|^ *\^+$'`;
 const native = programs.map((f) => {
   const cwd = mkdtempSync(join(tmpdir(), 'browser-node-'));
   copyFileSync(DIR + f, join(cwd, f));
+  if (FILES[f]) copyFileSync(FILES[f], join(cwd, basename(FILES[f])));
   return spawnSync('sh', ['-c', `{ '${process.execPath}' ${f} 2>&1; echo "status $?"; } | ${NORMAL}`], { cwd, encoding: 'utf8' }).stdout;
 });
 
@@ -56,7 +60,7 @@ if (args.includes('--guest')) await type('export WEBLINUX_NODE=guest');
 let failed = 0;
 for (const [i, f] of programs.entries()) {
   const t = Date.now();
-  await type(`clear; mkdir /tmp/${i}; cd /tmp/${i}; wget -q http://10.0.2.2:${port}/tools/node-programs/${f}; { node ${f} 2>&1; echo "status $?"; } | ${NORMAL} > out; echo "=${i}=$(sha256sum < out)"`);
+  await type(`clear; mkdir /tmp/${i}; cd /tmp/${i}; wget -q http://10.0.2.2:${port}/tools/node-programs/${f}; ${FILES[f] ? `wget -q http://10.0.2.2:${port}/${FILES[f]}; ` : ''}{ node ${f} 2>&1; echo "status $?"; } | ${NORMAL} > out; echo "=${i}=$(sha256sum < out)"`);
   const m = await until(new RegExp(`^=${i}=([0-9a-f]{64})`, 'm'), 60000);
   if (m?.[1] === createHash('sha256').update(native[i]).digest('hex')) { console.log(`ok ${f} (${Date.now() - t} ms)`); continue; }
   failed++;

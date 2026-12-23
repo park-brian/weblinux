@@ -1968,7 +1968,19 @@ The registry was a mirror on the same machine in both columns.
   TLS inside the guest is therefore not encrypted.
 - What is missing calls `unsupported`, and if the program has not printed,
   read input, listened or started a child, it is started again with the guest's
-  own node. Vite 8 builds that way, by its native bundler; it takes 24 s.
+  own node.
+- A worker thread is a worker with a memory of its own for its system calls,
+  and a task of the same process. Messages between threads go through queues in
+  the kernel, in V8's serialization format.
+- A native addon runs in the guest, translated, in a program made for it
+  (`src/node/stub.js`): an ELF file whose only code is Node-API's functions,
+  each of which asks the hosted process by a system call and waits. The two
+  share no memory; an ArrayBuffer the addon has the address of is copied
+  across when control passes, if it changed. Addons written to V8's own API,
+  not Node-API, need the guest's node.
+- Such addons are how today's build tools ship. In Chromium: `vite build` 4 s
+  (24 s on the guest's node), Vitest 3.6 s, Jest 2.4 s (34 s), Rollup 1.4 s,
+  Tailwind 1.9 s; a webpack build takes 2.8 s, and did not end in 60 s.
 - The programs are no longer inside the emulator but in the page's origin.
   What a worker has of the browser is hidden from them, which keeps programs
   from tripping over it, but is no wall against one that looks for a way
@@ -1977,7 +1989,8 @@ The registry was a mirror on the same machine in both columns.
 - `AsyncLocalStorage` loses its value across an `await`, there being no
   promise hooks. Stacks name files of node's library by URL.
 - Prettier, ESLint, Mocha, TypeScript 5, React's server renderer, axios,
-  Express and esbuild ran as they should; Jest and Vite 8 do on the guest's node.
+  Express, esbuild, webpack, Rollup, Vite 8, Vitest 5, Jest, SWC, Tailwind,
+  Lightning CSS, sharp, bcrypt and argon2 ran as they should.
 
 ### Review of the milestone 8 plan (2026-12-21)
 

@@ -41,3 +41,10 @@ export const HOST_PORT_TAKE = 5022;    // (port, buf, len, offset) -> the next m
 export const HOST_PORT_WATCH = 5023;   // (port, on): tell this thread when a message comes
 export const HOST_PORT_CLOSE = 5024;   // (port)
 export const HOST_PORT_JOIN = 5025;    // (name, len) -> a port that hears all others with the name
+
+// Native addons (addon.js), in the guest process `pid`.
+export const HOST_ADDON_RUN = 5030;    // (pid, buf, len of the answer in it) -> 0: waits for the next question, put in buf
+export const HOST_ADDON_PEEK = 5031;   // (pid, address, buf, len)
+export const HOST_ADDON_POKE = 5032;   // (pid, address, buf, len)
+export const HOST_ADDON_TSFN = 5033;   // (pid, number, context, threads): a function any of its threads may call
+export const HOST_ADDON_EVENTS = 5034; // (pid, buf, len) -> how many such calls there were: [number | closed << 32, data] each

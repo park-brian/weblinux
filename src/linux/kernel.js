@@ -42,6 +42,7 @@ import {
   AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_CREAT, O_TRUNC, O_CLOEXEC, CLONE_VM, CLONE_FILES, CLONE_SIGHAND, CLONE_VFORK, CLONE_PARENT, CLONE_THREAD,
   CLONE_SETTLS, CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, NORETURN, u64le, u32le, concat, utf8,
 } from './abi.js';
+import { NR_ADDON } from '../node/stub.js';
 import { SYSCALL_NAMES } from './calls/names.js';
 import { ProcessCalls } from './calls/processes.js';
 import { FileCalls } from './calls/files.js';
@@ -1108,6 +1109,7 @@ export class Kernel {
       case 332: case 334: case 434: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, pidfd_open, clone3, openat2, fchmodat2: callers fall back
     }
     if (nr >= 5000 && this.proc.hosted) return this.host.dispatch(this, nr);
+    if (nr === NR_ADDON && this.proc.parent?.hosted) return this.proc.parent.hosted.addonAsks();
     this.unknown.set(nr, (this.unknown.get(nr) ?? 0) + 1);
     return -E.ENOSYS;
   }

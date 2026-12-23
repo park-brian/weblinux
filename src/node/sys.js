@@ -19,6 +19,7 @@ export function attach(memory, doorbell) {
 /** Whether this process has done what cannot be done twice: said something, taken input, started a program or listened (runtime.js, `useGuestNode`). */
 export let committed = false;
 export function commit() { committed = true; }
+export function withoutCommitting(fn) { const was = committed; try { return fn(); } finally { committed = was; } }
 
 /** Make a call and wait for it. Returns the kernel's result: negative for an errno. */
 export function sys(nr, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0) {

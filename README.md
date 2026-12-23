@@ -82,7 +82,7 @@ in a worker for each process, with files, pipes, children and sockets from the
 guest's kernel, and with HTTP requests to the outside made by the browser, so
 `npm install` needs no relay. This takes a page isolated from other origins,
 which `tools/serve.js` and `web/isolate.js` see to. A program that needs what
-is still missing there (native addons, worker threads, ciphers and key pairs)
+is still missing there (ciphers, key pairs, Brotli, addons that use V8's own API)
 is started again with the guest's own node, translated, as is one run with
 `WEBLINUX_NODE=guest`.
 

@@ -75,7 +75,7 @@ export function procRoot(k) {
       exe: link(`${p}/exe`, () => proc.exePath),
       cwd: link(`${p}/cwd`, () => proc.cwd),
       root: link(`${p}/root`, () => '/'),
-      mounts: file(`${p}/mounts`, mounts),
+      mounts: file(`${p}/mounts`, mounts), mountinfo: file(`${p}/mountinfo`, mountinfo),
       fd: dir(`${p}/fd`, () => Object.fromEntries([...proc.fds].map(([fd, slot]) => [fd, link(`${p}/fd/${fd}`, () => k.fdTarget(slot.d))]))),
       task: dir(`${p}/task`, () => Object.fromEntries([...proc.tasks].map((t) => [t.tid, dir(`${p}/task/${t.tid}`, () => ({
         stat: file(`${p}/task/${t.tid}/stat`, () => statLine(k, proc, t.tid)),
@@ -101,6 +101,7 @@ export function procRoot(k) {
   ]));
 }
 
+const mountinfo = () => '20 1 8:0 / / rw,relatime - ext4 /dev/root rw\n21 20 0:5 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n';
 const mounts = () => '/dev/root / ext4 rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\n';
 
 function meminfo() {
