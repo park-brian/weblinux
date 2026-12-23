@@ -15,7 +15,7 @@
 // select and epoll see sockets like any other descriptor.
 
 import * as E from './errno.js';
-import { OpenFile, BLOCK, errno, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP, S_IFMT } from './files.js';
+import { OpenFile, errno, O_NONBLOCK, POLLIN, POLLOUT, POLLERR, POLLHUP, S_IFMT } from './files.js';
 
 export const AF_UNIX = 1, AF_INET = 2, AF_INET6 = 10;
 export const SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_SEQPACKET = 5;
@@ -38,6 +38,9 @@ export class Socket extends OpenFile {
     this.v6only = false;  // IPV6_V6ONLY
     this.connecting = null; // a connection leaving the guest, until it is made or fails
     this.waiting = false;   // a blocking connect() waits for it
+    this.options = new Map(); // 'level option' -> the bytes setsockopt gave
+    this.recvTimeout = 0;   // SO_RCVTIMEO and SO_SNDTIMEO in ms; 0: none
+    this.sendTimeout = 0;
     this.error = 0;         // SO_ERROR: why such a connection failed
     this.backlog = null;  // listening: sockets connected and not yet accepted
     this.readShut = false;
@@ -48,6 +51,13 @@ export class Socket extends OpenFile {
     this.ino = k.nextIno++;
   }
   get stream() { return this.type === SOCK_STREAM; }
+
+  /** Block for up to `timeout` ms (0: for ever), or fail if the call must not. */
+  wait(flags, timeout) {
+    if (flags & MSG_DONTWAIT || this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
+    if (timeout && this.k.now() >= this.k.deadline(timeout)) throw errno(E.EAGAIN);
+    this.k.block(timeout ? this.k.deadline(timeout) : undefined);
+  }
 
   /** Queue a message from `from`, unless the queue is full. */
   deliver(msg) {
@@ -64,6 +74,12 @@ export class Socket extends OpenFile {
    * socket's destination). Returns the bytes sent.
    */
   send(data, fds, flags, to = null) {
+    if (!this.stream) return this.put(data, fds, flags, to);
+    return this.k.transfer(data.length, (done) => this.put(data.subarray(done), done ? [] : fds, done ? flags | MSG_NOSIGNAL : flags, to));
+  }
+
+  /** Send what fits of `data`, or block. */
+  put(data, fds, flags, to) {
     const target = to ?? this.peer;
     if (this.writeShut || (this.stream && this.peer?.dead)) {
       if (!(flags & MSG_NOSIGNAL)) this.k.signalTask(this.k.task, 13);
@@ -73,12 +89,10 @@ export class Socket extends OpenFile {
     if (target.dead) throw errno(this.stream ? E.EPIPE : E.ECONNREFUSED);
     if (!this.stream && data.length > QUEUE_BYTES) throw errno(E.EMSGSIZE);
     const from = this.family === AF_UNIX || !this.name ? this.name : sourceFor(this.name); // a wildcard sends from loopback
+    if (this.type === SOCK_DGRAM && from?.port && target.remote && target.remote.port !== from.port) return data.length; // connected to another: dropped
     // A stream takes what fits; other sockets a whole message or nothing.
     const room = this.stream ? QUEUE_BYTES - target.queued : data.length;
-    if ((this.stream && room <= 0) || !target.deliver({ data: this.stream ? data.slice(0, room) : data.slice(), fds, from })) {
-      if (flags & MSG_DONTWAIT || this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
-      throw BLOCK;
-    }
+    if ((this.stream && room <= 0) || !target.deliver({ data: this.stream ? data.slice(0, room) : data.slice(), fds, from })) this.wait(flags, this.sendTimeout);
     for (const d of fds) d.refs++; // in flight
     return Math.min(room, data.length);
   }
@@ -90,9 +104,9 @@ export class Socket extends OpenFile {
    */
   recv(len, flags) {
     if (!this.queue.length) {
+      if (this.stream && !this.peer) throw errno(E.ENOTCONN);
       if (this.readShut || this.peerShut || (this.peer ? this.peer.dead : this.type !== SOCK_DGRAM)) return { data: new Uint8Array(0), fds: [], from: null };
-      if (flags & MSG_DONTWAIT || this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
-      throw BLOCK;
+      this.wait(flags, this.recvTimeout);
     }
     const peek = (flags & MSG_PEEK) !== 0;
     if (!this.stream) {
@@ -156,6 +170,7 @@ export class Socket extends OpenFile {
   }
 
   shutdown(how) {
+    if (this.stream && !this.peer && !this.backlog) throw errno(E.ENOTCONN);
     if (how === 0 || how === 2) this.readShut = true;
     if (how === 1 || how === 2) { this.writeShut = true; if (this.peer) this.peer.peerShut = true; }
     this.k.changed();

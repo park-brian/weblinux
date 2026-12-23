@@ -211,11 +211,13 @@ export class PipeEnd extends OpenFile {
   }
   write(k, bytes) {
     if (!this.isWrite) throw errno(E.EBADF);
+    return k.transfer(bytes.length, (done) => this.put(k, bytes.subarray(done)));
+  }
+  put(k, bytes) {
     const p = this.pipe;
     if (!p.readers) { k.signalTask(k.task, 13); throw errno(E.EPIPE); }
     const space = PIPE_SIZE - p.size;
-    // Writes of up to PIPE_BUF bytes are atomic. Longer ones may be partial;
-    // callers loop, and a blocked write is retried from its arguments.
+    // Writes of up to PIPE_BUF bytes are atomic.
     if (space < Math.min(bytes.length, PIPE_BUF) || (!space && bytes.length)) {
       if (this.flags & O_NONBLOCK) throw errno(E.EAGAIN);
       throw BLOCK;

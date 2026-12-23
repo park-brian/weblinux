@@ -27,6 +27,7 @@
   {"name": "smc", "argv": ["../build/programs/smc"]},
   {"name": "jit", "argv": ["../build/programs/jit"]},
   {"name": "guard pages", "argv": ["../build/programs/guard"]},
+  {"name": "large and timed transfers", "argv": ["../build/programs/transfers"]},
   {"name": "file system calls", "argv": ["../build/programs/files"]},
   {"name": "inet sockets", "argv": ["../build/programs/inet"]},
   {"name": "forks: 200 live children keep their own memory", "argv": ["../build/programs/forks", "200", "64"]},
