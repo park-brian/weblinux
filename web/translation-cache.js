@@ -18,6 +18,7 @@
 // serialized across tabs with a Web Lock.
 
 import { preload, TRANSLATOR_FILES } from '../src/translate.js';
+import { gunzip } from '../src/linux/imagefs.js';
 import { concat } from '../src/wasm/encode.js';
 
 const LOCK = 'weblinux-translations';
@@ -65,7 +66,7 @@ export async function openPrebuilt(image, version) {
   const fetchRecords = async (file) => {
     const res = await fetch(new URL(file, base));
     if (!res.ok) throw new Error(`${file}: ${res.status}`);
-    const n = preloadAll(new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()));
+    const n = preloadAll(await gunzip(res));
     loaded += n;
     return n;
   };

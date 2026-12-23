@@ -1520,6 +1520,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.14 Faster npm | What an npm command's time goes to once translated: instructions left to the interpreter (`cmpxchg`, `xadd`, `ret imm16`, `cld`, `shufps`), blocks found by comparing, and a module for every region. Saved translations share modules | npm commands a third faster in Chromium; every case the same, with the region check | done (see the notes) |
 | 8.15 Regions past 16,000 | Regions translated in the page move into shared modules, a thousand at a time, so a visit no longer drops every translation at 16,384 modules, V8's limit being near | A test of a thousand regions lifted one by one; `npm ls` over and over in Chromium without saved translations | done (see the notes) |
 | 8.16 Out of stack | The live page stopped with `Maximum call stack size exceeded` where one region hands over to the next, in a module of 11 saved regions. The hand-over is a module of its own again, as before 8.14, and running out of stack there ends the time slice instead of the shell | A test of a chain that runs out of stack; not reproduced in Chromium 159 on x86-64 | done (see the notes) |
+| 8.17 Smaller images | Blobs and packs are gzipped, each chunk on its own, and unpacked by the page as they are read. The site was 735 MB of the 1 GB GitHub Pages allows | An image is read back as written, and one cut short is an I/O error; the browser check on every image | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1835,6 +1836,20 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
   overflow came between two regions. Then the record is complete and the
   shell goes on; inside one it still stops with the error.
 
+### Notes from step 8.17 (2026-12-22)
+
+| Image, without its translations | Before | After |
+| --- | --- | --- |
+| Go | 284 MB | 84 MB |
+| Node | 155 MB | 59 MB |
+
+- The files are programs and libraries, a third their size gzipped. Level 9
+  makes Node's 0.3% smaller in nearly three times the time, so the default is
+  kept.
+- Unpacking costs a first `node -e` at most 0.6 s with the server on the same
+  machine (3.6 and 3.7 s before, 4.2 and 3.8 s after).
+- Images get version 2; one built before is refused, and is built again.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1932,3 +1947,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.14 | 61 | npm a third faster in the page: saved translations share modules, blocks branch straight to each other, and the instructions that kept leaving translated code are lifted |
 | 2026-12-22 | 8.15 | 62 | A long visit keeps its translations: past 16,000 regions they were all dropped, and npm slowed four times over, crashed or froze |
 | 2026-12-22 | 8.16 | 63 | The page no longer stops when Chrome runs out of stack between two translated regions, as it did for a user after 8.14 |
+| 2026-12-22 | 8.17 | 64 | Images 30 to 40% of their size: their files are gzipped, which leaves the site room for more |

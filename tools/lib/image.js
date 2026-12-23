@@ -4,11 +4,12 @@
 // A file of PACK_FILE bytes or more is a blob named by its SHA-256 (chunked
 // past CHUNK); smaller ones go into packs, one directory's files at a time,
 // each pack closed at PACK_SIZE bytes and named by its own hash. Names by
-// content let a host cache them forever.
+// content let a host cache them forever. Both are gzipped.
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { IMAGE_VERSION, CHUNK } from '../../src/linux/imagefs.js';
 
 const PACK_FILE = 64 << 10;
@@ -40,8 +41,8 @@ export function writeImage(dir, entries, config = null) {
       if (data.length < PACK_FILE) small.push([e.path, data]);
       else {
         const hash = out[e.path].hash = sha256(data);
-        if (data.length <= CHUNK) put(`blobs/${hash}`, data);
-        else for (let i = 0; i * CHUNK < data.length; i++) put(`blobs/${hash}.${i}`, data.subarray(i * CHUNK, (i + 1) * CHUNK));
+        if (data.length <= CHUNK) put(`blobs/${hash}`, gzipSync(data));
+        else for (let i = 0; i * CHUNK < data.length; i++) put(`blobs/${hash}.${i}`, gzipSync(data.subarray(i * CHUNK, (i + 1) * CHUNK)));
       }
     }
   }
@@ -57,7 +58,7 @@ export function writeImage(dir, entries, config = null) {
     for (const [path, d] of pack) { data.set(d, off); Object.assign(out[path], { offset: off }); off += d.length; }
     const hash = sha256(data);
     for (const [path] of pack) out[path].pack = hash;
-    put(`packs/${hash}`, data);
+    put(`packs/${hash}`, gzipSync(data));
     pack = [];
     size = 0;
   };

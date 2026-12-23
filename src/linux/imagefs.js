@@ -9,6 +9,10 @@
 //   packs/<hash>    small files concatenated, grouped by directory, so that
 //                   reading a directory's files takes one request
 //
+// Blobs and packs are gzipped (step 8.17), each chunk on its own: the files
+// are programs and libraries, a third their size that way. Hashes and sizes
+// are of the contents before.
+//
 // Nothing is fetched before it is read: the manifest says everything stat,
 // readdir and readlink need. readFile throws Pending (files.js) while a
 // file's contents are on their way, and the system call that asked waits for
@@ -17,11 +21,17 @@
 import * as E from './errno.js';
 import { errno, Pending } from './files.js';
 
-export const IMAGE_VERSION = 1;
+export const IMAGE_VERSION = 2;
 /** Bytes in each chunk of a large blob. */
 export const CHUNK = 8 << 20;
 
 const TYPE = { dir: 0o040000, file: 0o100000, link: 0o120000 };
+
+/** The bytes in gzipped `data`, a Uint8Array or a Response. */
+export async function gunzip(data) {
+  const { body } = data instanceof Response ? data : new Response(data);
+  return new Uint8Array(await new Response(body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+}
 
 export class ImageFS {
   /**
@@ -106,9 +116,10 @@ export class ImageFS {
     const key = e.pack ? `packs/${e.pack}` : at;
     if (!this.fetches.has(key)) {
       const paths = e.pack ? this.packs.get(e.pack) : [at];
-      const got = e.pack ? this.load(key)
-        : e.size > CHUNK ? Promise.all(Array.from({ length: Math.ceil(e.size / CHUNK) }, (_, i) => this.load(`blobs/${e.hash}.${i}`))).then(concat)
-        : e.size ? this.load(`blobs/${e.hash}`) : Promise.resolve(new Uint8Array(0));
+      const load = async (path) => gunzip(await this.load(path));
+      const got = e.pack ? load(key)
+        : e.size > CHUNK ? Promise.all(Array.from({ length: Math.ceil(e.size / CHUNK) }, (_, i) => load(`blobs/${e.hash}.${i}`))).then(concat)
+        : e.size ? load(`blobs/${e.hash}`) : Promise.resolve(new Uint8Array(0));
       this.fetches.set(key, got.then((d) => {
         for (const p of paths) {
           const f = this.entries.get(p), part = e.pack ? d.subarray(f.offset, f.offset + f.size) : d;
