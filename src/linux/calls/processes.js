@@ -10,6 +10,12 @@ import * as S from '../signals.js';
 import { WNOHANG, WUNTRACED, WEXITED, WCONTINUED, WNOWAIT, NORETURN, u64le, u32le, concat } from '../abi.js';
 
 export class ProcessCalls {
+  /** The process getpriority and setpriority name; a group or a user stands for the caller. */
+  priorityOf(which, who) {
+    if (which < 0 || which > 2) throw errno(E.EINVAL);
+    return which === 0 && who ? this.procById(who) : this.proc;
+  }
+
   procById(pid) {
     if (pid === 0) return this.proc;
     const p = this.procs.get(pid);

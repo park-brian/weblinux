@@ -772,6 +772,7 @@ export class CPU {
         this.onSyscall(this);
         return;
       case 0x0b: throw new Fault('SIGILL', rip, 'ud2');
+      case 0x77: this.x87.tags.fill(false); return; // emms, which code runs with or without MMX before it
       case 0x0d: case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e: case 0x1f:
         return; // prefetch, hint nops, endbr64
       case 0x31: { // rdtsc
