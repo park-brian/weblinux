@@ -45,7 +45,7 @@ try { playwright = require('playwright'); } catch { playwright = require(require
 const server = url ? null : await serve({ port: 0, quiet: true, root, relay: true });
 const host = crossOrigin ? await serve({ port: 0, quiet: true, root }) : server;
 const browser = await playwright.chromium.launch();
-const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+const page = await browser.newPage({ viewport: { width: 900, height: 900 } }); // tall enough that no prompt scrolls away: `run` counts them
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
@@ -137,6 +137,9 @@ const PRINT_42 = {
   go: `printf 'package main\\nimport "fmt"\\nfunc main() { fmt.Println(6 * 7) }\\n' > /tmp/a.go; go run /tmp/a.go`,
   gcc: `printf '#include <stdio.h>\\nint main(void) { printf("%%d\\\\n", 6 * 7); }\\n' > /tmp/a.c; gcc -o /tmp/a /tmp/a.c && /tmp/a`,
   make: `printf '#include <iostream>\\nint main() { std::cout << 6 * 7 << std::endl; }\\n' > /tmp/b.cpp; make -sC /tmp b && /tmp/b`, // with g++
+  rustc: `echo 'fn main() { println!("{}", 6 * 7); }' > /tmp/a.rs; rustc -o /tmp/a /tmp/a.rs && /tmp/a`,
+  javac: `echo 'class A { public static void main(String[] a) { System.out.println(6 * 7); } }' > /tmp/A.java; javac /tmp/A.java && java -cp /tmp A`,
+  php: `php -r 'echo 6 * 7, "\\n";'`,
 };
 let cache = '';
 if (!crossOrigin) {
@@ -145,7 +148,7 @@ if (!crossOrigin) {
   if (pkg && !new RegExp(`^/\\S*/${pkg}$`, 'm').test(await run(`apk add -q ${pkg} && command -v ${pkg}`, 300000))) await fail(`apk add ${pkg}`);
   const translated = !args.includes('--interpret');
   const prebuilt = !url && existsSync(join(root ?? fileURLToPath(new URL('..', import.meta.url)), image, 'translations'));
-  // An image's translations for a program come with its first run: Python's, Node's, Go's or gcc's, in an image with one.
+  // An image's translations for a program come with its first run: Python's in an image with it, say.
   for (const [program, command] of prebuilt && translated ? Object.entries(PRINT_42) : []) {
     if (!new RegExp(`^/\\S*/${program}$`, 'm').test(await run(`command -v ${program}`))) continue;
     const had = (await stats()).prebuilt, end = Date.now() + 15000;

@@ -1522,6 +1522,7 @@ and 3 runs: 9.1, 9.3, 9.4 and 12.8 s), so lifting has to get cheaper first.
 | 8.16 Out of stack | The live page stopped with `Maximum call stack size exceeded` where one region hands over to the next, in a module of 11 saved regions. The hand-over is a module of its own again, as before 8.14, and running out of stack there ends the time slice instead of the shell | A test of a chain that runs out of stack; not reproduced in Chromium 159 on x86-64 | done (see the notes) |
 | 8.17 Smaller images | Blobs and packs are gzipped, each chunk on its own, and unpacked by the page as they are read. The site was 735 MB of the 1 GB GitHub Pages allows | An image is read back as written, and one cut short is an I/O error; the browser check on every image | done (see the notes) |
 | 8.18 A C and C++ image | `test/images/gcc.Dockerfile`: gcc, g++ and make on Alpine, with translations of the compilers, assembler and linker | CI builds and runs a C program with gcc and a C++ one with make in Chromium | done (see the notes) |
+| 8.19 Rust, Java and PHP images | `test/images/rust.Dockerfile`, `java.Dockerfile` and `php.Dockerfile`, each with translations of its language's programs | CI builds and runs a program in each in Chromium | done (see the notes) |
 
 ### Notes from step 8.2 (2026-12-21)
 
@@ -1864,6 +1865,33 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 - What serves only link-time optimization, plugins and sanitizers is left
   out.
 
+### Notes from step 8.19 (2026-12-23)
+
+| Image, without its translations | Size |
+| --- | --- |
+| Rust: rustc, cargo and gcc to link | 224 MB |
+| Java: java, javac, jar and jshell | 55 MB |
+| PHP | 17 MB |
+
+| In Chromium, a program that prints a number | First | Second |
+| --- | --- | --- |
+| `php a.php` | 1.2 s | 0.7 s |
+| `rustc a.rs` | 9.5 s | 7.3 s |
+| `cargo new` and `cargo run` | 12.1 s | |
+| `javac A.java` | 15.4 s | 16.8 s |
+| `java A` | 2.6 s | 2.1 s |
+| `6 * 7` in `jshell` | 51.5 s | |
+
+- Java compiles what runs often to code that is new to the page, which has
+  to lift it. With only the quick compiler, `javac` took 26 and 31 s, and
+  17 to 23 s with none. Compiling a twentieth as eagerly
+  (`CompileThresholdScaling=20`) beats both, and a recursive `fib(30)` too:
+  3.3 s, against 4.8 s and 4.4 s.
+- The archive of classes ready to use holds those of `javac` and `jshell` as
+  well; natively `javac` takes 0.18 s with it and 0.32 s without.
+- The browser check counts prompts on the screen, and lost count once two
+  programs had filled it; its window is taller.
+
 ### Review of the milestone 8 plan (2026-12-21)
 
 - Even with no warm-up, the translated code alone (2 s with its entries)
@@ -1963,3 +1991,4 @@ natively). The second run takes 7.9 s. In Node both take 450 s.
 | 2026-12-22 | 8.16 | 63 | The page no longer stops when Chrome runs out of stack between two translated regions, as it did for a user after 8.14 |
 | 2026-12-22 | 8.17 | 64 | Images 30 to 40% of their size: their files are gzipped, which leaves the site room for more |
 | 2026-12-23 | 8.18 | 65 | A C and C++ image for the page: a small program compiles in 2 to 3 s |
+| 2026-12-23 | 8.19 | 66 | Rust, Java and PHP images for the page; Java set to compile less of its own code, which takes `javac` from 26 to 15 s |

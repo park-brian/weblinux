@@ -133,7 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [go, node, gcc]
+        language: [go, node, gcc, rust, java, php]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
