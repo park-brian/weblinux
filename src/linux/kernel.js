@@ -58,6 +58,7 @@ const SYSCALL_INSN = 2;
 const RECENT = 64; // system calls kept for crash reports
 const INIT_PID = 1;
 const FALLOC_FL_KEEP_SIZE = 1;
+const MAX_RANDOM = (1 << 25) - 1; // bytes from one getrandom, as on Linux
 
 export class Process {
   constructor(pid, parent) {
@@ -72,6 +73,7 @@ export class Process {
     this.fds = new Map();
     this.cwd = '/';
     this.umask = 0o022;
+    this.maxFds = [1024, 4096]; // RLIMIT_NOFILE: the limit in force, and how far it can be raised
     this.creds = parent ? parent.creds.copy() : new Creds();
     /** Shared by CLONE_SIGHAND: signal -> { handler, flags, restorer, mask } (BigInt fields). */
     this.actions = new Map();
@@ -120,7 +122,7 @@ export class Kernel {
    * @param {string} [opts.cwd]
    * @param {boolean} [opts.trace] record every system call
    * @param {() => number} [opts.now] wall clock in ms
-   * @param {number} [opts.seed] for getrandom and AT_RANDOM
+   * @param {(n: number) => Uint8Array} [opts.random] random bytes for the guest, whose keys are made from them; by default the same ones each time, so that runs are repeatable
    * @param {(opts: {low?: boolean, exe?: string, whole?: boolean}) => Memory} [opts.createMemory]
    * @param {boolean|Translator} [opts.translate] run hot blocks as WebAssembly (with a WebAssembly memory back end)
    * @param {boolean} [opts.recordRoundTrip] pass every task's state through its CPU record in the runtime area around each slice (a check of x86/record.js)
@@ -130,7 +132,7 @@ export class Kernel {
    *   Promise<{write(b: Uint8Array): void, end(): void, close(): void}>} [opts.connect] TCP connections that leave the guest
    *   (sockets.js, connectOut): resolves to the connection once it is made, or rejects with an errno; without it they fail with ENETUNREACH
    */
-  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), seed = 1, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null, connect = null }) {
+  constructor({ fs, stdin = new Uint8Array(0), output = () => {}, cwd = '/', trace = false, now = () => Date.now(), random = null, createMemory = () => new Memory(), recordRoundTrip = false, translate = false, resolve = null, connect = null }) {
     this.recordRoundTrip = recordRoundTrip;
     this.translator = translate === true ? new Translator() : translate || null;
     this.wallClock = now;
@@ -141,7 +143,8 @@ export class Kernel {
     // shm_open and sem_open (POSIX shared memory and semaphores) make files in /dev/shm.
     for (const [path, mode] of [['/dev', 0o755], ['/dev/shm', 0o1777]]) if (!this.fs.walk(path, false).node) this.fs.mkdir(path, mode);
     this.cwd = cwd;
-    this.rng = seed >>> 0 || 1;
+    this.rng = 1; // random32()'s state
+    if (random) this.randomBytes = random;
     this.createMemory = createMemory;
     this.console = [stdin instanceof Source ? stdin : new Source(stdin), new Sink(1, output), new Sink(2, output)];
     this.console[0].onChange = () => this.changed();
@@ -354,6 +357,7 @@ export class Kernel {
       proc.mem = mem;
       proc.cwd = pp.cwd;
       proc.umask = pp.umask;
+      proc.maxFds = [...pp.maxFds];
       proc.creds = pp.creds.copy(); // the caller's, with CLONE_PARENT too
       proc.exePath = pp.exePath;
       proc.comm = pp.comm;
@@ -762,11 +766,26 @@ export class Kernel {
       if (!(d instanceof Directory)) throw errno(E.ENOTDIR);
       base = d.path;
     }
-    const p = normalize(path.startsWith('/') ? path : `${base}/${path}`);
+    if (/[^/]{256}/.test(path)) throw errno(E.ENAMETOOLONG);
+    const full = path.startsWith('/') ? path : `${base}/${path}`;
+    const p = path.includes('..') ? this.dotDots(full) : normalize(full);
     // The one /proc entry programs rely on before /proc exists: BusyBox
     // re-executes itself through it to run applets.
     if (p === '/proc/self/exe' && this.task) return this.proc.exePath;
+    if (path.endsWith('/') && this.fs.walk(p).node?.isDir === false) throw errno(E.ENOTDIR);
     return p;
+  }
+
+  /** Normalise an absolute path with `..` in it, each the parent of the directory before it once links are followed. */
+  dotDots(path) {
+    let cur = '';
+    for (const part of path.split('/')) {
+      if (part === '..') {
+        if (!this.fs.get(cur).isDir) throw errno(E.ENOTDIR);
+        cur = this.realpath(cur).replace(/\/[^/]*$/, '');
+      } else if (part && part !== '.') cur += `/${part}`;
+    }
+    return cur || '/';
   }
 
   /** Resolve every symbolic link in an absolute path, as /proc/self/exe shows it. */
@@ -796,7 +815,7 @@ export class Kernel {
   allocFd(desc, min = 0, cloexec = false) {
     let fd = min;
     while (this.fds.has(fd)) fd++;
-    if (fd >= 1024) throw errno(E.EMFILE);
+    if (fd >= this.proc.maxFds[0]) throw errno(E.EMFILE);
     this.installFd(this.proc, fd, desc, cloexec);
     return fd;
   }
@@ -982,7 +1001,7 @@ export class Kernel {
       case 89: return this.sysReadlink(AT_FDCWD, this.argPtr(0), this.argPtr(1), this.argNum(2));
       case 95: { const old = this.proc.umask; this.proc.umask = this.argInt(0) & 0o777; return old; }
       case 96: return this.sysGettimeofday(this.argPtr(0));
-      case 97: return this.sysPrlimit(this.argInt(0), null, this.argPtr(1));
+      case 97: return this.sysPrlimit(this.argInt(0), 0, this.argPtr(1));
       case 98: return this.sysGetrusage(this.argInt(0), this.argPtr(1));
       case 99: return this.sysSysinfo(this.argPtr(0));
       case 100: return this.sysTimes(this.argPtr(0));
@@ -1023,7 +1042,8 @@ export class Kernel {
       case 137: this.statPath(this.str(this.argPtr(0)), true); return this.sysStatfs(this.argPtr(1));
       case 138: this.fd(this.argInt(0)); return this.sysStatfs(this.argPtr(1));
       case 140: return 20; // getpriority: nice 0, as the kernel encodes it
-      case 141: case 144: case 160: case 203: return 0;
+      case 141: case 144: case 203: return 0;
+      case 160: return this.sysPrlimit(this.argInt(0), this.argPtr(1), 0);
       case 143: this.copyOut(this.argPtr(1), u32le(0)); return 0;
       case 145: case 146: case 147: return 0;
       case 157: return this.sysPrctl(this.argInt(0), this.argPtr(1));
@@ -1058,7 +1078,7 @@ export class Kernel {
         const f = new RegularFile(`/memfd:${this.str(this.argPtr(0), 250)} (deleted)`, new Inode(this.fs, S_IFREG | 0o777), 2 /* O_RDWR */);
         return this.allocFd(f, 0, (flags & 1) !== 0);
       }
-      case 318: { const n = this.argNum(1); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
+      case 318: { const n = Math.min(Number(this.arg(1)), MAX_RANDOM); this.copyOut(this.argPtr(0), this.randomBytes(n)); return n; }
       case 332: case 334: case 434: case 435: case 437: case 452: return -E.ENOSYS; // statx, rseq, pidfd_open, clone3, openat2, fchmodat2: callers fall back
     }
     this.unknown.set(nr, (this.unknown.get(nr) ?? 0) + 1);
